@@ -7,8 +7,18 @@
 - **P1-1 核心文件拆分完成**：原 `ledger.py` 单文件多职责（检索 / 生命周期 / 备份 / 自检），拆成 15 个生产模块——`ledger`（入口与组装）+ `ledger_core` / `ledger_schema` / `ledger_commit` / `ledger_recall` / `ledger_history` / `ledger_persona` / `ledger_dream` / `ledger_maintenance` / `ledger_archive` / `ledger_status`，配套 `main` / `memory_commands` / `persona_cmd` / `sink`。最大文件 579 行（`main.py`），全部 ≤800 行。
 - **过程**：拆分先在桌面副本 `_sandbox_clean` 做等价验证，按 C1–C10 逐条提交，验证等价后合并进本体（`360120c refactor: 合并 sandbox 拆分版进本体`）。
 - **兼容性（破坏性，第三方直连需读）**：旧的内部模块路径已合并消失（如 `ledger_storage` → `ledger_schema`、`plugin_utils` / `views` / `sink_runtime` → `sink` 等，完整对照见 `docs/refactor-closeout.md`）。插件自身入口与 AstrBot 注册不变，账本库文件不变。
-- **验收**：本体工作树干净，`python -m pytest -q` → **736 passed, 1 skipped**（22.24 秒）。本次未重跑 `tools/coverage_check.ps1` 的 100% 覆盖率门禁，故不列为本版通过条件。
+- **验收**：本体工作树干净，合并当时 `python -m pytest -q` → **736 passed, 1 skipped**（22.24 秒）；2026-11-28 时间契约两处修复后复跑 → **752 passed, 1 skipped in 47.89s**（+8 `tests/test_windows_overlap.py`、+8 `tests/test_when_event_time.py`，736+16=752）。本次未重跑 `tools/coverage_check.ps1` 的 100% 覆盖率门禁，故不列为本版通过条件。
 - **版本号**：`metadata.yaml` / `pyproject.toml` / `main.PLUGIN_VERSION` 三处同步为 1.6.1（由 `test_versions_single_source` 钉住），`uv.lock` 项目版本同步。
+
+## 修复 — 2026-11-28 时间契约（两处同根因）
+
+`_parse_time` 解析失败一律退回 `time.time()`。空字段没事（调用方都先挡），但**写坏格式的非空字符串**会变成一个不断逼近「现在」的假时间。
+
+- **`ledger_recall._when`**：原来只用 `created_at`，两周前发生、今天才入库的事被说成「几分钟前的事」；时间字段写坏的老行直接被说成「刚刚的事」。改为先自行解析 `start_time`（事件时间）与 `created_at`，同一天沿用「记下的」，跨天说「X 前的事」，两个都解析不出说「时间不明的事」，不编。提交 `3dfa867`。
+- **`ledger._windows_overlap`**（`classify_conflict` 用）：文档写「解析不出按未知处理」，实际走 `_parse_time`，两个写坏的时间窗四次调用拿到四个递增的「现在」，算成「窗互不重叠」→ 判时变矛盾（即 `docs/refactor-log.md` 记的既有缺陷）。改为走 `_parse_time_cached`，解析不出即 0，与「没写时间窗」同等对待。提交 `f8207c2`。
+- **回归**：新增 `tests/test_when_event_time.py` 8 条（含真库 `render_brief` 集成一条）+ `tests/test_windows_overlap.py` 8 条，共 16 条。
+- **回退实验**：`_ts` 改回 `_parse_time` → 3 条转红；把 0 当有效时间（半吊子修法）→ 另 3 条转红；`_when` 退回 `human_ago(rec or ev)` → 4 条转红。还原后文件字节一致。
+- **实测**：全量 `752 passed, 1 skipped in 47.89s`。
 
 ## 数据修复 — 2026-11-17
 
