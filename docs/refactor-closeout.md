@@ -246,4 +246,5 @@ b899766 test: prune three project source scans
 - 15 个生产文件和本轮改动文件均 ≤800 行；原来的五个超长测试未拆：`test_ledger.py`、`test_ledger_edges.py`、`test_main_commands.py`、`test_persona.py`、`test_r_fixes.py`。
 - `tools/coverage_check.ps1` 已将解析器目标映射为新文件，文件级覆盖率统计故也纳入同文件的人格命令和资料逻辑。本轮没有把该 100% 覆盖率门禁列作通过项。
 - 只用本地 AstrBot 替身和测试临时库验证，未验证真实宿主注册、线上主库或在线升级；第三方直接导入旧内部模块路径须跟随上表更新。
-- 先前已记录的非法时间窗误判是既有缺陷，本轮未改。
+- ~~先前已记录的非法时间窗误判是既有缺陷，本轮未改。~~ **已修（2026-11-28）**：`_windows_overlap` 原来走 `_parse_time`，解析失败退回 `time.time()`，四次调用拿到递增的四个「现在」，同一串写坏的时间被算成「窗互不重叠」。改为走 `_parse_time_cached`，解析不出即 0，与「没写时间窗」同等对待。回归见 `tests/test_windows_overlap.py`（回退实验：改回 `_parse_time` 后 3 条断言转红）。
+- 同一根因另一处 **已修（2026-11-28）**：`ledger_recall._when` 的「几分钟前 vs 两周前」错位，以及时间字段写坏被说成「刚刚」，改为先自行解析两个时间戳，解析不出给「时间不明」而非「刚刚」。回归见 `tests/test_when_event_time.py`。

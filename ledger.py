@@ -243,11 +243,22 @@ def working_activation(memory: Dict[str, Any], created_seq_now: int,
 
 
 def _windows_overlap(wa: Dict[str, Any], wb: Dict[str, Any]) -> bool:
-    """两个时间窗是否重叠。解析不出时间的窗按「未知」处理（返回 True 不误分）。"""
-    fa, ta = _parse_time(wa.get("from") or ""), _parse_time(wa.get("to") or "")
-    fb, tb = _parse_time(wb.get("from") or ""), _parse_time(wb.get("to") or "")
+    """两个时间窗是否重叠。解析不出时间的窗按「未知」处理（返回 True 不误分）。
+
+    必须走 _parse_time_cached，不能用 _parse_time：后者解析失败会退回
+    time.time()，四次调用拿到的是递增的四个「现在」，于是两条时间字段都写坏
+    的记忆被算成「窗互不重叠」，classify_conflict 判成时变矛盾（见
+    refactor-log.md:197）。写坏的时间和没写的时间同等对待——都是判不出，
+    不是「刚刚」。
+    """
+    def _ts(v: Any) -> float:
+        s = str(v).strip()[:19] if v else ""
+        return _parse_time_cached(s) if s else 0.0
+
+    fa, ta = _ts(wa.get("from")), _ts(wa.get("to"))
+    fb, tb = _ts(wb.get("from")), _ts(wb.get("to"))
     if not (fa and ta and fb and tb):
-        return True  # 有一边没有时间窗，时变无法认定，不算重叠缺失
+        return True  # 有一边没有时间窗或时间写坏，时变无法认定，不算重叠缺失
     return max(fa, fb) <= min(ta, tb)
 
 
