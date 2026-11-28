@@ -6,14 +6,14 @@ from typing import Any, Dict, Iterable, List, Optional
 if __package__:
     from .ledger_core import (
         CLUE_ONLY_BASE, CLUE_SORT_BOOST, DEFAULT_INJECT_SLOTS, DENIED_RECALL_WEIGHT,
-        LedgerError, ZERO_GRADE_WEIGHT, HALF_LIFE_DAYS, _bm25_scores, clue_weight,
-        normalize_limit, now_str,
+        LedgerError, ZERO_GRADE_WEIGHT, HALF_LIFE_DAYS, _bm25_scores, _parse_time_cached,
+        clue_weight, normalize_limit, now_str,
     )
 else:
     from ledger_core import (
         CLUE_ONLY_BASE, CLUE_SORT_BOOST, DEFAULT_INJECT_SLOTS, DENIED_RECALL_WEIGHT,
-        LedgerError, ZERO_GRADE_WEIGHT, HALF_LIFE_DAYS, _bm25_scores, clue_weight,
-        normalize_limit, now_str,
+        LedgerError, ZERO_GRADE_WEIGHT, HALF_LIFE_DAYS, _bm25_scores, _parse_time_cached,
+        clue_weight, normalize_limit, now_str,
     )
 
 
@@ -23,12 +23,21 @@ def _when(r: Dict[str, Any], *, human_ago, tail: str = "") -> str:
         原来一律用 created_at，于是两周前发生、今天才入库的事会被说成
         「几分钟前」，时间和内容对不上，读起来像编的。事件时间（start_time）
         才有意义；两者同一天时本来就是一回事，照旧说「记下的」。
+
+        两个时间戳都得先自己解析一遍再决定说哪句：human_ago 走的是
+        _parse_time，解析不出来会退回「现在」，于是一条时间字段写坏的老记忆
+        会被说成「刚刚的事」——这个谎比原来那个还大。所以对不上格式的不给
+        时间词，直说「时间不明」。
         """
     ev = (r.get("start_time") or "").strip()
     rec = (r.get("created_at") or "").strip()
-    if ev and (not rec or ev[:10] != rec[:10]):
+    ev_ts = _parse_time_cached(ev[:19]) if ev else 0.0
+    rec_ts = _parse_time_cached(rec[:19]) if rec else 0.0
+    if ev_ts and (not rec_ts or ev[:10] != rec[:10]):
         return human_ago(ev) + "的事" + tail
-    return human_ago(rec or ev) + "记下的" + tail
+    if rec_ts:
+        return human_ago(rec) + "记下的" + tail
+    return "时间不明的事" + tail
 
 
 def _doc_tokens(self, r: Dict[str, Any], *, tokenize) -> List[str]:
