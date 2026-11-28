@@ -17,6 +17,20 @@ else:
     )
 
 
+def _when(r: Dict[str, Any], *, human_ago, tail: str = "") -> str:
+    """这条记忆说的是「什么时候的事」，而不是「什么时候被记下来」。
+
+        原来一律用 created_at，于是两周前发生、今天才入库的事会被说成
+        「几分钟前」，时间和内容对不上，读起来像编的。事件时间（start_time）
+        才有意义；两者同一天时本来就是一回事，照旧说「记下的」。
+        """
+    ev = (r.get("start_time") or "").strip()
+    rec = (r.get("created_at") or "").strip()
+    if ev and (not rec or ev[:10] != rec[:10]):
+        return human_ago(ev) + "的事" + tail
+    return human_ago(rec or ev) + "记下的" + tail
+
+
 def _doc_tokens(self, r: Dict[str, Any], *, tokenize) -> List[str]:
     """一条记忆的切词结果，内容没变就复用。
 
@@ -375,9 +389,9 @@ def _fresh_candidates(self, limit: int = 12,
         # 被挤出工作记忆的不主动冒头：还能被问出来，但不该抢话
         if int(r["grade"]) <= 0:
             score *= ZERO_GRADE_WEIGHT
-            r["how"] = human_ago(r["created_at"]) + "记下的（沉下去了）"
+            r["how"] = _when(r, human_ago=human_ago, tail="（沉下去了）")
         else:
-            r["how"] = human_ago(r["created_at"]) + "记下的"
+            r["how"] = _when(r, human_ago=human_ago)
         r.update({"bm25": 0.0, "decay": round(decay, 4), "match": "fresh",
                   "score": round(score, 5), "clues": []})
         out.append(r)
@@ -447,7 +461,7 @@ def activate(self, query: str = "", slots: int = DEFAULT_INJECT_SLOTS,
                 continue
             r = dict(row)
             r.setdefault("clues", [])
-            r.setdefault("how", human_ago(r.get("created_at")))
+            r.setdefault("how", _when(r, human_ago=human_ago))
             r["_route"] = route
             seen.add(mid)
             picked.append(r)
@@ -636,7 +650,7 @@ def render_brief(result: Dict[str, Any], max_chars: int = 420,
     used = 0
     body_budget = inner - used_profiles
     for r in items:
-        line = "- %s：%s" % ((r.get("how") or human_ago(r.get("created_at"))),
+        line = "- %s：%s" % ((r.get("how") or _when(r, human_ago=human_ago)),
                              clip(r.get("summary"), max_item))
         if used + len(line) > body_budget:
             if stats is not None:
