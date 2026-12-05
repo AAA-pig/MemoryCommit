@@ -40,9 +40,15 @@ class WhenTest(object):
         assert _when(r, human_ago=L.human_ago) == "1 周前的事"
 
     def test_same_day_stays_recorded(self):
-        # 同一天发生同一天记，本来就是一回事，别把话拆成两句
-        r = self._row(start_time=_iso(hours_ago=2), created_at=_iso(hours_ago=1))
-        assert _when(r, human_ago=L.human_ago) == "1 小时前记下的"
+        # 同一天发生同一天记，本来就是一回事，别把话拆成两句。
+        # 日期必须写死：用「N 小时前」在凌晨会把两个时间推到不同日期，
+        # 这条测试会假红（曾经真的红过）。
+        ev = "2026-01-15T12:00:00"
+        rec = "2026-01-15T13:00:00"
+        r = self._row(start_time=ev, created_at=rec)
+        got = _when(r, human_ago=L.human_ago)
+        assert got == L.human_ago(rec) + "记下的"
+        assert "的事" not in got
 
     def test_no_start_time_falls_back_to_created_at(self):
         r = self._row(created_at=_iso(days_ago=3))
