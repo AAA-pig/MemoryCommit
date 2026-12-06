@@ -251,6 +251,16 @@ HALF_LIFE_DAYS = 30.0  # 检索的时间半衰期（animaone 用的是 30 天）
 
 MAX_RECALL_LIMIT = 50        # 一次最多唤起多少条，再大就夹住
 
+# 注入前候选池的倍数（P1）。原来三处各写一个 `slots * 3`（兜底处再套
+# max(..., 6)），数字散在代码里，调参时得靠 grep 找三个地方，还容易漏。
+# 实测 2133 次真实注入：真库 1024 条记忆里，单次检索命中位数是 262 条，
+# 但 BM25 分数断崖式下跌——≥top×0.9 的中位只有 1 条，×0.7 是 2 条，
+# ×0.5 才算 5 条。注入 3 条时第 3 名还有第 1 名的 73% 分，池子扩到第 9
+# 名只剩 42%。所以 3 倍池子（slots=3 时 9 条）不是拍脑袋，是卡在分数
+# 还有意义的位置；再放宽只是往排序尾巴里塞噪声，不换来更好的记忆。
+CANDIDATE_POOL_FACTOR = 3     # 候选池 = slots × 这个倍数
+CANDIDATE_POOL_MIN = 6        # 至少给这么多条，免得 slots 给 1 时池子塌成 3
+
 
 HALF_LIFE_ACCESS_BOOST = 0.5  # 每被访问一次，半衰期的对数级加成
 MAX_HALF_LIFE_FACTOR = 5.0    # 访问再多，半衰期最多拉长到 5 倍
@@ -385,6 +395,20 @@ def normalize_limit(limit: Any, default: int = 5) -> int:
     except (TypeError, ValueError):
         n = default
     return max(1, min(MAX_RECALL_LIMIT, n))
+
+
+def candidate_pool_size(slots: int) -> int:
+    """候选池取多少条：slots × 倍数，但有下限。
+
+    这是「排序截断之前」的池子，不是注入条数。take() 之后仍只注入 slots 条。
+    单独成函数是为了让搜索、线索桥、兜底三条路线用同一个口径——原来它们
+    各写各的表达式，还有一处多套了个 max(..., 6)。
+    """
+    try:
+        n = max(0, int(slots))
+    except (TypeError, ValueError):
+        n = 0
+    return max(CANDIDATE_POOL_MIN, n * CANDIDATE_POOL_FACTOR)
 
 
 def effective_half_life(base_half_life: float = HALF_LIFE_DAYS,
