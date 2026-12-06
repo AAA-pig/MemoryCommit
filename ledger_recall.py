@@ -7,13 +7,13 @@ if __package__:
     from .ledger_core import (
         CLUE_ONLY_BASE, CLUE_SORT_BOOST, DEFAULT_INJECT_SLOTS, DENIED_RECALL_WEIGHT,
         LedgerError, ZERO_GRADE_WEIGHT, HALF_LIFE_DAYS, _bm25_scores, _parse_time_cached,
-        clue_weight, normalize_limit, now_str,
+        clue_weight, normalize_limit, now_str, candidate_pool_size,
     )
 else:
     from ledger_core import (
         CLUE_ONLY_BASE, CLUE_SORT_BOOST, DEFAULT_INJECT_SLOTS, DENIED_RECALL_WEIGHT,
         LedgerError, ZERO_GRADE_WEIGHT, HALF_LIFE_DAYS, _bm25_scores, _parse_time_cached,
-        clue_weight, normalize_limit, now_str,
+        clue_weight, normalize_limit, now_str, candidate_pool_size,
     )
 
 
@@ -480,7 +480,7 @@ def activate(self, query: str = "", slots: int = DEFAULT_INJECT_SLOTS,
         return added > 0
 
     if query:
-        hits = [h for h in self.recall(query, limit=max(slots * 3, 6),
+        hits = [h for h in self.recall(query, limit=candidate_pool_size(slots),
                                        scope_key=scope_key, touch=False,
                                        exclude=hidden)
                 if h.get("bm25", 0) > 0 or str(h.get("match", "")).startswith("clue:")]
@@ -489,7 +489,8 @@ def activate(self, query: str = "", slots: int = DEFAULT_INJECT_SLOTS,
     # 线索桥：一个词先撞上线索，再顺着线索牵出记忆（scope 贯穿，R6）
     flashes: List[str] = []
     if query and len(picked) < slots:
-        for cand in self._clue_bridge(query, slots * 3, scope_key, exclude=hidden):
+        for cand in self._clue_bridge(query, candidate_pool_size(slots), scope_key,
+                                      exclude=hidden):
             if len(picked) >= slots:
                 break
             before = len(picked)
@@ -552,10 +553,10 @@ def activate(self, query: str = "", slots: int = DEFAULT_INJECT_SLOTS,
         routes.append("fallback")
         # 兜底候选池给足。老实现池子只有 slots//2=1 条，真库副本里 fresh
         # 第一名 m6 刚进冷却就直接 route=none、items=[]，而 m2/m1/m5/m7
-        # 明明还能用。池子给大（slots*3，至少 6），让不在冷却的候选能进来；
+        # 明明还能用。池子给大（slots × CANDIDATE_POOL_FACTOR，至少 CANDIDATE_POOL_MIN），让不在冷却的候选能进来；
         # 但真正注入的仍只取 slots//2 条，保住 420 预算不被塞满。
-        candidates = self._fresh_candidates(max(slots * 3, 6), scope_key, context,
-                                            exclude=hidden)
+        candidates = self._fresh_candidates(candidate_pool_size(slots), scope_key,
+                                            context, exclude=hidden)
         took = take(candidates, "fallback", cap=max(1, slots // 2))
         if not took:
             # 候选全在冷却里：允许取「最久没露面」的 1 条破例浮现，仍标
