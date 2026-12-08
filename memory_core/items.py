@@ -5,7 +5,7 @@ from .models import ITEM_TYPES
 
 
 def create_item(cx, type, content, source_refs, subject_id, scope,
-                tags="", event_time=None, verified=None) -> str:
+                tags="", event_time=None, verified=None, created_at=None) -> str:
     if type not in ITEM_TYPES:
         raise ValueError("unknown item type: %s" % type)
     if type == "fact" and not source_refs:
@@ -15,7 +15,7 @@ def create_item(cx, type, content, source_refs, subject_id, scope,
             if cx.execute("SELECT 1 FROM mc_raw_source WHERE id=?", (rid,)).fetchone() is None:
                 raise NotFoundError("source %s" % rid)
         iid = storage.next_id(cx, "it")
-        ts = storage.now()
+        ts = created_at or storage.now()   # 迁移/回填原样保留旧时间，新写入才取 now
         cx.execute(
             "INSERT INTO mc_item(id,type,content,status,verified,subject_id,scope,tags,"
             "event_time,revision,src_deleted,created_at,updated_at) "

@@ -66,6 +66,13 @@ def _mark_backfilled(cx, tbl, new_id):
     cx.execute("UPDATE %s SET scope_backfilled=1 WHERE id=?" % tbl, (new_id,))
 
 
+def _old_created(r):
+    """旧行时间原样保留：优先 created_at；profile 无该列则退 updated_at（不丢时间）。"""
+    if "created_at" in r.keys():
+        return r["created_at"]
+    return r["updated_at"] if "updated_at" in r.keys() else None
+
+
 def _locate_sink(old_cx, mid, summary, seq_to_raw):
     """沉淀原文定位：有 anchor seq 按序号范围；否则摘要片段匹配；都不中进人工待核。"""
     seqs = [r["message_seq"] for r in old_cx.execute(
@@ -130,7 +137,9 @@ def migrate(old_cx, new_cx):
                     backfilled = r["scope_key"] is None or str(r["scope_key"]).strip() == ""
                     scope = BACKFILL_SCOPE if backfilled else r["scope_key"]
                     new_id = items.create_item(new_cx, "experience", r["summary"], [], "",
-                                               scope, tags=r["tags"])
+                                               scope, tags=r["tags"],
+                                               created_at=r["created_at"],
+                                               event_time=(r["start_time"] or r["created_at"]))
                     if backfilled:
                         _mark_backfilled(new_cx, "mc_item", new_id)
                         report["backfilled"] += 1
@@ -151,7 +160,8 @@ def migrate(old_cx, new_cx):
             for r in old_cx.execute("SELECT * FROM profile"):
                 if revision.lookup_new(new_cx, r["id"], "profile") is None:
                     new_id = items.create_item(new_cx, "profile", r["fact"], [],
-                                               r["user_id"], BACKFILL_SCOPE)
+                                               r["user_id"], BACKFILL_SCOPE,
+                                               created_at=_old_created(r))
                     _mark_backfilled(new_cx, "mc_item", new_id)
                     revision.map_legacy(new_cx, r["id"], new_id, "profile")
                     report["profile"] += 1
@@ -161,7 +171,8 @@ def migrate(old_cx, new_cx):
             for r in old_cx.execute("SELECT * FROM core_rule"):
                 if revision.lookup_new(new_cx, r["id"], "core_rule") is None:
                     new_id = items.create_item(new_cx, "opinion", r["content"], [], "",
-                                               BACKFILL_SCOPE, tags="persona:" + (r["kind"] or "self"))
+                                               BACKFILL_SCOPE, tags="persona:" + (r["kind"] or "self"),
+                                               created_at=_old_created(r))
                     _mark_backfilled(new_cx, "mc_item", new_id)
                     revision.map_legacy(new_cx, r["id"], new_id, "core_rule")
                     report["core_rule"] += 1

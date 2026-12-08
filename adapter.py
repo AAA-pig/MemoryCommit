@@ -14,7 +14,7 @@ import math
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 if __package__:
     from .sink import _as_text, _as_int, _as_float, _fmt_hit
@@ -66,6 +66,54 @@ def _time_decay(created_at, half_life_days=_HALF_LIFE_DAYS, access_count=0):
     factor = min(1.0 + math.log2(1.0 + n) * _HALF_LIFE_ACCESS_BOOST, _MAX_HALF_LIFE_FACTOR)
     age_days = max(0.0, (time.time() - ts) / 86400.0)
     return 0.5 ** (age_days / max(1e-6, base * factor))
+
+
+# 时间/日期检索：识别常见表达 → 按事件时间精准过滤，治「按日期查不到 → 反复换词连环搜」。
+_SEARCH_SUMMARY_MAX = 200       # memory_search 单条摘要上限，避免长文本撑大下轮上下文 token
+_DAY_SECONDS = 86400
+_EVENING_START = 18 * 3600      # 「晚/那晚」从 18:00 起算
+_DATE_YMD = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
+_DATE_CN = re.compile(r"(\d{1,2})月(\d{1,2})日")
+_DATE_MD = re.compile(r"(?<!\d)(\d{1,2})-(\d{1,2})(?!\d)")
+_REL_DAYS = (("今天", 0), ("今晚", 0), ("昨天", -1), ("昨晚", -1), ("前天", -2))
+
+
+def _parse_time_query(query, now=None):
+    """识别日期/时间表达 → (start_ts, end_ts, residual)；识别不出返回 None。
+
+    支持 YYYY-MM-DD / M月D日 / MM-DD / 今天 / 今晚 / 昨天 / 昨晚 / 前天；含「晚」从 18:00 起。
+    residual 是去掉时间表达后剩下的实词查询（用于联合排序）。只读解析，不碰库。
+    """
+    q = (query or "").strip()
+    if not q:
+        return None
+    now = now or datetime.now(timezone.utc)
+    base = now.date()
+    year = month = day = None
+    residual = q
+    m = _DATE_YMD.search(q)
+    if m:
+        year, month, day = int(m[1]), int(m[2]), int(m[3])
+        residual = q.replace(m[0], " ")
+    else:
+        m = _DATE_CN.search(q) or _DATE_MD.search(q)
+        if m:
+            year, month, day = base.year, int(m[1]), int(m[2])
+            residual = q.replace(m[0], " ")
+    if year is not None:
+        try:
+            day_start = datetime(year, month, day, tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return None                      # 非法日期（13月40日）退回普通检索，不硬编时间
+        start = day_start + (_EVENING_START if "晚" in q else 0)
+        return (start, day_start + _DAY_SECONDS, residual.strip())
+    for word, off in _REL_DAYS:
+        if word in q:
+            d = base + timedelta(days=off)
+            day_start = datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp()
+            start = day_start + (_EVENING_START if word in ("今晚", "昨晚") else 0)
+            return (start, day_start + _DAY_SECONDS, q.replace(word, " ").strip())
+    return None
 
 
 class ToolAdapter:
@@ -438,8 +486,10 @@ class NewCoreEngine:
             if r:
                 refs = [r[0]]
         with storage.tx(self.cx):
+            ts = storage.now()
             iid = items.create_item(self.cx, "experience", summary, refs,
-                                    speaker_id, scope_key, tags=self._norm_tags(tags))
+                                    speaker_id, scope_key, tags=self._norm_tags(tags),
+                                    event_time=(start_time or ts), created_at=ts)
             self._set_item_meta(iid, level=level, importance=float(importance))
             self._commit("记下：" + summary[:24],
                          [{"tbl": "mc_item", "op": "insert", "row_key": iid}])
@@ -447,16 +497,72 @@ class NewCoreEngine:
 
     def recall(self, query="", limit=5, scope_key="", touch=True, expand=True,
                half_life_days=None, min_score=_DEFAULT_MIN_SCORE, exclude=None):
-        hits = self._search_items(query, scope_key, max(1, int(limit)) * 3,
-                                  min_score=min_score, half_life_days=half_life_days,
-                                  expand=expand)
+        lim = max(1, int(limit))
+        tq = _parse_time_query(query)
+        if tq is not None:
+            hits = self._time_search(tq, scope_key, lim, half_life_days)
+        else:
+            hits = self._search_items(query, scope_key, lim * 3, min_score=min_score,
+                                      half_life_days=half_life_days, expand=expand)
         if exclude:
             hits = [h for h in hits if h["id"] not in exclude]
-        hits = hits[:max(1, int(limit))]
+        hits = hits[:lim]
+        for h in hits:
+            if len(h["summary"]) > _SEARCH_SUMMARY_MAX:
+                h["summary"] = h["summary"][:_SEARCH_SUMMARY_MAX]
         if touch and hits:
             for h in hits:
                 self._record_access(h["id"], query, "recall")
         return hits
+
+    def _time_search(self, tq, scope_key, limit, half_life_days=None):
+        """按事件时间 COALESCE(NULLIF(event_time,''), created_at) 过滤 + 排序。
+
+        含其他实词则联合 BM25 排序；纯时间 / 无词面命中则按时间倒序（再按重要性），
+        绝不因「查不到」返回空诱发重复搜。沉淀不入 mc_item（N2），天然不带沉淀。
+        """
+        start, end, residual = tq
+        conds, args = ["status='active'"], []
+        if scope_key:
+            conds.append("scope IN (?, '')")
+            args.append(scope_key)
+        sql = ("SELECT rowid, *, COALESCE(NULLIF(event_time,''), created_at) AS eff_time "
+               "FROM mc_item WHERE " + " AND ".join(conds))
+        half = _HALF_LIFE_DAYS if half_life_days is None else half_life_days
+        inrange = []
+        for r in self.cx.execute(sql, args):
+            r = dict(r)
+            ts = _parse_iso(r.get("eff_time"))
+            if ts is not None and start <= ts < end:
+                inrange.append((r, ts))
+        if not inrange:
+            return []
+        qt = retrieval.tokenize(residual)
+        if qt:
+            docs = [retrieval.tokenize(r["content"] + " " + (r.get("tags") or ""))
+                    for r, _ in inrange]
+            scores = retrieval._bm25(qt, docs)
+            scored = []
+            for (r, ts), s in zip(inrange, scores):
+                if s <= 0:
+                    continue
+                decay = _time_decay(r.get("eff_time"), half,
+                                    int(self.meta_get("acc_n:" + r["id"]) or 0))
+                h = self._hit(r, s * decay, match="time+word")
+                h["bm25"] = round(s, 4)
+                h["decay"] = round(decay, 4)
+                scored.append(h)
+            if scored:
+                scored.sort(key=lambda x: -x["score"])
+                return scored[:max(1, int(limit))]
+        inrange.sort(key=lambda rt: (-rt[1], -float(self._item_meta(rt[0]["id"]).get("importance", 0.5))))
+        out = []
+        for r, ts in inrange[:max(1, int(limit))]:
+            h = self._hit(r, 0.0, match="time")
+            h["decay"] = round(_time_decay(r.get("eff_time"), half,
+                                           int(self.meta_get("acc_n:" + r["id"]) or 0)), 4)
+            out.append(h)
+        return out
 
     def forget(self, memory_id, reason=""):
         memory_id = (memory_id or "").strip()
