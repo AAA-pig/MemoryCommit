@@ -299,3 +299,58 @@ def test_recall_scope_isolation(on_mod, tmp_path):
     both = eng.recall("空调", limit=10, scope_key="sA")
     assert glob["memory_id"] in [h["id"] for h in both]   # 全局 scope='' 可见
     cx.close()
+
+
+def test_package_import_astrbot_style():
+    """AstrBot 以包路径 data.plugins.<name>.adapter 加载插件子模块时，adapter 必须走相对导入。
+
+    真身进程 sys.path 不含插件目录，扁平 `from sink import ...` 会 ModuleNotFoundError。
+    仅靠 spec_from_file_location 咬不住：本测试进程 sys.path 含 PLUGIN_DIR（见文件头），
+    扁平 import 会巧合解析成功。故显式阻断裸顶层插件模块名 + 清掉其 sys.modules 缓存，
+    真实复现包加载环境——把 adapter 改回扁平导入，本测试必须变红（已做回退实验）。
+    """
+    import importlib.util
+    import types
+
+    pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pkg_name = "_fake_pkg_astrbot_mc"
+
+    # 插件目录下的顶层模块名 / 包名：真身包加载时这些裸名不在 sys.path 上，解析不到
+    flat_names = set()
+    for entry in os.listdir(pkg_root):
+        full = os.path.join(pkg_root, entry)
+        if entry.endswith(".py"):
+            flat_names.add(entry[:-3])
+        elif os.path.isdir(full) and os.path.isfile(os.path.join(full, "__init__.py")):
+            flat_names.add(entry)
+
+    class _BlockFlatImport:
+        """模拟 AstrBot：插件目录不在 sys.path，裸顶层名一律解析失败（相对导入不受影响）。"""
+
+        def find_spec(self, fullname, path=None, target=None):
+            if "." not in fullname and fullname in flat_names:
+                raise ModuleNotFoundError(
+                    "blocked flat import %r (AstrBot package-load sim)" % fullname)
+            return None
+
+    # Python 先查 sys.modules 再问 finder；必须清掉已缓存的顶层插件模块，否则绕过阻断
+    saved = {k: sys.modules.pop(k) for k in list(sys.modules)
+             if k.split(".")[0] in flat_names}
+    blocker = _BlockFlatImport()
+    sys.meta_path.insert(0, blocker)
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [pkg_root]
+    sys.modules[pkg_name] = pkg
+    try:
+        spec = importlib.util.spec_from_file_location(
+            f"{pkg_name}.adapter", os.path.join(pkg_root, "adapter.py"))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        assert hasattr(mod, "NewCoreEngine")
+    finally:
+        sys.meta_path.remove(blocker)
+        for k in list(sys.modules):
+            if k == pkg_name or k.startswith(pkg_name + "."):
+                sys.modules.pop(k, None)
+        sys.modules.update(saved)
