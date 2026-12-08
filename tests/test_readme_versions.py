@@ -40,3 +40,13 @@ def test_plugin_version_consistent_everywhere():
     assert m2, "metadata.yaml 里找不到 version"
     assert m2.group(1).strip().strip('"') == ver, "pyproject 与 metadata 版本不一致"
     assert "插件版本 `%s`" % ver in readme, "README 没写当前插件版本"
+
+
+def test_new_core_version_numbers_match_code():
+    """6B：并行新 Core 的独立版本口径也必须与 README 一致，不与旧 8/6/4 混。"""
+    import memory_core
+    from memory_core import storage
+
+    text = _read("README.md")
+    assert "MC_SCHEMA_VERSION = %d" % storage.MC_SCHEMA_VERSION in text
+    assert "新 Core 版本 `%s`" % memory_core.__version__ in text
