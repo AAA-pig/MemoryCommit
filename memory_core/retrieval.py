@@ -7,13 +7,22 @@ LEXICAL_CANDIDATES = 9  # 词法召回条数（与 AGENT_POOL_BUDGET 解耦）
 _CJK = re.compile(r"[一-鿿]")
 _ASCII = re.compile(r"[a-z0-9]+")
 
+# 停用词表（与 ledger_core.STOPWORDS 同口径，新 Core 自包含、不反向依赖旧模块）。
+# 单字虚词撞不出实义，两字皆虚词的 bigram（「在吗」「的我」）更是纯噪声。
+STOPWORDS = {
+    "的", "了", "是", "在", "我", "你", "他", "她", "它", "和", "就", "也",
+    "都", "又", "还", "这", "那", "有", "没", "不", "很", "吗", "呢", "吧",
+    "啊", "呀", "哦", "嗯", "把", "被", "给", "让", "对", "从", "到", "会",
+}
+
 
 def tokenize(text):
     text = (text or "").lower()
     toks = _ASCII.findall(text)
     cjk = _CJK.findall(text)
-    toks.extend(cjk)
-    toks.extend(a + b for a, b in zip(cjk, cjk[1:]))  # CJK bigram
+    toks.extend(c for c in cjk if c not in STOPWORDS)          # 单字停用词不进 token
+    toks.extend(a + b for a, b in zip(cjk, cjk[1:])            # CJK bigram
+                if not (a in STOPWORDS and b in STOPWORDS))    # 两字皆停用词则丢
     return toks
 
 
