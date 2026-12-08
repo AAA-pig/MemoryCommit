@@ -262,12 +262,19 @@ LLM 工具（仅限授权会话；主人通常只把私聊配进 `JJ_MEMORY_OWNE
 
 | 版本号 | 单一来源 | 管什么 |
 |---|---|---|
-| 插件版本 `1.6.1` | `pyproject.toml` 与 `metadata.yaml` | 发布版本，两处必须一致 |
+| 插件版本 `1.7.0` | `pyproject.toml` 与 `metadata.yaml` | 发布版本，两处必须一致 |
 | `SCHEMA_VERSION = 8` | `ledger.py` | 库的表结构 |
 | `DUMP_VERSION = 6` | `ledger.py` | 备份文件的排版 |
 | `CORE_API_VERSION = 4` | `ledger.py` | 宿主能调的公开接口 |
 
 改表结构只动 `SCHEMA_VERSION`，换备份排版只动 `DUMP_VERSION`，公开方法改签名只动 `CORE_API_VERSION`——三者互不代偿。
+
+**并行新 Core（V1.1，1.7.0 起）**：`memory_core/` 是独立演进的纯 Python 子系统，自有版本口径，与上面旧 Ledger 的 8 / 6 / 4 解耦、互不代偿。旧 Ledger 仍是 6 个 llm_tool / 14 个用户指令 / 2 个钩子的生产引擎，行为不变；新 Core 作为并行子系统挂载（`main.py` 里 `self.core`），不 import astrbot，新表一律 `mc_` 前缀独立 schema。旧→新只读迁移见 `memory_core/migration.py`（不动旧 `SCHEMA_VERSION`、不碰线上库）。
+
+| 版本号 | 单一来源 | 管什么 |
+|---|---|---|
+| 新 Core 版本 `1.0.0` | `memory_core/__init__.py` 的 `__version__` | 新子系统发布版本 |
+| `MC_SCHEMA_VERSION = 1` | `memory_core/storage.py` | 新 `mc_` 表结构 |
 
 升级 5→6 的完整流程（三件套备份的确切命令、副本预演的逐表行数对照表、卸载 → 重载 → 验证的七步清单与判定阈值、回滚条件）见 `docs/升级-schema5-to-6-方案.md`。那份是**当时**的操作记录，方法照用，版本号别照抄；v7、v8 都是在这之后自动升上来的纯加法迁移，没有再单独写文档。那里第 0 节有一条踩过的坑：**只读探真库要写 `file:...?mode=ro`，不能加 `immutable=1`**——加了会跳过 WAL，读到 checkpoint 之前的旧快照，看着就像「迁移没跑」。
 

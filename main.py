@@ -55,6 +55,13 @@ except ImportError:  # 直接当脚本跑时
         status_text,
     )
 
+try:
+    from .memory_core import storage as _mc_storage
+    from .memory_core.api import CoreAPI
+except ImportError:
+    from memory_core import storage as _mc_storage
+    from memory_core.api import CoreAPI
+
 if __package__:
     from . import memory_commands as _memory_commands, sink as _sink
 else:
@@ -64,12 +71,14 @@ else:
 PLUGIN_NAME = "astrbot_plugin_memory_commit"
 # 版本号单一来源是 metadata.yaml；这里与之保持一致（一致性由
 # tests/test_r_fixes.py::test_versions_single_source 钉住，改版本要三处同步）
-PLUGIN_VERSION = "1.6.1"
+PLUGIN_VERSION = "1.7.0"
 
 # 账本放在插件外面，换插件、换版本都不会丢，也方便人直接翻
 DATA_DIR = Path(os.environ.get(
     "JJ_MEMORY_DIR", str(Path.home() / ".local" / "share" / "jingjing-memory")))
 DB_PATH = DATA_DIR / "ledger.db"
+# 新 Core 并行子系统独立库（mc_ schema），与旧 ledger.db 分文件，互不干扰
+CORE_DB_PATH = DATA_DIR / "memory_core.db"
 EXPORT_PATH = DATA_DIR / "记忆账本.md"
 BACKUP_DIR = DATA_DIR / "backup"
 # 人格注入预算：与 ledger.persona_text 默认值同口径（降级渲染复用）
@@ -212,6 +221,11 @@ class MemoryCommitPlugin(Star):
         super().__init__(context)
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.ledger = Ledger(str(DB_PATH), durability=DURABILITY)
+        # 6B 并行接入：新 Core 子系统挂载（旧 Ledger 仍是 6 工具/14 指令/2 钩子的
+        # 生产引擎，行为与基线不变）。新 Core 走独立 mc_ 库，供新路径与迁移使用。
+        self._core_cx = _mc_storage.connect(str(CORE_DB_PATH))
+        _mc_storage.init_schema(self._core_cx)
+        self.core = CoreAPI(self._core_cx)
         # 画像块一小时才注入一次，免得每轮都念同样的「用户的事」
         self._profile_injected_at = 0.0
         self.BRIEF_BUDGET = 420
@@ -767,3 +781,7 @@ class MemoryCommitPlugin(Star):
         except Exception as e:
             self._note_failure("退出导出失败", e)
         self.ledger.close()
+        try:
+            self._core_cx.close()
+        except Exception:
+            pass
