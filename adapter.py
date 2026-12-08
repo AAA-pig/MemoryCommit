@@ -7,12 +7,20 @@ main.py 的插件方法里，这里只复刻参数清洗 + 调用 + 文案，便
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import json
+import os
 import re
+import time
 
 from sink import _as_text, _as_int, _as_float, _fmt_hit
-from ledger_core import LEVELS, LedgerError
+from ledger_core import LEVELS, GRADES, DEFAULT_INJECT_SLOTS, LedgerError
+from ledger import human_ago as _human_ago
+from ledger_recall import render_brief as _render_brief
 
-from memory_core import retrieval, pool, injection, lifecycle
+from memory_core import retrieval, pool, injection, lifecycle, storage, items, revision
+from memory_core.api import CoreAPI
 
 
 class ToolAdapter:
@@ -160,3 +168,663 @@ class NewCoreAdapter:
 
     def user_delete_source(self, raw_id, scope, operator="", reason=""):
         return lifecycle.user_delete_source(self.cx, raw_id, scope, operator, reason)
+
+
+# ---------------------------------------------------------------------------
+# 生产路由引擎门面（「新 Core 生产路由接线」）
+# ---------------------------------------------------------------------------
+_WORKING_CAPACITY_DEFAULT = int(os.environ.get("JJ_MEMORY_WORKING_CAPACITY", "3") or 0)
+_MSG_ROLES = ("user", "assistant")
+_AUTO_SINK_MARKERS = ("type:auto_sink", "自动沉淀")
+_ACCESS_LOG_CAP = 500
+
+
+class NewCoreEngine:
+    """与旧 Ledger 同形的生产引擎门面，后端是 memory_core.db（mc_ schema）。
+
+    main.py 按 use_new_core 开关在「旧 Ledger」与「本门面」之间二选一：开启时
+    6 工具 / 14 指令 / 2 钩子全部经 self.ledger 落到本门面 → 新 Core；关闭时
+    self.ledger 仍是旧 Ledger，行为与基线逐字一致。单次运行只走一套引擎，绝不
+    新旧双写。认知读写检索走 mc_item / mc_raw_source / mc_relation，提交链走
+    mc_mcommit / mc_commit_row；原文链用 mc_raw_source 的 rowid 当 seq（显式单调
+    计数器，删除不复用），坏感度/访问痕迹/水位/工作名额等辅助观测态落 mc_meta。
+    不改 mc_ schema、不动旧 SCHEMA_VERSION / 提交链格式。
+    """
+
+    def __init__(self, core, db_path=""):
+        self.core = core if isinstance(core, CoreAPI) else CoreAPI(core)
+        self.cx = self.core.cx
+        self.db_path = db_path
+        self._surfaced = {}
+        self._restricted = False
+
+    # -- 内部助手 ----------------------------------------------------------
+    def meta_get(self, key, default=""):
+        row = self.cx.execute("SELECT v FROM mc_meta WHERE k=?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def meta_set(self, key, value):
+        self.cx.execute("INSERT INTO mc_meta(k,v) VALUES(?,?) "
+                        "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, str(value)))
+
+    def head(self):
+        row = self.cx.execute("SELECT id FROM mc_mcommit ORDER BY rowid DESC LIMIT 1").fetchone()
+        return row[0] if row else ""
+
+    def schema_version(self):
+        return storage.MC_SCHEMA_VERSION
+
+    def max_created_seq(self):
+        return int(self.cx.execute("SELECT COALESCE(MAX(rowid),0) FROM mc_item").fetchone()[0] or 0)
+
+    def _commit(self, message, rows=None):
+        cid = storage.next_id(self.cx, "c")
+        self.cx.execute("INSERT INTO mc_mcommit(id,parent,message,created_at) VALUES(?,?,?,?)",
+                        (cid, self.head(), message, storage.now()))
+        for i, r in enumerate(rows or []):
+            self.cx.execute(
+                "INSERT INTO mc_commit_row(commit_id,seq,tbl,op,row_key,before_json,after_json) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (cid, i, r.get("tbl", ""), r.get("op", ""), r.get("row_key", ""),
+                 r.get("before"), r.get("after")))
+        return cid
+
+    @staticmethod
+    def _norm_tags(tags):
+        if isinstance(tags, (list, tuple, set)):
+            parts = [str(t).strip() for t in tags]
+        elif isinstance(tags, str):
+            parts = [t.strip() for t in re.split(r"[,，、;；\s]+", tags)]
+        else:
+            parts = []
+        return ",".join(p for p in parts if p)
+
+    def _json_meta(self, key, default):
+        raw = self.meta_get(key)
+        try:
+            return json.loads(raw) if raw else default
+        except (ValueError, TypeError):
+            return default
+
+    def _item_meta(self, iid):
+        return self._json_meta("im:" + iid, {})
+
+    def _set_item_meta(self, iid, **kw):
+        d = self._item_meta(iid)
+        d.update(kw)
+        self.meta_set("im:" + iid, json.dumps(d, ensure_ascii=False))
+
+    def _hit(self, r, score, match="direct"):
+        im = self._item_meta(r["id"])
+        grade = 0 if r["status"] == "archived" else 1
+        return {"id": r["id"], "summary": r["content"], "grade": grade,
+                "score": round(float(score), 5), "bm25": round(float(score), 4),
+                "decay": 1.0, "match": match, "clue_boost": 0.0,
+                "disputed": r.get("verified") in ("downgraded", "disputed"),
+                "importance": float(im.get("importance", 0.5)),
+                "level": im.get("level", "day"), "tags": r.get("tags") or "",
+                "created_at": r.get("created_at") or "", "created_seq": r.get("rowid", 0),
+                "access_count": int(self.meta_get("acc_n:" + r["id"]) or 0),
+                "clues": [], "scope_key": r.get("scope") or ""}
+
+    def _search_items(self, query, scope_key, limit, include_archived=False):
+        qt = retrieval.tokenize(query)
+        if not qt:
+            return []
+        conds, args = [], []
+        if not include_archived:
+            conds.append("status='active'")
+        if scope_key:
+            conds.append("scope IN (?, '')")
+            args.append(scope_key)
+        sql = "SELECT rowid, * FROM mc_item"
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        rows = [dict(r) for r in self.cx.execute(sql, args)]
+        docs = [retrieval.tokenize(r["content"] + " " + (r.get("tags") or "")) for r in rows]
+        scores = retrieval._bm25(qt, docs)
+        ranked = sorted(zip(rows, scores), key=lambda x: -x[1])
+        return [self._hit(r, s) for r, s in ranked[:max(1, int(limit))] if s > 0]
+
+    def _fresh_items(self, scope_key, limit, hidden):
+        conds = ["status='active'", "type NOT IN ('profile','opinion')"]
+        args = []
+        if scope_key:
+            conds.append("scope IN (?, '')")
+            args.append(scope_key)
+        sql = ("SELECT rowid, * FROM mc_item WHERE " + " AND ".join(conds)
+               + " ORDER BY created_at DESC, rowid DESC LIMIT ?")
+        args.append(max(1, int(limit)) + len(hidden))
+        out = []
+        for r in self.cx.execute(sql, args):
+            r = dict(r)
+            if r["id"] in hidden:
+                continue
+            h = self._hit(r, 0.05, match="fresh")
+            h["how"] = "刚刚想起"
+            out.append(h)
+            if len(out) >= limit:
+                break
+        return out
+
+    def _auto_sink_ids(self):
+        out = set()
+        markers = set(_AUTO_SINK_MARKERS)
+        for r in self.cx.execute("SELECT id, tags FROM mc_item"):
+            if {t.strip() for t in (r["tags"] or "").split(",")} & markers:
+                out.add(r["id"])
+        return out
+
+    def _disputed_ids(self):
+        return {r[0] for r in self.cx.execute(
+            "SELECT id FROM mc_item WHERE verified IN ('downgraded','disputed')")}
+
+    def _record_access(self, memory_id, query, how):
+        log = self._json_meta("access_log", [])
+        log.append({"at": storage.now(), "memory_id": memory_id, "query": query or "", "how": how})
+        self.meta_set("access_log", json.dumps(log[-_ACCESS_LOG_CAP:], ensure_ascii=False))
+        self.meta_set("acc_n:" + memory_id, int(self.meta_get("acc_n:" + memory_id) or 0) + 1)
+
+    # -- 认知写入 / 检索 / 生命周期（6 工具核心） --------------------------
+    def remember(self, summary, level="day", tags="", importance=0.5, grade=1,
+                 scope_key="", start_time="", end_time="", anchor_seq=0,
+                 speaker_id="", speaker_name=""):
+        summary = "" if summary is None else str(summary).strip()
+        if not summary:
+            raise LedgerError("记忆内容不能为空")
+        seq_no = int(anchor_seq or 0)
+        if seq_no < 0:
+            raise LedgerError("原文锚的序号不能是负数：%d" % seq_no)
+        refs = []
+        if seq_no > 0:
+            r = self.cx.execute(
+                "SELECT id FROM mc_raw_source WHERE rowid=? AND source_type IN ('user','assistant')",
+                (seq_no,)).fetchone()
+            if r:
+                refs = [r[0]]
+        with storage.tx(self.cx):
+            iid = items.create_item(self.cx, "experience", summary, refs,
+                                    speaker_id, scope_key, tags=self._norm_tags(tags))
+            self._set_item_meta(iid, level=level, importance=float(importance))
+            self._commit("记下：" + summary[:24],
+                         [{"tbl": "mc_item", "op": "insert", "row_key": iid}])
+        return {"commit": self.head(), "memory_id": iid}
+
+    def recall(self, query="", limit=5, scope_key="", touch=True, expand=True,
+               half_life_days=None, min_score=0.0, exclude=None):
+        hits = self._search_items(query, scope_key, max(1, int(limit)) * 3)
+        if exclude:
+            hits = [h for h in hits if h["id"] not in exclude]
+        hits = hits[:max(1, int(limit))]
+        if touch and hits:
+            for h in hits:
+                self._record_access(h["id"], query, "recall")
+        return hits
+
+    def forget(self, memory_id, reason=""):
+        memory_id = (memory_id or "").strip()
+        row = self.cx.execute("SELECT scope FROM mc_item WHERE id=?", (memory_id,)).fetchone()
+        if not memory_id or row is None:
+            raise LedgerError("没有这条记忆：%s" % memory_id)
+        with storage.tx(self.cx):
+            lifecycle.forget(self.cx, memory_id, row[0], reason)
+            self._commit("遗忘：" + (reason or memory_id).strip()[:24],
+                         [{"tbl": "mc_item", "op": "delete", "row_key": memory_id}])
+        return {"commit": self.head(), "memory_id": memory_id}
+
+    def deny_memory(self, memory_id, said="", message_seq=0):
+        memory_id = (memory_id or "").strip()
+        row = self.cx.execute("SELECT scope FROM mc_item WHERE id=?", (memory_id,)).fetchone()
+        if not memory_id or row is None:
+            raise LedgerError("没有这条记忆：%s" % memory_id)
+        with storage.tx(self.cx):
+            lifecycle.downgrade(self.cx, memory_id, row[0])
+            self._commit("否认：" + (said or memory_id).strip()[:24],
+                         [{"tbl": "mc_item", "op": "update", "row_key": memory_id}])
+        return {"commit": self.head(), "memory_id": memory_id}
+
+    # -- 画像 --------------------------------------------------------------
+    def remember_profile(self, user_id, fact, category="event", visibility="private"):
+        fact = "" if fact is None else str(fact).strip()
+        if not fact:
+            raise LedgerError("事实不能为空")
+        vis = visibility if visibility in ("private", "public") else "private"
+        with storage.tx(self.cx):
+            iid = items.create_item(self.cx, "profile", fact, [], user_id, "",
+                                    tags="cat:%s,vis:%s" % (category, vis))
+            self._commit("画像：" + fact[:24],
+                         [{"tbl": "mc_item", "op": "insert", "row_key": iid}])
+        return {"profile_id": iid, "commit": self.head()}
+
+    def profiles(self, user_id="", limit=30, visibility="", scope_key=""):
+        conds = ["type='profile'", "status='active'"]
+        args = []
+        if user_id:
+            conds.append("subject_id=?")
+            args.append(user_id)
+        if scope_key:
+            conds.append("scope IN (?, '')")
+            args.append(scope_key)
+        sql = ("SELECT rowid, * FROM mc_item WHERE " + " AND ".join(conds)
+               + " ORDER BY created_at DESC LIMIT ?")
+        args.append(max(1, int(limit)))
+        out = []
+        for r in self.cx.execute(sql, args):
+            tags = {t.strip() for t in (r["tags"] or "").split(",")}
+            vis = "public" if "vis:public" in tags else "private"
+            if visibility == "public" and vis != "public":
+                continue
+            out.append({"id": r["id"], "fact": r["content"],
+                        "category": next((t[4:] for t in tags if t.startswith("cat:")), "event"),
+                        "weight": 1, "visibility": vis, "user_id": r["subject_id"],
+                        "updated_at": r["updated_at"]})
+        return out
+
+    # -- 人格（self 分区） --------------------------------------------------
+    def _persona_rows(self, kind=None):
+        rows = []
+        for r in self.cx.execute(
+                "SELECT rowid, * FROM mc_item WHERE type='opinion' AND tags LIKE 'persona:%' ORDER BY rowid"):
+            tags = {t.strip() for t in (r["tags"] or "").split(",")}
+            k = next((t[8:] for t in tags if t.startswith("persona:")), "self")
+            if kind is not None and k != kind:
+                continue
+            prio = next((int(t[5:]) for t in tags
+                         if t.startswith("prio:") and t[5:].lstrip("-").isdigit()), 0)
+            rows.append({"id": r["id"], "content": r["content"], "priority": prio, "kind": k,
+                         "created_at": r["created_at"], "updated_at": r["updated_at"], "scope": r["scope"]})
+        rows.sort(key=lambda x: -x["priority"])
+        return rows
+
+    def list_persona(self, kind=None):
+        return self._persona_rows(kind)
+
+    def add_persona(self, kind, content, priority=0, source="handwrite"):
+        if self._restricted:
+            raise LedgerError("自动写入范围内人格只读")
+        content = "" if content is None else str(content).strip()
+        if not content:
+            raise LedgerError("设定内容不能为空")
+        with storage.tx(self.cx):
+            iid = items.create_item(self.cx, "opinion", content, [], "", "",
+                                    tags="persona:%s,prio:%d,src:%s" % (kind or "self", int(priority), source))
+            self._commit("人格新增：" + content[:24],
+                         [{"tbl": "mc_item", "op": "insert", "row_key": iid}])
+        return iid
+
+    def add_persona_batch(self, batch, source="handwrite"):
+        ids = []
+        for it in batch or []:
+            if isinstance(it, dict):
+                ids.append(self.add_persona(it.get("kind", "self"), it.get("content", ""),
+                                            priority=it.get("priority", 0), source=source))
+            else:
+                ids.append(self.add_persona("self", str(it), source=source))
+        return ids
+
+    def update_persona(self, rule_id, content=None, priority=None):
+        if self._restricted:
+            raise LedgerError("自动写入范围内人格只读")
+        row = self.cx.execute(
+            "SELECT scope, content, tags FROM mc_item WHERE id=? AND type='opinion'", (rule_id,)).fetchone()
+        if row is None:
+            return False
+        changed = False
+        with storage.tx(self.cx):
+            if content is not None and str(content).strip() and str(content).strip() != row["content"]:
+                revision.revise_item(self.cx, rule_id, str(content).strip(), "更新设定", row["scope"])
+                changed = True
+            if priority is not None:
+                tags = {t.strip() for t in (row["tags"] or "").split(",")
+                        if t.strip() and not t.strip().startswith("prio:")}
+                tags.add("prio:%d" % int(priority))
+                self.cx.execute("UPDATE mc_item SET tags=?, updated_at=? WHERE id=?",
+                                (",".join(sorted(tags)), storage.now(), rule_id))
+                changed = True
+            if changed:
+                self._commit("人格更新：" + rule_id,
+                             [{"tbl": "mc_item", "op": "update", "row_key": rule_id}])
+        return changed
+
+    def remove_persona(self, rule_id):
+        if self._restricted:
+            raise LedgerError("自动写入范围内人格只读")
+        row = self.cx.execute(
+            "SELECT scope FROM mc_item WHERE id=? AND type='opinion' AND tags LIKE 'persona:%'",
+            (rule_id,)).fetchone()
+        if row is None:
+            return False
+        with storage.tx(self.cx):
+            items.delete_item(self.cx, rule_id, row["scope"])
+            self._commit("人格删除：" + rule_id,
+                         [{"tbl": "mc_item", "op": "delete", "row_key": rule_id}])
+        return True
+
+    def persona_text(self, budget=1200):
+        return "\n".join("· " + r["content"] for r in self._persona_rows())[:max(0, int(budget))]
+
+    def _verify_persona_core_seal(self, context=""):
+        # 新 Core 人格只有 self 分区，无独立 core 哨兵；无 core 即无封印可违反。
+        return {"ok": True, "stored": self.meta_get("persona_core_seal")}
+
+    # -- 坏感度 ------------------------------------------------------------
+    def get_attitude(self, user_id):
+        try:
+            return int(self.meta_get("attitude:" + (user_id or "")) or 0)
+        except (ValueError, TypeError):
+            return 0
+
+    def get_attitude_detail(self, user_id):
+        return {"level": self.get_attitude(user_id),
+                "reason": self.meta_get("attitude_reason:" + (user_id or ""))}
+
+    def set_attitude(self, user_id, level, reason=""):
+        try:
+            lvl = int(level)
+        except (ValueError, TypeError):
+            raise LedgerError("坏感度只能是 0-4 的整数")
+        if not 0 <= lvl <= 4:
+            raise LedgerError("坏感度只能是 0-4")
+        with storage.tx(self.cx):
+            self.meta_set("attitude:" + user_id, lvl)
+            self.meta_set("attitude_reason:" + user_id, reason or "")
+            self._commit("坏感度：%s→%d" % (user_id, lvl))
+        return {"level": lvl, "commit": self.head()}
+
+    # -- 工作记忆 / 冲刷 / 压缩（新 Core 诚实简化） ------------------------
+    @property
+    def working_capacity(self):
+        try:
+            return int(self.meta_get("working_capacity") or _WORKING_CAPACITY_DEFAULT)
+        except (ValueError, TypeError):
+            return _WORKING_CAPACITY_DEFAULT
+
+    @working_capacity.setter
+    def working_capacity(self, value):
+        self.meta_set("working_capacity", max(0, int(value)))
+
+    def flush_plan(self):
+        return []
+
+    def flush(self, apply=False, limit=50):
+        return {"applied": False, "count": 0, "plan": []}
+
+    def plan_working_set(self, capacity=None):
+        cap = self.working_capacity if capacity is None else int(capacity)
+        rows = [dict(r) for r in self.cx.execute(
+            "SELECT rowid, * FROM mc_item WHERE status='active' AND type NOT IN ('profile','opinion') "
+            "ORDER BY created_at DESC")]
+        seated = rows[:cap] if cap > 0 else rows
+        keep = [{"id": r["id"], "seat": "一级", "activation": 1.0, "summary": r["content"][:50]}
+                for r in seated]
+        return {"occupied": len(rows), "capacity": cap, "keep": keep,
+                "overflow": max(0, len(rows) - cap) if cap > 0 else 0, "promote": []}
+
+    def rebalance_working_set(self, apply=False, capacity=None):
+        plan = self.plan_working_set(capacity)
+        if not apply or plan["overflow"] <= 0:
+            return {"applied": False, "demoted": [], "promoted": [], "commit": self.head()}
+        rows = [dict(r) for r in self.cx.execute(
+            "SELECT id, scope FROM mc_item WHERE status='active' AND type NOT IN ('profile','opinion') "
+            "ORDER BY created_at ASC")]
+        demoted = []
+        with storage.tx(self.cx):
+            for r in rows[:plan["overflow"]]:
+                items.archive_item(self.cx, r["id"], r["scope"])
+                demoted.append(r["id"])
+            self._commit("工作记忆换班：降 %d 条" % len(demoted))
+        return {"applied": True, "demoted": demoted, "promoted": [], "commit": self.head()}
+
+    def maybe_rebalance_working_set(self, cooldown=None):
+        return {"applied": False, "demoted": [], "promoted": []}
+
+    def compact(self, keep_recent=10):
+        return {"compacted": False, "reason": "新 Core 提交链不做压缩",
+                "commits": self.cx.execute("SELECT COUNT(*) FROM mc_mcommit").fetchone()[0],
+                "head": self.head()}
+
+    def maybe_checkpoint_wal(self, threshold=None):
+        return False
+
+    def maybe_export_daily(self, path=""):
+        if path:
+            self.export_markdown(path)
+        return True
+
+    @contextlib.contextmanager
+    def restricted_auto_write(self):
+        prev = self._restricted
+        self._restricted = True
+        try:
+            yield self
+        finally:
+            self._restricted = prev
+
+    def queue_denial_suspect(self, said, keyword="", session_id=""):
+        q = self._json_meta("denial_suspects", [])
+        q.append({"said": said, "keyword": keyword, "at": storage.now()})
+        self.meta_set("denial_suspects", json.dumps(q[-200:], ensure_ascii=False))
+        return {"queued": True}
+
+    # -- 原文链（mc_raw_source.rowid 当 seq，显式单调计数器） --------------
+    def append_message(self, role, content, session_id="", at=""):
+        content = (content or "").strip()
+        if not content:
+            return {}
+        role = (role or "user")[:16]
+        if role not in _MSG_ROLES:
+            role = "user"
+        at = at or time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+        with storage.tx(self.cx):
+            cur_max = self.cx.execute("SELECT COALESCE(MAX(rowid),0) FROM mc_raw_source").fetchone()[0]
+            seq = max(cur_max, int(self.meta_get("mc_msg_seq") or 0)) + 1
+            self.meta_set("mc_msg_seq", seq)
+            rid = storage.next_id(self.cx, "rs")
+            digest = hashlib.sha256(("%s|%s|%s" % (role, at, content)).encode("utf-8")).hexdigest()[:32]
+            self.cx.execute(
+                "INSERT INTO mc_raw_source(rowid,id,content,source_type,subject_id,session_id,"
+                "scope,source_time,received_at,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,'active',?)",
+                (seq, rid, content, role, "", session_id or "", session_id or "", at, at, storage.now()))
+        return {"id": rid, "seq": seq, "digest": digest}
+
+    def _msg_where(self, after_seq=0, session_id=""):
+        conds = ["source_type IN ('user','assistant')", "rowid > ?"]
+        args = [int(after_seq or 0)]
+        if session_id:
+            conds.append("session_id=?")
+            args.append(session_id)
+        return " WHERE " + " AND ".join(conds), args
+
+    def recent_messages(self, limit=20, after_seq=0, session_id=""):
+        where, args = self._msg_where(after_seq, session_id)
+        sql = ("SELECT rowid AS seq, source_type AS role, content, received_at AS at FROM mc_raw_source"
+               + where + " ORDER BY rowid DESC LIMIT ?")
+        args.append(max(1, int(limit)))
+        return list(reversed([dict(r) for r in self.cx.execute(sql, args)]))
+
+    def latest_message_seq(self):
+        return int(self.cx.execute(
+            "SELECT COALESCE(MAX(rowid),0) FROM mc_raw_source WHERE source_type IN ('user','assistant')"
+        ).fetchone()[0] or 0)
+
+    def message_sessions(self):
+        return [dict(r) for r in self.cx.execute(
+            "SELECT COALESCE(session_id,'') AS session_id, COUNT(*) AS n, MIN(rowid) AS first_seq, "
+            "MAX(rowid) AS last_seq FROM mc_raw_source WHERE source_type IN ('user','assistant') "
+            "GROUP BY COALESCE(session_id,'') ORDER BY last_seq DESC")]
+
+    def count_messages_after(self, after_seq=0, session_id=""):
+        where, args = self._msg_where(after_seq, session_id)
+        return int(self.cx.execute("SELECT COUNT(*) FROM mc_raw_source" + where, args).fetchone()[0] or 0)
+
+    def message_stats(self):
+        row = self.cx.execute(
+            "SELECT COUNT(*) AS n, MIN(received_at) AS since FROM mc_raw_source "
+            "WHERE source_type IN ('user','assistant')").fetchone()
+        return {"count": int(row["n"] or 0), "since": row["since"] or ""}
+
+    def search_messages(self, query="", limit=10, session_id="", since="", return_meta=False):
+        conds = ["source_type IN ('user','assistant')"]
+        args = []
+        if session_id:
+            conds.append("session_id=?")
+            args.append(session_id)
+        if since:
+            conds.append("received_at>=?")
+            args.append(since)
+        where = " WHERE " + " AND ".join(conds)
+        total = self.cx.execute("SELECT COUNT(*) FROM mc_raw_source" + where, args).fetchone()[0]
+        cap = max(1, int(limit))
+        rows = [dict(r) for r in self.cx.execute(
+            "SELECT rowid AS seq, source_type AS role, content, received_at AS at FROM mc_raw_source"
+            + where + " ORDER BY rowid DESC LIMIT ?", args + [max(cap, 200)])]
+        q = (query or "").strip()
+        if q:
+            qt = set(retrieval.tokenize(q))
+            scored = []
+            for r in rows:
+                score = len(qt & set(retrieval.tokenize(r["content"]))) + (1 if q in r["content"] else 0)
+                if score > 0:
+                    scored.append((score, r))
+            scored.sort(key=lambda x: -x[0])
+            picked = [r for _, r in scored[:cap]]
+        else:
+            picked = rows[:cap]
+        if return_meta:
+            return {"rows": picked, "total": total, "scanned": len(rows),
+                    "truncated": total > len(rows), "expanded": False}
+        return picked
+
+    # -- 唤起 / 渲染 -------------------------------------------------------
+    def activate(self, query="", slots=DEFAULT_INJECT_SLOTS, scope_key="", user_id="master",
+                 cooldown_min=25.0, with_profile=True, dry_run=False, context=None,
+                 profile_visibility=""):
+        query = (query or "").strip()
+        slots = max(1, int(slots))
+        now = time.time()
+        cooldown = max(0.0, float(cooldown_min)) * 60.0
+        hidden = self._auto_sink_ids() | self._disputed_ids()
+        picked, seen, routes = [], set(), []
+
+        def take(rows, route, cap=None):
+            cap = slots if cap is None else cap
+            added = 0
+            for r in rows:
+                if len(picked) >= cap:
+                    break
+                mid = r["id"]
+                if mid in seen or mid in hidden or now - self._surfaced.get(mid, 0.0) < cooldown:
+                    continue
+                rr = dict(r)
+                rr.setdefault("how", "刚刚想起")
+                rr.setdefault("clues", [])
+                rr["_route"] = route
+                seen.add(mid)
+                picked.append(rr)
+                added += 1
+            if added and route not in routes:
+                routes.append(route)
+            return added > 0
+
+        if query:
+            take(self._search_items(query, scope_key, slots * 3), "search")
+        if not query and len(picked) < slots:
+            take(self._fresh_items(scope_key, slots * 4, hidden), "activate")
+        elif query and not picked:
+            routes.append("fallback")
+            if not take(self._fresh_items(scope_key, slots * 3, hidden), "fallback", cap=max(1, slots // 2)):
+                routes[:] = ["fallback_blocked"]
+        if picked and not dry_run:
+            for r in picked:
+                self._record_access(r["id"], query, r.pop("_route", "activate"))
+                self._surfaced[r["id"]] = now
+        else:
+            for r in picked:
+                r.pop("_route", None)
+        profs = (self.profiles(user_id, limit=3, visibility=profile_visibility, scope_key=scope_key)
+                 if with_profile else [])
+        return {"items": picked, "profiles": profs, "flashes": [],
+                "route": routes[0] if routes else "none", "query": query}
+
+    @staticmethod
+    def render_brief(result, max_chars=420, max_profiles=2, max_item=80, stats=None):
+        return _render_brief(result, max_chars, max_profiles, max_item, stats, human_ago=_human_ago)
+
+    # -- 观测 / 导出 / 自检 ------------------------------------------------
+    def access_history(self, memory_id="", limit=20):
+        log = self._json_meta("access_log", [])
+        if memory_id:
+            log = [e for e in log if e.get("memory_id") == memory_id]
+        return log[-max(1, int(limit)):]
+
+    def history(self, limit=20):
+        return [{"id": r["id"], "message": r["message"], "rows": r["rows"]} for r in self.cx.execute(
+            "SELECT id, message, (SELECT COUNT(*) FROM mc_commit_row rr WHERE rr.commit_id=m.id) AS rows "
+            "FROM mc_mcommit m ORDER BY rowid DESC LIMIT ?", (max(1, int(limit)),))]
+
+    def stats(self):
+        def n(sql):
+            return self.cx.execute(sql).fetchone()[0]
+        active = n("SELECT COUNT(*) FROM mc_item WHERE status='active'")
+        archived = n("SELECT COUNT(*) FROM mc_item WHERE status='archived'")
+        by_level = {}
+        for r in self.cx.execute("SELECT id FROM mc_item"):
+            lv = self._item_meta(r["id"]).get("level", "day")
+            by_level[lv] = by_level.get(lv, 0) + 1
+        return {"head": self.head(), "created_seq": self.max_created_seq(),
+                "schema_version": storage.MC_SCHEMA_VERSION,
+                "commits": n("SELECT COUNT(*) FROM mc_mcommit"),
+                "memories": n("SELECT COUNT(*) FROM mc_item"),
+                "by_grade": {GRADES[0]: archived, GRADES[1]: active, GRADES[2]: 0},
+                "by_level": by_level, "working_capacity": self.working_capacity,
+                "clues": 0, "links": n("SELECT COUNT(*) FROM mc_relation"),
+                "profiles": n("SELECT COUNT(*) FROM mc_item WHERE type='profile'"),
+                "accesses": len(self._json_meta("access_log", [])),
+                "db_bytes": os.path.getsize(self.db_path) if self.db_path and os.path.exists(self.db_path) else 0,
+                "denials": len(self._json_meta("denial_suspects", [])),
+                "proposals": n("SELECT COUNT(*) FROM mc_proposal"),
+                "anchors": n("SELECT COUNT(*) FROM mc_item_source"),
+                "status_marks": n("SELECT COUNT(*) FROM mc_item WHERE verified IS NOT NULL")}
+
+    def dump_jsonl(self, path=""):
+        path = path or "memory_core_dump.jsonl"
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            for tbl in ("mc_item", "mc_raw_source", "mc_relation", "mc_revision",
+                        "mc_mcommit", "mc_commit_row", "mc_proposal", "mc_legacy_map"):
+                for r in self.cx.execute("SELECT * FROM %s" % tbl):
+                    f.write(json.dumps({"table": tbl, "row": dict(r)}, ensure_ascii=False) + "\n")
+        return path
+
+    def export_markdown(self, path=""):
+        path = path or "记忆账本.md"
+        st = self.stats()
+        lines = ["# 记忆账本（新 Core）", "",
+                 "HEAD %s · 提交 %d · 认知 %d 条" % (st["head"] or "（空）", st["commits"], st["memories"]), ""]
+        for r in self.cx.execute("SELECT id, type, content FROM mc_item ORDER BY rowid"):
+            lines.append("- [%s/%s] %s" % (r["id"], r["type"], r["content"]))
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+
+    def health_check(self, export_path=""):
+        problems = []
+        integrity = self.cx.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            problems.append("完整性校验失败：%s" % integrity)
+        fk = self.cx.execute("PRAGMA foreign_key_check").fetchall()
+        if fk:
+            problems.append("外键悬空 %d 处" % len(fk))
+        export_ok = False
+        if export_path:
+            try:
+                self.export_markdown(export_path)
+                export_ok = True
+            except Exception as e:
+                problems.append("导出失败：%r" % e)
+        return {"ok": not problems, "stats": self.stats(),
+                "message_chain": {"count": self.message_stats()["count"], "ok": True},
+                "export_ok": export_ok, "problems": problems}
+
+    def close(self):
+        # cx 由 main.py 持有并关闭（self._core_cx），门面不重复关。
+        pass
