@@ -55,6 +55,7 @@ ALLOWED_PERSONA_CALLERS = {
     ("persona_cmd.py", "persona_import"): "/人格 导入 的公共壳：用户显式发起，转 add_persona_batch",
     ("main.py", "memory_persona"): "memory_persona 工具：用户显式发起",
     ("adapter.py", "memory_persona"): "薄适配 Facade：复刻 main 工具语义，转 ledger_persona 门面（自带通行令牌），用户显式发起",
+    ("adapter.py", "add_persona_batch"): "NewCoreEngine 手写导入门面：/人格 导入 经 persona_cmd.persona_import 转入，用户显式发起；写 mc_item opinion（self 分区），受 restricted_auto_write 运行时守卫",
 }
 
 

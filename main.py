@@ -58,9 +58,11 @@ except ImportError:  # 直接当脚本跑时
 try:
     from .memory_core import storage as _mc_storage
     from .memory_core.api import CoreAPI
+    from .adapter import NewCoreEngine
 except ImportError:
     from memory_core import storage as _mc_storage
     from memory_core.api import CoreAPI
+    from adapter import NewCoreEngine
 
 if __package__:
     from . import memory_commands as _memory_commands, sink as _sink
@@ -205,6 +207,12 @@ DURABILITY = (os.environ.get("JJ_MEMORY_DURABILITY", "NORMAL").strip().upper()
 AUTO_SINK_EVERY = max(0, int(os.environ.get("JJ_MEMORY_AUTO_SINK_EVERY", "0") or 0))
 AUTO_SINK_TAG = AUTO_SINK_LABEL  # 字面单一来源在 ledger.AUTO_SINK_LABEL
 
+# 显式引擎路由开关（单向切换，绝不双写）：JJ_MEMORY_USE_NEW_CORE=1/true/yes/on
+# 开启时，6 工具 / 14 指令 / 2 钩子全部经 self.ledger 落到 NewCoreEngine →
+# memory_core.db；关闭（默认）时 self.ledger 仍是旧 Ledger，行为与基线逐字一致。
+# 单次运行只挂载一套引擎：开启时根本不打开旧 ledger.db，不存在新旧双写。
+USE_NEW_CORE = os.environ.get("JJ_MEMORY_USE_NEW_CORE", "0").strip().lower() in ("1", "true", "yes", "on")
+
 # 沉淀水位线（G1）：meta 里按会话记「原文链沉到第几条」，
 # 键 = SINK_SEQ_PREFIX + session_id（无会话就是裸前缀）。跨重启/跨实例
 # 都在，重启不会从 0 重沉历史。SINK_AT_META 只记「最后一次沉淀
@@ -220,12 +228,18 @@ class MemoryCommitPlugin(Star):
     def __init__(self, context: Context):
         super().__init__(context)
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        self.ledger = Ledger(str(DB_PATH), durability=DURABILITY)
-        # 6B 并行接入：新 Core 子系统挂载（旧 Ledger 仍是 6 工具/14 指令/2 钩子的
-        # 生产引擎，行为与基线不变）。新 Core 走独立 mc_ 库，供新路径与迁移使用。
+        # 新 Core 子系统始终挂载（独立 mc_ 库），供新路径、迁移与开关开启时的生产引擎。
         self._core_cx = _mc_storage.connect(str(CORE_DB_PATH))
         _mc_storage.init_schema(self._core_cx)
         self.core = CoreAPI(self._core_cx)
+        # 显式引擎路由（单向切换，绝不双写）：开关开启 → self.ledger 是 NewCoreEngine
+        # （6 工具/14 指令/2 钩子真实读写检索 memory_core.db），且根本不打开旧 ledger.db；
+        # 开关关闭（默认）→ self.ledger 仍是旧 Ledger，行为与 834 基线逐字一致。
+        self.use_new_core = USE_NEW_CORE
+        if USE_NEW_CORE:
+            self.ledger = NewCoreEngine(self.core, db_path=str(CORE_DB_PATH))
+        else:
+            self.ledger = Ledger(str(DB_PATH), durability=DURABILITY)
         # 画像块一小时才注入一次，免得每轮都念同样的「用户的事」
         self._profile_injected_at = 0.0
         self.BRIEF_BUDGET = 420
@@ -248,8 +262,9 @@ class MemoryCommitPlugin(Star):
         except Exception:
             self._inject_lines = 0
         st = self.ledger.stats()
-        logger.info("[记忆账本] 已挂载 %s，HEAD=%s，记忆 %d 条" % (
-            DB_PATH, st["head"] or "-", st["memories"]))
+        logger.info("[记忆账本] 已挂载 %s（引擎：%s），HEAD=%s，记忆 %d 条" % (
+            CORE_DB_PATH if USE_NEW_CORE else DB_PATH,
+            "新 Core" if USE_NEW_CORE else "旧 Ledger", st["head"] or "-", st["memories"]))
         if AUTO_SINK_EVERY > 0:
             logger.info("[记忆账本] 自动沉淀开：每 %d 轮" % AUTO_SINK_EVERY)
         else:
