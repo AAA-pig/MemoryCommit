@@ -10,9 +10,11 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import time
+from datetime import datetime, timezone
 
 if __package__:
     from .sink import _as_text, _as_int, _as_float, _fmt_hit
@@ -28,6 +30,42 @@ else:
     from ledger_recall import render_brief as _render_brief
     from memory_core import retrieval, pool, injection, lifecycle, storage, items, revision
     from memory_core.api import CoreAPI
+
+
+# 检索降噪 / 图谱召回参数（与旧 ledger_core 同口径；新 Core 自包含，不改 mc_ schema）。
+_HALF_LIFE_DAYS = 30.0          # 检索时间半衰期（天）
+_HALF_LIFE_ACCESS_BOOST = 0.5   # 每被访问一次，半衰期的对数级加成
+_MAX_HALF_LIFE_FACTOR = 5.0     # 访问再多，半衰期最多拉长到 5 倍
+_GRAPH_BOOST = 0.35             # mc_relation 一跳邻接加分系数（沿用旧 recall 的 0.35）
+_DEFAULT_MIN_SCORE = 0.15       # 检索最低分门槛：低于此分不召回，拦「s>0 就放行」的凑数记忆
+
+
+def _parse_iso(value):
+    """storage.now() 是带偏移的 UTC ISO 串；解析成时间戳，解析不出返回 None。"""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _time_decay(created_at, half_life_days=_HALF_LIFE_DAYS, access_count=0):
+    """30 天半衰期：越旧的记忆检索里越轻但不归零；常被想起的忘得慢（与旧 time_decay 同形）。"""
+    ts = _parse_iso(created_at)
+    if ts is None:
+        return 1.0
+    try:
+        n = max(0, int(access_count or 0))
+    except (TypeError, ValueError):
+        n = 0
+    base = max(1e-6, float(half_life_days or _HALF_LIFE_DAYS))
+    factor = min(1.0 + math.log2(1.0 + n) * _HALF_LIFE_ACCESS_BOOST, _MAX_HALF_LIFE_FACTOR)
+    age_days = max(0.0, (time.time() - ts) / 86400.0)
+    return 0.5 ** (age_days / max(1e-6, base * factor))
 
 
 class ToolAdapter:
@@ -274,7 +312,8 @@ class NewCoreEngine:
                 "access_count": int(self.meta_get("acc_n:" + r["id"]) or 0),
                 "clues": [], "scope_key": r.get("scope") or ""}
 
-    def _search_items(self, query, scope_key, limit, include_archived=False):
+    def _search_items(self, query, scope_key, limit, include_archived=False,
+                      min_score=_DEFAULT_MIN_SCORE, half_life_days=None, expand=True):
         qt = retrieval.tokenize(query)
         if not qt:
             return []
@@ -290,8 +329,57 @@ class NewCoreEngine:
         rows = [dict(r) for r in self.cx.execute(sql, args)]
         docs = [retrieval.tokenize(r["content"] + " " + (r.get("tags") or "")) for r in rows]
         scores = retrieval._bm25(qt, docs)
-        ranked = sorted(zip(rows, scores), key=lambda x: -x[1])
-        return [self._hit(r, s) for r, s in ranked[:max(1, int(limit))] if s > 0]
+        half = _HALF_LIFE_DAYS if half_life_days is None else half_life_days
+        scored = {}
+        for r, s in zip(rows, scores):
+            if s <= 0:
+                continue
+            decay = _time_decay(r.get("created_at"), half,
+                                int(self.meta_get("acc_n:" + r["id"]) or 0))
+            h = self._hit(r, s * decay)
+            h["bm25"] = round(s, 4)
+            h["decay"] = round(decay, 4)
+            scored[r["id"]] = h
+        # 顺藤摸瓜：高分词面命中沿 mc_relation 带一跳邻居（邻接加分 / 扩展召回）
+        if expand and scored:
+            self._expand_graph(scored, scope_key, half, max(1, int(limit)))
+        ranked = sorted(scored.values(), key=lambda x: -x["score"])
+        return [h for h in ranked[:max(1, int(limit))] if h["score"] >= min_score]
+
+    def _expand_graph(self, scored, scope_key, half, seed_n):
+        """沿 mc_relation 一跳：已词面命中的邻居加分，未命中的邻居扩展召回。
+
+        沉淀严格不入 mc_item（N2），mc_relation 永不触及沉淀，故邻接天然不带沉淀；
+        scope 贯穿每一跳（R6），邻层也不跨会话。替代写死的 clue_boost=0.0。
+        """
+        seeds = sorted(scored.values(), key=lambda x: -x["score"])[:seed_n]
+        for seed in seeds:
+            for rel in self.cx.execute(
+                    "SELECT src_id,dst_id,kind FROM mc_relation WHERE src_id=? OR dst_id=?",
+                    (seed["id"], seed["id"])):
+                nid = rel["dst_id"] if rel["src_id"] == seed["id"] else rel["src_id"]
+                nrow = self.cx.execute(
+                    "SELECT rowid,* FROM mc_item WHERE id=? AND status='active'",
+                    (nid,)).fetchone()
+                if nrow is None:
+                    continue
+                nrow = dict(nrow)
+                if scope_key and (nrow.get("scope") or "") not in ("", scope_key):
+                    continue
+                ndecay = _time_decay(nrow.get("created_at"), half,
+                                     int(self.meta_get("acc_n:" + nid) or 0))
+                cand = seed["score"] * _GRAPH_BOOST * ndecay
+                if nid in scored:
+                    if cand > scored[nid]["score"]:
+                        scored[nid]["score"] = round(cand, 5)
+                        scored[nid]["clue_boost"] = round(_GRAPH_BOOST, 3)
+                        scored[nid]["match"] = "direct+graph"
+                else:
+                    h = self._hit(nrow, cand, match="graph:" + (rel["kind"] or ""))
+                    h["bm25"] = 0.0
+                    h["decay"] = round(ndecay, 4)
+                    h["clue_boost"] = round(_GRAPH_BOOST, 3)
+                    scored[nid] = h
 
     def _fresh_items(self, scope_key, limit, hidden):
         conds = ["status='active'", "type NOT IN ('profile','opinion')"]
@@ -358,8 +446,10 @@ class NewCoreEngine:
         return {"commit": self.head(), "memory_id": iid}
 
     def recall(self, query="", limit=5, scope_key="", touch=True, expand=True,
-               half_life_days=None, min_score=0.0, exclude=None):
-        hits = self._search_items(query, scope_key, max(1, int(limit)) * 3)
+               half_life_days=None, min_score=_DEFAULT_MIN_SCORE, exclude=None):
+        hits = self._search_items(query, scope_key, max(1, int(limit)) * 3,
+                                  min_score=min_score, half_life_days=half_life_days,
+                                  expand=expand)
         if exclude:
             hits = [h for h in hits if h["id"] not in exclude]
         hits = hits[:max(1, int(limit))]
@@ -708,6 +798,10 @@ class NewCoreEngine:
                  profile_visibility=""):
         query = (query or "").strip()
         slots = max(1, int(slots))
+        # 纯虚词 / 短闲聊（「在吗」「嗯嗯」）切不出实词：直接空返回，绝不 fallback 硬塞
+        # 最新记忆。显式空串 query="" 是 /记忆唤起 的正常 fresh 语义，不在此列（兼容旧契约）。
+        if query and not retrieval.tokenize(query):
+            return {"items": [], "profiles": [], "flashes": [], "route": "none", "query": query}
         now = time.time()
         cooldown = max(0.0, float(cooldown_min)) * 60.0
         hidden = self._auto_sink_ids() | self._disputed_ids()
