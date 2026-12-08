@@ -14,13 +14,20 @@ import os
 import re
 import time
 
-from sink import _as_text, _as_int, _as_float, _fmt_hit
-from ledger_core import LEVELS, GRADES, DEFAULT_INJECT_SLOTS, LedgerError
-from ledger import human_ago as _human_ago
-from ledger_recall import render_brief as _render_brief
-
-from memory_core import retrieval, pool, injection, lifecycle, storage, items, revision
-from memory_core.api import CoreAPI
+if __package__:
+    from .sink import _as_text, _as_int, _as_float, _fmt_hit
+    from .ledger_core import LEVELS, GRADES, DEFAULT_INJECT_SLOTS, LedgerError
+    from .ledger import human_ago as _human_ago
+    from .ledger_recall import render_brief as _render_brief
+    from .memory_core import retrieval, pool, injection, lifecycle, storage, items, revision
+    from .memory_core.api import CoreAPI
+else:
+    from sink import _as_text, _as_int, _as_float, _fmt_hit
+    from ledger_core import LEVELS, GRADES, DEFAULT_INJECT_SLOTS, LedgerError
+    from ledger import human_ago as _human_ago
+    from ledger_recall import render_brief as _render_brief
+    from memory_core import retrieval, pool, injection, lifecycle, storage, items, revision
+    from memory_core.api import CoreAPI
 
 
 class ToolAdapter:
