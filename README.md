@@ -269,7 +269,7 @@ LLM 工具（仅限授权会话；主人通常只把私聊配进 `JJ_MEMORY_OWNE
 
 改表结构只动 `SCHEMA_VERSION`，换备份排版只动 `DUMP_VERSION`，公开方法改签名只动 `CORE_API_VERSION`——三者互不代偿。
 
-**并行新 Core（V1.1，1.7.0 起）**：`memory_core/` 是独立演进的纯 Python 子系统，自有版本口径，与上面旧 Ledger 的 8 / 6 / 4 解耦、互不代偿。旧 Ledger 仍是 6 个 llm_tool / 14 个用户指令 / 2 个钩子的生产引擎，行为不变；新 Core 作为并行子系统挂载（`main.py` 里 `self.core`），不 import astrbot，新表一律 `mc_` 前缀独立 schema。旧→新只读迁移见 `memory_core/migration.py`（不动旧 `SCHEMA_VERSION`、不碰线上库）。
+**并行新 Core（V1.1，1.7.0 起）**：`memory_core/` 是独立演进的纯 Python 子系统，自有版本口径，与上面旧 Ledger 的 8 / 6 / 4 解耦、互不代偿。新 Core 不 import astrbot，新表一律 `mc_` 前缀独立 schema，支持通过环境变量 **`JJ_MEMORY_USE_NEW_CORE=1`**（默认 `0` 走旧 `Ledger`）经 `adapter.py::NewCoreEngine` 实现**单向切换**（绝不双写，开启时读写独立 `memory_core.db`，旧 `ledger.db` 原样保留作回滚保底）。能力涵盖原文/认知分离、提案挂起确认（`mc_proposal`）、停用词过滤 + `min_score` + 时间衰减 + `mc_relation` 一跳图谱召回、日期时间检索（`event_time`）、6 语义生命周期与墓碑化、只读迁移（`memory_core/migration.py`）及检索遥测评估（`memory_core/evaluation.py`）。
 
 | 版本号 | 单一来源 | 管什么 |
 |---|---|---|
