@@ -1,5 +1,5 @@
 """新 Core 稳定门面：聚合各服务，供适配层/Agent 调用，不依赖 astrbot。"""
-from . import storage, sources, items, relations, revision, permissions, budget, workflow
+from . import storage, sources, items, relations, revision, permissions, budget, workflow, evaluation
 
 
 class CoreAPI:
@@ -67,3 +67,10 @@ class CoreAPI:
 
     def list_proposals(self, scope, status=None):
         return workflow.list_proposals(self.cx, scope, status)
+
+    # 检索遥测评估（方案 5.4）
+    def record_eval(self, query_len, candidates, hits, **kw):
+        return evaluation.record_eval(self.cx, query_len, candidates, hits, **kw)
+
+    def evaluation_summary(self):
+        return evaluation.summarize_eval(self.cx)
