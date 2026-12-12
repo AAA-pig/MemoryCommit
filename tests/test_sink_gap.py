@@ -289,3 +289,34 @@ def test_message_session_stats_and_counts(mod, plugin):
     assert plugin.ledger.count_messages_after(0, session_id="A") == 3
     assert plugin.ledger.count_messages_after(3, session_id="A") == 0
     assert plugin.ledger.count_messages_after(0) == 5
+
+
+def test_auto_sink_turn_count_is_per_session(mod, monkeypatch, tmp_path):
+    """轮次计数按会话分桶：话少会话不借话多会话的名额提前触发沉淀。
+
+    阈值 3。A 聊 2 轮、B 聊 1 轮——没有任何会话自己攒满 3 轮，
+    此时不该有任何沉淀。旧实现是实例级单例计数（2+1=3 达阈值），
+    会在 B 这一轮把 B 仅有的 1 轮原文提前折成索引；回退成单例，
+    下面的「0 条」立刻变 1。
+    """
+    B = "456:FriendMessage:2"
+    (tmp_path / "owners.json").write_text(
+        '{"owners": ["%s", "%s"]}' % (UMO, B), encoding="utf-8")
+    monkeypatch.setattr(mod, "AUTO_SINK_EVERY", 3)
+    p = mod.MemoryCommitPlugin(None)
+
+    def chat(umo, text, reply):
+        asyncio.run(p.inject_memory(_Event(text, umo), _Req(text)))
+        asyncio.run(p.record_reply(_Event("", umo), _Resp(reply)))
+
+    for i in range(2):
+        chat(UMO, "A 的话 %d：空调 26 度" % i, "好 %d" % i)
+    chat(B, "B 的话：周末去爬山", "好")
+    assert _sink_rows(p) == 0, "没有会话攒满 3 轮，不该有沉淀"
+
+    for i in range(2):
+        chat(B, "B 的续 %d：山顶风很大" % i, "嗯 %d" % i)
+    assert _sink_rows(p) == 1
+    row = p.ledger._query_one(
+        "SELECT scope_key FROM memory WHERE tags LIKE '%type:auto_sink%'")
+    assert row["scope_key"] == B

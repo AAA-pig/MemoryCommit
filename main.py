@@ -252,8 +252,9 @@ class MemoryCommitPlugin(Star):
         self._maintain_tick = 0
         # 写路径异常计数：失败不再只留一行日志
         self.failures = FailureCounter()
-        # 自动沉淀：距离上一次沉淀又聊了几轮、上次沉到原文链的哪个序号
-        self._turn_since_sink = 0
+        # 自动沉淀：各会话距离上一次沉淀各聊了几轮（按 session 分桶，
+        # 多会话不共享名额，话少的会话才攒得满）、上次沉到原文链的哪个序号
+        self._turn_sink = {}
         self._last_sink_seq = 0
         try:
             if INJECT_LOG.exists():
@@ -306,8 +307,8 @@ class MemoryCommitPlugin(Star):
         """
         if AUTO_SINK_EVERY <= 0:
             return {}
-        self._turn_since_sink += 1
-        if self._turn_since_sink < AUTO_SINK_EVERY:
+        self._turn_sink[session_id] = self._turn_sink.get(session_id, 0) + 1
+        if self._turn_sink[session_id] < AUTO_SINK_EVERY:
             return {}
         rows = self.ledger.recent_messages(limit=AUTO_SINK_EVERY * 2,
                                            after_seq=self._sink_watermark(session_id),
@@ -333,7 +334,7 @@ class MemoryCommitPlugin(Star):
         new_wm = max(int(r["seq"]) for r in rows)
         self._last_sink_seq = new_wm
         self._write_sink_marks(session_id, new_wm)
-        self._turn_since_sink = 0
+        self._turn_sink[session_id] = 0
         return res
 
     def _sink_watermark(self, session_id: str = "",
