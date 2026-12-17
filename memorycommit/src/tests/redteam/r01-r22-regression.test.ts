@@ -7,14 +7,12 @@ import {
   makeCore,
   seedTwoDayFact,
   spanOf,
-  OWNER,
   NOT_OWNER,
   FIXED_NOW,
 } from '../helpers.js';
 import {
   BulkHighImpactApprovalError,
   assertBulkApprovalAllowed,
-  checkTombstones,
   computeSaltedContentHash,
   createCoreStorageRegistry,
   deterministicLeakScan,
@@ -22,9 +20,7 @@ import {
   evaluateConfirmationQuota,
   fenceUntrustedData,
   buildFencedJsonTaskPrompt,
-  makeTombstoneFromContent,
   prepareLegacyImport,
-  validateProposalSchema,
 } from '../../index.js';
 import type { ConfirmationQueueEntry, EgressContext, MemoryItem } from '../../index.js';
 

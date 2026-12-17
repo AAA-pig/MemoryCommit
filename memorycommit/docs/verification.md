@@ -233,3 +233,15 @@
 - E：live-scale test 加 900 hot items + 60 sources + 300KB migrationReports；before 3212309 B → after 1914299 B，ratio .5959（40–60%，≈2MB）；verification 标记错位和 orphan blockquote 修复；`.temp/promote_verify_report.mjs` 及本轮 live-copy 删除。
 - 最终：TS **152 passed**，Python **55 passed**；Python line96.04%/branch92.93%/combined95.24%；TS line91.28%/branch75.39%/funcs85.57%；coverage gate pass。
 - live-copy（已删）：before active0 / candidate895 / pinned128 / planFlush596 / maxPressure193.212 / eventSeq1093；dry-run selected895；promoted895 pinned895 skipped0；after active895 / candidate0 / pinned895 / planFlush0 / audit.pinned895；128/128 pre-pinned 仍 corePinned；forgetItem 命中 promoted legacy item m9，tomb_000001 新增（tombstones1→2）；原 state hash ded93964…511a940 未变。before planFlush 596 而非题述601：D guard 使 5 个 lastAccessSeq/createdSeq 双缺 candidate（非 pinned）不再进入 plan。
+
+
+## 2026-12-18 工程化门禁（lint / check / githooks / CI-CD）
+
+- 新增 `tools/lint.py`（full repo 或 `--staged`）：UTF-8/LF、BOM、尾空、末换行、冲突标记、禁入数据后缀；Python compile、JSON/TOML parse、`.mjs` node --check。
+- 新增 `memorycommit/tsconfig.lint.json` + `npm run lint`（noUnusedLocals/noUnusedParameters/noImplicitReturns）；清除16个存量 unused import/local；新增 `npm run check`（TS lint + typecheck + test:coverage）。
+- 新增 `tools/check.py`：repo lint → TS lint → typecheck → TS tests → Python tests → coverage gate → git diff check；本机实际运行 **ALL PASSED (8 steps)**。
+- githooks：pre-commit 在隐私数据拦截后跑 `tools/lint.py --staged` + `npm run lint`；新增 pre-push 跑完整 `python tools/check.py`；setup hook 提示同步。
+- CI/CD：`.github/workflows/ci.yml`（push/PR/workflow_dispatch 跑 tools/check.py）；`.github/workflows/release.yml`（v* tag → 复验 → zip + SHA256SUMS → gh release create）。新增 requirements-dev.txt 与 .editorconfig。
+- 当前：TS 152 passed、Python 55 passed；Python 96.04/92.93/95.24；TS 91.28/75.39/85.57；coverage gate pass。
+
+- 实际运行：`python tools/check.py` ALL PASSED (8 steps)；`npm run check` pass；Git Bash 真跑 pre-commit pass（26 staged），staged 尾空探针 exit1，unused local TS 探针 exit1；pre-push 首次因 `.editorconfig` 尾空行被 `git diff --cached --check` 拒绝，修复后 ALL PASSED；两份 workflow YAML 解析成功（ci 1 job/6 steps，release 1 job/8 steps）。

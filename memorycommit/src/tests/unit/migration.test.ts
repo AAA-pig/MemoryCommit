@@ -7,7 +7,6 @@ import {
   classifyLegacyRecord,
   normalizeLegacyTime,
   prepareLegacyImport,
-  applyLegacyImportToState,
   verifyAuditReport,
   contentChecksum,
   openLegacyArchiveReadOnly,

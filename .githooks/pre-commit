@@ -42,4 +42,37 @@ if [ -n "$blocked" ]; then
     exit 1
 fi
 
+# --- 静态 lint 第二道：staged 文本/语法 + TS lint ---
+ROOT=$(git rev-parse --show-toplevel) || exit 1
+cd "$ROOT" || exit 1
+
+if [ -x ".venv/Scripts/python.exe" ]; then
+    PYTHON=".venv/Scripts/python.exe"
+elif [ -x ".venv/bin/python" ]; then
+    PYTHON=".venv/bin/python"
+elif command -v python >/dev/null 2>&1; then
+    PYTHON=python
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON=python3
+else
+    echo "pre-commit: 找不到 Python，无法运行 lint" >&2
+    exit 1
+fi
+
+"$PYTHON" tools/lint.py --staged || {
+    echo "提交被拒：staged 文件未通过 repo lint（python tools/lint.py --staged）" >&2
+    exit 1
+}
+
+if command -v npm >/dev/null 2>&1 && [ -d memorycommit/node_modules ]; then
+    (cd memorycommit && npm run --silent lint) || {
+        echo "提交被拒：TS lint 未通过（cd memorycommit && npm run lint）" >&2
+        exit 1
+    }
+else
+    echo "pre-commit: npm 或 memorycommit/node_modules 不存在，无法运行 TS lint" >&2
+    echo "  先执行: cd memorycommit && npm ci" >&2
+    exit 1
+fi
+
 exit 0

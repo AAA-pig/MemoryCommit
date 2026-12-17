@@ -1,4 +1,3 @@
-import type { MemorySource } from '../core/types/source-item.js';
 import type { StorageLayoutConfig } from '../core/types/storage-layout.js';
 import { detectHighImpactDomains } from '../core/gate-write/high-impact.js';
 import { openLegacyArchiveReadOnly, type LegacyImportRow } from './importer.js';

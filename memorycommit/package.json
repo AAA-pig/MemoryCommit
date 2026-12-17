@@ -21,7 +21,9 @@
     "local-model:check": "npm run build && node scripts/check-local-model.mjs",
     "local-model:check:smoke": "npm run build && node scripts/check-local-model.mjs --smoke",
     "test:coverage": "npm run build && node --experimental-test-coverage --test-coverage-lines=90 --test-coverage-exclude=dist/tests/** --test-coverage-exclude=scripts/** scripts/run-tests.mjs",
-    "promote:legacy": "npm run build && node scripts/promote_legacy_candidates.mjs"
+    "promote:legacy": "npm run build && node scripts/promote_legacy_candidates.mjs",
+    "lint": "tsc -p tsconfig.lint.json",
+    "check": "npm run lint && npm run typecheck && npm run test:coverage"
   },
   "devDependencies": {
     "@types/node": "26.6.6",

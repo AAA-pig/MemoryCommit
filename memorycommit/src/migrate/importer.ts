@@ -1,11 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
-import type { ItemKind, ItemStatus, TimeQuality, DisclosureLevel, FrameType } from '../core/types/constitution.js';
+import type { ItemKind, TimeQuality, DisclosureLevel, FrameType } from '../core/types/constitution.js';
 import { FRAME_TYPES } from '../core/types/constitution.js';
 import type { EvidenceSpan, MemoryItem, MemorySource } from '../core/types/source-item.js';
 import type { SuppressionRecord, TombstoneRecord } from '../core/types/ledger-egress.js';
 import type { CoreState } from '../core/store/db.js';
 import { checkTombstones, makeTombstoneFromContent } from '../core/ledger/tombstone.js';
-import { computeSaltedContentHash } from '../core/ledger/fingerprint.js';
 import { assertLegacyArchivePath, resolveStorageLayout } from '../core/storage/layout-resolver.js';
 import type { StorageLayoutConfig } from '../core/types/storage-layout.js';
 import { classifyLegacyRecord, type LegacyClass, type LegacyRecord } from './classifier.js';

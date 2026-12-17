@@ -1,7 +1,7 @@
 import type { ReasonCode } from '../types/constitution.js';
 import type { SuppressionRecord, TombstoneRecord } from '../types/ledger-egress.js';
 import type { MemoryItem } from '../types/source-item.js';
-import { computeSaltedContentHash, normalizeSlot, subjectTopicKey } from './fingerprint.js';
+import { computeSaltedContentHash, normalizeSlot } from './fingerprint.js';
 
 export interface TombstoneCheckInput {
   readonly subject: string;

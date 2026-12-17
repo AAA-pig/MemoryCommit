@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createCoreStorageRegistry, openMemoryCore } from '../../index.js';
 import { computeSaltedContentHash } from '../../core/ledger/fingerprint.js';
-import { addSource, buildProposal, commitOnSnapshot, makeCore, OWNER, seedTwoDayFact, spanOf } from '../helpers.js';
+import { addSource, commitOnSnapshot, makeCore, OWNER, seedTwoDayFact, spanOf } from '../helpers.js';
 
 test('deletion safety: addTombstone retires an existing matching item', async () => {
   const core = makeCore();

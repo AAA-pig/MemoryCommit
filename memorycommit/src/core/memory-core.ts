@@ -76,7 +76,6 @@ import {
 } from './confirm-queue/confirmation-queue.js';
 import {
   LeakChecker,
-  type LeakCheckerOptions,
   type LocalModelLeakDetector,
 } from './gate-egress/leak-checker.js';
 import {

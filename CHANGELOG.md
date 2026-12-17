@@ -10,6 +10,15 @@
 - Dreaming 自动周期调度：MemoryCore.runDreamingCycle 冻结快照→严格 JSON 模型→既有 commitProposal；DreamingCycleGuard 预算、quote 校验、无模型 no-op；state.meta 持久节流；/记忆 做梦 手动入口。
 - 长期检索质量评测 retrieval_eval.py：只读 state copy、self-recall + golden cases、JSONL 趋势；handle_request housekeeping 默认每 24h 后台跑，不阻塞回复。
 
+## 2026-12-18 工程化门禁 — lint / check / githooks / CI-CD
+
+- Repo lint `tools/lint.py` (staged or all): UTF-8/LF/BOM/trailing whitespace/final newline/conflict markers/private data suffixes; Python compile, JSON/TOML parse, .mjs node --check.
+- TS lint `tsconfig.lint.json` + `npm run lint` (unused locals/params, noImplicitReturns); 16 existing unused imports/locals removed; `npm run check` = lint + typecheck + test:coverage.
+- `tools/check.py` runs repo lint → TS lint → typecheck → TS tests → Python tests → coverage gate → git diff check; actual run ALL PASSED (8 steps).
+- githooks: pre-commit = private-data guard + staged lint + TS lint; new pre-push = full tools/check.py. Setup messages synced.
+- GitHub Actions: `ci.yml` on push/PR/workflow_dispatch; `release.yml` on v* tags builds zip+SHA256SUMS and creates a GitHub Release after check. Added requirements-dev.txt, .editorconfig.
+- Final: TS 152 passed, Python 55 passed; TS coverage 91.28%/75.39%/85.57%; Python 96.04%/92.93%/95.24%; gate pass.
+
 ## 2.0.0 Round-3 验收修正 — 2026-12-17
 
 - Legacy promotion pins: promoteCandidatesToActive(..., {pin:true}) sets corePinned, records promotionAudits[].pinned; CLI passes pin:true; commitProposal/forgetItem remain available on pinned items; live-copy verified 895 promoted+pinned, 128 prior pinned retained, planFlush 0.

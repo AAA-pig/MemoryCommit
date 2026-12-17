@@ -16,10 +16,7 @@ import {
   workingActivation,
   buildAutoSinkSummary,
   parseBackup,
-  serializeBackup,
   BackupFormatError,
-  MemoryCore,
-  InMemoryStore,
 } from '../../index.js';
 import type { MemoryItem, MemorySource } from '../../index.js';
 import { addSource, makeCore, seedTwoDayFact, spanOf } from '../helpers.js';
@@ -169,8 +166,8 @@ test('flushPressure: missing or non-finite access seq means zero pressure and is
 
 test('auto-sink: builds deterministic summary from new session sources, then updates cursor', async () => {
   const core = makeCore();
-  const a = await addSource(core, { rawText: '我最近在学做苹果派。', sessionId: 'sess-a' });
-  const b = await addSource(core, { rawText: '苹果派要放肉桂。', sessionId: 'sess-a', speaker: 'assistant' });
+  await addSource(core, { rawText: '我最近在学做苹果派。', sessionId: 'sess-a' });
+  await addSource(core, { rawText: '苹果派要放肉桂。', sessionId: 'sess-a', speaker: 'assistant' });
   await addSource(core, { rawText: '其他会话', sessionId: 'sess-b' });
   const first = await core.autoSink('sess-a');
   assert.equal(first.created, true);

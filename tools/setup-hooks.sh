@@ -11,6 +11,7 @@ set -e
 
 git config core.hooksPath .githooks
 
-echo "已启用提交拦截：core.hooksPath = $(git config core.hooksPath)"
+echo "已启用 hooks：core.hooksPath = $(git config core.hooksPath)"
+echo "pre-commit: 隐私数据拦截 + staged lint + TS lint；pre-push: 完整 tools/check.py"
 echo "暂存了 .db / .jsonl / data/ / 记忆账本 的文件会被拒绝提交。"
 echo "确实要放行：git commit --no-verify"

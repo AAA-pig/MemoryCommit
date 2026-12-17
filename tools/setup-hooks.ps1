@@ -14,6 +14,7 @@ $ErrorActionPreference = "Stop"
 git config core.hooksPath .githooks
 
 $path = git config core.hooksPath
-Write-Host "已启用提交拦截：core.hooksPath = $path"
+Write-Host "已启用 hooks：core.hooksPath = $path"
+Write-Host "pre-commit: 隐私数据拦截 + staged lint + TS lint；pre-push: 完整 tools/check.py"
 Write-Host "暂存了 .db / .jsonl / data/ / 记忆账本 的文件会被拒绝提交。"
 Write-Host "确实要放行：git commit --no-verify"

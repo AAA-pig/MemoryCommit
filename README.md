@@ -30,6 +30,23 @@ cd ..
 覆盖门禁：全项目源码行 ≥90%（当前 Python 源 96.04%、TS 源 91.28%），另保留 `main.py` 行+分支 100%（47 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 
+## 质量门禁
+
+```powershell
+python tools/lint.py                 # repo lint
+cd memorycommit
+npm run lint                         # TS lint（unused + noImplicitReturns）
+npm run typecheck
+npm run check                        # TS lint + typecheck + test:coverage
+cd ..
+python tools/check.py                # 全量：repo lint → TS lint/typecheck → TS+Python tests → coverage → git diff check
+```
+
+- 依赖：`requirements-dev.txt`（pytest/coverage）；`cd memorycommit; npm ci`。
+- Git hooks：`sh tools/setup-hooks.sh` 或 `powershell -ExecutionPolicy Bypass -File tools/setup-hooks.ps1` 启用
+  `core.hooksPath=.githooks`。`pre-commit` 在原有私人数据拦截后跑 `tools/lint.py --staged` + `npm run lint`；`pre-push` 跑完整 `python tools/check.py`。
+- GitHub Actions：`.github/workflows/ci.yml` 在 push/PR 跑 `python tools/check.py`；`.github/workflows/release.yml` 在 `v*` tag 复验后生成 zip、SHA256SUMS 并创建 GitHub Release。
+
 ## 命令（owner）
 
 `/记忆` 子命令：

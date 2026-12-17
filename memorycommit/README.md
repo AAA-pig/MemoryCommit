@@ -15,6 +15,8 @@ cd C:\Users\20708\Desktop\_sandbox_clean\memorycommit
 npm install           # devDependencies only
 npm run build         # → dist/ ，含 dist/bridge/cli.js
 npm run typecheck
+npm run lint          # TS lint（unused + noImplicitReturns）
+npm run check         # lint + typecheck + test:coverage
 npm test
 ```
 
