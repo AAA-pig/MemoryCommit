@@ -1,0 +1,1195 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  FrameType,
+  HighImpactDomain,
+  ItemStatus,
+  ReasonCode,
+  SourceState,
+  TimeQuality,
+} from './types/constitution.js';
+import type {
+  CommitReceipt,
+  RejectionLogEntry,
+} from './types/proposal-receipt.js';
+import type { MemoryItem, MemorySource, SourceProvenance, EvidenceSpan } from './types/source-item.js';
+import type { PersonaEntry, SuppressionRecord, TombstoneRecord } from './types/ledger-egress.js';
+import type { StorageLayoutConfig } from './types/storage-layout.js';
+import type { DreamingCycle, DreamingSnapshot } from './dreaming/snapshot-builder.js';
+import {
+  buildDreamingSnapshot,
+  toStoredSnapshot,
+} from './dreaming/snapshot-builder.js';
+import { archiveExpiredHypotheses } from './dreaming/dreaming-guard.js';
+import {
+  computeProposalDigest,
+  commitProposal as runCommitPipeline,
+  type CommitAlert,
+  type CommitDependencies,
+  type PersistItemParams,
+} from './gate-write/commit-pipeline.js';
+import { countDistinctUtcDays } from './gate-write/admission-engine.js';
+import { detectHighImpactDomains } from './gate-write/high-impact.js';
+import { searchMemoryItems, type MemorySearchHit } from './search.js';
+import {
+  planWorkingSet,
+  type AccessLogEntry,
+  type WorkingSetPlan,
+} from './working-memory.js';
+import { planFlush as planFlushItems, type FlushCandidate } from './flush.js';
+import { buildAutoSinkSummary } from './auto-sink.js';
+import { parseBackup, serializeBackup } from './backup.js';
+import type { EvidenceGuardContext } from './gate-write/evidence-guard.js';
+import {
+  checkTombstones,
+  isItemSuppressedByRules,
+  makeTombstoneFromContent,
+  type TombstoneCheckResult,
+} from './ledger/tombstone.js';
+import { createCoreStorageRegistry } from './store/storage-layers.js';
+import type { PurgeLayerReport } from './types/ledger-egress.js';
+import { computeSourceStateDigest } from './ledger/cas.js';
+import { sha256Hex } from './ledger/fingerprint.js';
+import {
+  DEFAULT_POLICY,
+  admissionConfigFromPolicy,
+  type PolicyConfig,
+} from './policy.js';
+import {
+  createConfirmationEntry,
+  evaluateConfirmationQuota,
+  expireOverdueEntries,
+  isHighImpactEntry,
+  quotaDayKey,
+  toConfirmationView,
+  assertBulkApprovalAllowed,
+  type ConfirmationActor,
+  type ConfirmationQueueEntry,
+  type ConfirmationView,
+} from './confirm-queue/confirmation-queue.js';
+import {
+  LeakChecker,
+  type LeakCheckerOptions,
+  type LocalModelLeakDetector,
+} from './gate-egress/leak-checker.js';
+import {
+  runEgressPipeline,
+  type EgressPipelineInput,
+  type EgressPipelineResult,
+} from './gate-egress/egress-pipeline.js';
+import {
+  budgetInjectionResult,
+  type InjectionBudgetOptions,
+  type InjectionBudgetStats,
+} from './gate-egress/injection-budget.js';
+import {
+  applyPersonaChange as applyPersonaChangePure,
+  seedPersonaCore as seedPersonaCorePure,
+  type PersonaChangeRequest,
+  type PersonaChangeResult,
+} from './persona/persona-manager.js';
+import {
+  InMemoryStore,
+  JsonFileStore,
+  type CoreState,
+  type StoredSnapshot,
+  type TransactionalStore,
+} from './store/db.js';
+import {
+  applyLegacyImportToState,
+  type LegacyImportPlan,
+} from '../migrate/importer.js';
+import type { MigrationAuditReport } from '../migrate/audit-report.js';
+
+export interface MemoryCoreOptions {
+  readonly store: TransactionalStore;
+  readonly policy?: PolicyConfig;
+  readonly nowUtc?: () => string;
+  readonly localModel?: LocalModelLeakDetector;
+  readonly leakChecker?: LeakChecker;
+}
+
+export interface RecordSourceInput {
+  readonly id?: string;
+  readonly sessionId: string;
+  readonly speaker: string;
+  readonly audience?: readonly string[];
+  readonly rawText: string;
+  readonly frame?: FrameType;
+  readonly isRoleplaySegment?: boolean;
+  readonly validTimeUtc?: string | null;
+  readonly timeQuality?: TimeQuality;
+  readonly recordedAtUtc?: string;
+  readonly provenance?: SourceProvenance;
+  readonly confirmedFromSourceId?: string;
+  readonly annotationNote?: string;
+}
+
+export interface ConfirmationApprovalResult {
+  readonly ok: boolean;
+  readonly queueId: string;
+  readonly itemId?: string;
+  readonly confirmedSourceId?: string;
+  readonly reasonCode?: ReasonCode;
+  readonly reasonSummary?: string;
+}
+
+export interface FalsePositiveReviewResult {
+  readonly ok: boolean;
+  readonly queueId?: string;
+  readonly reasonSummary: string;
+}
+
+export interface CaptureSnapshotInput {
+  readonly runId: string;
+  readonly cycle: DreamingCycle;
+  readonly maxItems?: number;
+}
+
+export function nextStateId(state: CoreState, prefix: string): string {
+  const n = (state.idCounters[prefix] ?? 0) + 1;
+  state.idCounters[prefix] = n;
+  return `${prefix}_${String(n).padStart(6, '0')}`;
+}
+
+function snapshotStillValid(state: CoreState, stored: StoredSnapshot): boolean {
+  const subset: Record<string, SourceState> = {};
+  for (const id of stored.sourceIds) {
+    if (state.sourceStates[id] !== 'active' || state.sources[id] === undefined) return false;
+    subset[id] = 'active';
+  }
+  return computeSourceStateDigest(subset) === stored.sourceStateDigest;
+}
+
+function isAssistantSpeakerName(speaker: string): boolean {
+  const s = speaker.trim().toLowerCase();
+  return s === 'assistant' || s === 'ai' || s === 'bot' || s === '助手';
+}
+
+function defaultItemDisclosure(proposal: { content: string }, highImpactDomain: HighImpactDomain | undefined): 'D0' | 'D1' {
+  if (highImpactDomain !== undefined) return 'D0';
+  if (/日记|心里话|内心独白|\bdiary\b|inner thoughts?/i.test(proposal.content)) return 'D0';
+  if (/考试|成绩|分数|排名|\bexam\b|\bgrades?\b|\bscores?\b/i.test(proposal.content)) return 'D0';
+  return 'D1';
+}
+
+/**
+ * MemoryCore is the single arbiter. All durable writes (sources, snapshots,
+ * proposal commits, confirmation decisions, persona, migration) go through its
+ * transactional store; external adapters only translate I/O.
+ */
+export class MemoryCore {
+  readonly store: TransactionalStore;
+  readonly policy: PolicyConfig;
+  readonly leakChecker: LeakChecker;
+  private readonly nowFn: () => string;
+  private readonly localModel: LocalModelLeakDetector | undefined;
+
+  constructor(options: MemoryCoreOptions) {
+    this.store = options.store;
+    this.policy = options.policy ?? DEFAULT_POLICY;
+    this.nowFn = options.nowUtc ?? (() => new Date().toISOString());
+    this.localModel = options.localModel;
+    this.leakChecker =
+      options.leakChecker ??
+      (options.localModel ? new LeakChecker({ localModel: options.localModel }) : new LeakChecker());
+  }
+
+  static inMemory(options: Omit<MemoryCoreOptions, 'store'> = {}): MemoryCore {
+    return new MemoryCore({ ...options, store: new InMemoryStore() });
+  }
+
+  nowUtc(): string {
+    return this.nowFn();
+  }
+
+  readState(): CoreState {
+    return this.store.read();
+  }
+
+  isLeakCheckerHealthy(): Promise<boolean> {
+    if (!this.localModel) return Promise.resolve(false);
+    return this.localModel.isHealthy().catch(() => false);
+  }
+
+  /** True once a local model was wired; healthy may still be false (not deployed / not reachable). */
+  isLeakCheckerConfigured(): boolean {
+    return this.localModel !== undefined;
+  }
+
+  async recordSource(input: RecordSourceInput): Promise<MemorySource> {
+    if (input.rawText.length === 0) throw new Error('Source rawText must be non-empty.');
+    return this.store.transact((draft) => {
+      if (!draft.tombstoneReplayCompleted) {
+        throw new Error('Tombstone replay has not completed; the store is read-only.');
+      }
+      const id = input.id ?? nextStateId(draft, 'src');
+      if (draft.sources[id] !== undefined) throw new Error(`Source id already exists (immutable): ${id}`);
+      const recordedAtUtc = input.recordedAtUtc ?? this.nowFn();
+      const validTimeUtc = input.validTimeUtc === undefined ? null : input.validTimeUtc;
+      const timeQuality: TimeQuality = input.timeQuality ?? (validTimeUtc === null ? 'unknown' : 'exact');
+      const source: MemorySource = {
+        id,
+        sessionId: input.sessionId,
+        speaker: input.speaker,
+        audience: input.audience ?? [],
+        rawText: input.rawText,
+        frame: input.frame ?? 'literal',
+        isRoleplaySegment: input.isRoleplaySegment ?? false,
+        validTimeUtc,
+        timeQuality,
+        recordedAtUtc,
+        provenance: input.provenance ?? 'live',
+        ...(input.confirmedFromSourceId !== undefined ? { confirmedFromSourceId: input.confirmedFromSourceId } : {}),
+        ...(input.annotationNote !== undefined ? { annotationNote: input.annotationNote } : {}),
+      };
+      draft.sources[id] = source;
+      draft.sourceStates[id] = 'active';
+      return source;
+    });
+  }
+
+  async captureSnapshot(input: CaptureSnapshotInput): Promise<DreamingSnapshot> {
+    return this.store.transact((draft) => {
+      if (!draft.tombstoneReplayCompleted) throw new Error('Tombstone replay is not complete; snapshot is unavailable.');
+      if (draft.snapshots[input.runId] !== undefined) {
+        throw new Error(`Snapshot already exists for runId ${input.runId}`);
+      }
+      const snapshot = buildDreamingSnapshot(draft, {
+        runId: input.runId,
+        cycle: input.cycle,
+        nowUtc: this.nowFn(),
+        salt: draft.salt,
+        suppressions: draft.suppressions,
+        ...(input.maxItems !== undefined ? { maxItems: input.maxItems } : {}),
+      });
+      draft.snapshots[input.runId] = toStoredSnapshot(snapshot);
+      return snapshot;
+    });
+  }
+
+  async commitProposal(rawProposal: unknown): Promise<CommitReceipt> {
+    return this.store.transact(async (draft) => {
+      if (!draft.tombstoneReplayCompleted) throw new Error('Tombstone replay is not complete; writes are blocked.');
+      const now = this.nowFn();
+      const policy = admissionConfigFromPolicy(this.policy);
+      const deps: CommitDependencies = {
+        policy,
+        nowUtc: () => now,
+        idFactory: (prefix) => nextStateId(draft, prefix),
+        lookupReceipt: async (digest) => draft.receiptsByDigest[digest],
+        getCurrentSnapshotHash: async (runId) => {
+          const stored = draft.snapshots[runId];
+          if (!stored) return `__missing_snapshot__:${runId}`;
+          if (!snapshotStillValid(draft, stored)) return `__stale_snapshot__:${runId}`;
+          return stored.snapshotHash;
+        },
+        getEvidenceContext: async (runId): Promise<EvidenceGuardContext> => {
+          const stored = draft.snapshots[runId];
+          const suppressed = new Set<string>();
+          for (const [id, state] of Object.entries(draft.sourceStates)) if (state !== 'active') suppressed.add(id);
+          const sourcesById = new Map<string, MemorySource>(Object.entries(draft.sources));
+          return {
+            sourcesById,
+            suppressedOrPurgedSourceIds: suppressed,
+            getTargetItemKind: (itemId: string) => draft.items[itemId]?.kind,
+            snapshotSourceIds: new Set(stored?.sourceIds ?? []),
+          };
+        },
+        checkTombstone: async (subject, topicSlot, content, ctx): Promise<TombstoneCheckResult> => {
+          const plain = checkTombstones(
+            { subject, topicSlot, content },
+            draft.tombstones,
+            draft.suppressions,
+            { salt: draft.salt, nowUtc: now },
+          );
+          if (!plain.blocked || !ctx) return plain;
+          if (this.isFreshExplicitRestatement(draft, ctx.proposal.actorType, ctx.sources, plain)) {
+            return checkTombstones(
+              { subject, topicSlot, content, freshExplicitUserRestatement: true },
+              draft.tombstones,
+              draft.suppressions,
+              { salt: draft.salt, nowUtc: now },
+            );
+          }
+          return plain;
+        },
+        appendRejectionLog: async (entry) => {
+          draft.rejections.push(entry);
+        },
+        appendAlertLog: async (alert) => {
+          draft.schemaAlerts.push(alert);
+        },
+        persistItem: async (params) => this.persistItemInDraft(draft, params, now),
+      };
+
+      const receipt = await runCommitPipeline(rawProposal, deps);
+      const digest = computeProposalDigest(rawProposal);
+      if (draft.receiptsByDigest[digest] === undefined) draft.receiptsByDigest[digest] = receipt;
+      return receipt;
+    });
+  }
+
+  private isFreshExplicitRestatement(
+    state: CoreState,
+    actorType: string,
+    sources: readonly MemorySource[],
+    result: TombstoneCheckResult,
+  ): boolean {
+    if (actorType === 'dreaming') return false;
+    if (sources.length === 0) return false;
+    if (sources.some((s) => s.provenance !== 'live' || isAssistantSpeakerName(s.speaker))) return false;
+    const ids = new Set(result.matchedTombstoneIds ?? []);
+    const created: string[] = [];
+    for (const tombstone of state.tombstones) {
+      if (ids.has(tombstone.tombstoneId)) created.push(tombstone.createdAtUtc);
+    }
+    for (const suppression of state.suppressions) {
+      if (ids.has(suppression.suppressionId)) created.push(suppression.createdAtUtc);
+    }
+    if (created.length === 0) return false;
+    const latest = created.sort().at(-1) as string;
+    return sources.every((s) => s.recordedAtUtc > latest);
+  }
+
+  private persistItemInDraft(
+    draft: CoreState,
+    params: PersistItemParams,
+    now: string,
+  ): { itemId?: string; queueId?: string } {
+    if (!params.proposal) throw new Error('MemoryCore persistItem requires the validated proposal.');
+    const proposal = params.proposal;
+    const itemId = nextStateId(draft, 'item');
+    const sources = params.sourceIds
+      .map((id) => draft.sources[id])
+      .filter((s): s is MemorySource => s !== undefined);
+
+    const highImpactDomain =
+      params.highImpactDomain ?? detectHighImpactDomains(proposal.content)[0];
+    draft.eventSeq += 1;
+    const createdSeq = draft.eventSeq;
+    const item: MemoryItem = {
+      id: itemId,
+      namespace: 'user_memory',
+      kind: proposal.candidateKind,
+      status: params.status as ItemStatus,
+      subject: proposal.subject,
+      topicSlot: proposal.topicSlot,
+      content: proposal.content,
+      disclosure: defaultItemDisclosure(proposal, highImpactDomain),
+      ...(highImpactDomain !== undefined ? { highImpactDomain } : {}),
+      evidenceSpans: proposal.evidenceSpans.map((span) => ({ ...span })),
+      supportingSourceIds: [...new Set(params.sourceIds)],
+      distinctDayCount: countDistinctUtcDays(sources),
+      corePinned: false,
+      ...(params.expiresAtUtc !== undefined ? { expiresAtUtc: params.expiresAtUtc } : {}),
+      createdAtUtc: now,
+      updatedAtUtc: now,
+      ...(proposal.importanceHint !== undefined ? { importanceHint: proposal.importanceHint } : {}),
+      createdSeq,
+      lastAccessSeq: createdSeq,
+      accessCount: 0,
+      workingTier: 0,
+    };
+    draft.items[itemId] = item;
+
+    if (params.routeToConfirmQueue) {
+      const queueId = nextStateId(draft, 'queue');
+      const kind =
+        params.routeKind ?? (highImpactDomain !== undefined ? 'high_impact_confirmation' : 'confirmation');
+      const entry = createConfirmationEntry({
+        id: queueId,
+        kind,
+        proposal,
+        proposalId: params.proposalId,
+        proposalDigest: params.proposalDigest ?? computeProposalDigest(proposal),
+        itemId,
+        nowUtc: now,
+        ttlHours: this.policy.confirmation.ttlHours,
+        ...(params.reasonCode !== undefined ? { reasonCode: params.reasonCode } : {}),
+        ...(params.reasonSummary !== undefined ? { reasonSummary: params.reasonSummary } : {}),
+        ...(highImpactDomain !== undefined ? { highImpactDomain } : {}),
+        ...(params.ownerPrompt !== undefined ? { ownerPrompt: params.ownerPrompt } : {}),
+      });
+      draft.confirmationQueue.push(entry);
+      return { itemId, queueId };
+    }
+
+    return { itemId };
+  }
+
+  getRejectionLog(): readonly RejectionLogEntry[] {
+    return this.store.read().rejections;
+  }
+
+  /** Deterministic lexical retrieval over eligible items (TS Core is the only search authority). */
+  search(query: string, limit = 10): MemorySearchHit[] {
+    const state = this.store.read();
+    return searchMemoryItems(Object.values(state.items), query, {
+      nowUtc: this.nowFn(),
+      limit,
+      suppressions: state.suppressions,
+      salt: state.salt,
+      ...(state.legacyClueGraph !== undefined ? { clueGraph: state.legacyClueGraph } : {}),
+    });
+  }
+
+  /**
+   * Apply the legacy per-turn injection budget/cooldown after egress allowed
+   * the items, then persist the surfaced timestamps. Only selected items are
+   * recorded; dry-run-style explicit search previews never call this.
+   */
+  async applyInjectionBudget(
+    result: EgressPipelineResult,
+    options: Partial<InjectionBudgetOptions> = {},
+    recordInjection = true,
+  ): Promise<{ result: EgressPipelineResult; selectedIds: string[]; stats: InjectionBudgetStats }> {
+    const now = this.nowFn();
+    const state = this.store.read();
+    const outcome = budgetInjectionResult(result, state.injectionRecency ?? {}, now, options);
+    if (recordInjection && outcome.selectedIds.length > 0) {
+      await this.store.transact((draft) => {
+        const rec = { ...(draft.injectionRecency ?? {}) };
+        for (const id of outcome.selectedIds) rec[id] = now;
+        draft.injectionRecency = rec;
+      });
+    }
+    return outcome;
+  }
+
+  getCommitLog(limit = 20): {
+    receipts: CommitReceipt[];
+    rejections: RejectionLogEntry[];
+  } {
+    const state = this.store.read();
+    const n = Math.max(1, Math.min(200, Math.trunc(limit)));
+    const receipts = Object.values(state.receiptsByDigest)
+      .sort((a, b) => b.loggedAtUtc.localeCompare(a.loggedAtUtc))
+      .slice(0, n);
+    const rejections = [...state.rejections]
+      .sort((a, b) => b.timestampUtc.localeCompare(a.timestampUtc))
+      .slice(0, n);
+    return { receipts, rejections };
+  }
+
+  getAccessSummary(limit = 10): {
+    itemId: string;
+    accessCount: number;
+    lastAccessSeq?: number;
+    lastAccessedAtUtc?: string;
+    contentPreview: string;
+  }[] {
+    const state = this.store.read();
+    const n = Math.max(1, Math.min(100, Math.trunc(limit)));
+    return Object.values(state.items)
+      .filter((item) => (item.accessCount ?? 0) > 0)
+      .sort((a, b) => (b.accessCount ?? 0) - (a.accessCount ?? 0) || b.createdAtUtc.localeCompare(a.createdAtUtc))
+      .slice(0, n)
+      .map((item) => ({
+        itemId: item.id,
+        accessCount: item.accessCount ?? 0,
+        ...(item.lastAccessSeq !== undefined ? { lastAccessSeq: item.lastAccessSeq } : {}),
+        ...(item.lastAccessedAtUtc !== undefined ? { lastAccessedAtUtc: item.lastAccessedAtUtc } : {}),
+        contentPreview: item.content.slice(0, 80),
+      }));
+  }
+
+  /** Read-only structural checks for /记忆 自检; never mutates. */
+  selfCheck(): {
+    ok: boolean;
+    counts: Record<string, number>;
+    orphanSourceRefs: number;
+    invalidEvidenceSpans: number;
+    orphanAccessLogEntries: number;
+    auditUnaccounted: number;
+    tombstoneReplayCompleted: boolean;
+    eventSeqAtLeastMaxCreatedSeq: boolean;
+  } {
+    const state = this.store.read();
+    const items = Object.values(state.items);
+    let orphanSourceRefs = 0;
+    let invalidEvidenceSpans = 0;
+    for (const item of items) {
+      for (const sourceId of item.supportingSourceIds) if (state.sources[sourceId] === undefined) orphanSourceRefs += 1;
+      for (const span of item.evidenceSpans) {
+        const source = state.sources[span.sourceId];
+        if (source === undefined) {
+          orphanSourceRefs += 1;
+          continue;
+        }
+        if (span.startOffset < 0 || span.endOffset > source.rawText.length || source.rawText.slice(span.startOffset, span.endOffset) !== span.quotedText) invalidEvidenceSpans += 1;
+      }
+    }
+    const liveItemIds = new Set(items.map((i) => i.id));
+    const orphanAccessLogEntries = state.accessLog.filter((e) => !liveItemIds.has(e.itemId)).length;
+    const auditUnaccounted = Object.values(state.migrationReports).reduce((sum, r) => sum + r.unaccountedCount, 0);
+    const maxCreatedSeq = items.reduce((max, i) => Math.max(max, i.createdSeq ?? 0), 0);
+    const eventSeqAtLeastMaxCreatedSeq = state.eventSeq >= maxCreatedSeq;
+    const statusCounts: Record<string, number> = {};
+    for (const item of items) statusCounts[item.status] = (statusCounts[item.status] ?? 0) + 1;
+    const counts: Record<string, number> = {
+      items: items.length,
+      sources: Object.keys(state.sources).length,
+      tombstones: state.tombstones.length,
+      suppressions: state.suppressions.length,
+      personas: state.personaEntries.length,
+      pendingConfirmations: state.confirmationQueue.filter((e) => e.status === 'pending').length,
+      migrationReports: Object.keys(state.migrationReports).length,
+      legacySummaryViews: Object.keys(state.legacySummaryViews).length,
+      legacyClues: state.legacyClueGraph?.clues.length ?? 0,
+      schemaAlerts: state.schemaAlerts.length,
+      ...Object.fromEntries(Object.entries(statusCounts).map(([k, v]) => [`status_${k}`, v])),
+    };
+    return {
+      ok: state.tombstoneReplayCompleted && orphanSourceRefs === 0 && invalidEvidenceSpans === 0 && orphanAccessLogEntries === 0 && auditUnaccounted === 0 && eventSeqAtLeastMaxCreatedSeq,
+      counts,
+      orphanSourceRefs,
+      invalidEvidenceSpans,
+      orphanAccessLogEntries,
+      auditUnaccounted,
+      tombstoneReplayCompleted: state.tombstoneReplayCompleted,
+      eventSeqAtLeastMaxCreatedSeq,
+    };
+  }
+
+  /** Install a legacy clue/link graph after item mapping. Idempotent replace, not an append. */
+  async setLegacyClueGraph(graph: import('./clue-graph.js').LegacyClueGraph): Promise<{
+    clues: number;
+    memoryClues: number;
+    links: number;
+  }> {
+    return this.store.transact((draft) => {
+      const clueIds = new Set<string>();
+      for (const clue of graph.clues) {
+        if (!clue.id || !clue.content) continue;
+        clueIds.add(clue.id);
+      }
+      const memberships = graph.memoryClues
+        .filter((m) => clueIds.has(m.clueId) && draft.items[m.itemId] !== undefined)
+        .map((m) => ({ clueId: m.clueId, itemId: m.itemId, weight: Number.isFinite(m.weight) ? m.weight : 1 }));
+      const links = graph.links
+        .filter((l) => draft.items[l.fromItemId] !== undefined && draft.items[l.toItemId] !== undefined)
+        .map((l) => ({
+          fromItemId: l.fromItemId,
+          toItemId: l.toItemId,
+          concept: l.concept,
+          strength: Number.isFinite(l.strength) ? Math.max(0, l.strength) : 0,
+        }));
+      draft.legacyClueGraph = {
+        clues: graph.clues.filter((c) => clueIds.has(c.id)),
+        memoryClues: memberships,
+        links,
+      };
+      return { clues: draft.legacyClueGraph.clues.length, memoryClues: memberships.length, links: links.length };
+    });
+  }
+
+  getSchemaAlerts(): readonly CommitAlert[] {
+    return this.store.read().schemaAlerts;
+  }
+
+  listConfirmationQueue(): readonly ConfirmationQueueEntry[] {
+    return this.store.read().confirmationQueue;
+  }
+
+  getConfirmationView(queueId: string): ConfirmationView | undefined {
+    const entry = this.store.read().confirmationQueue.find((e) => e.id === queueId);
+    return entry ? toConfirmationView(entry) : undefined;
+  }
+
+  private approvalResult(
+    entry: ConfirmationQueueEntry,
+    ok: boolean,
+    reasonCode?: ReasonCode,
+    reasonSummary?: string,
+    confirmedSourceId?: string,
+  ): ConfirmationApprovalResult {
+    return {
+      ok,
+      queueId: entry.id,
+      ...(entry.itemId !== undefined ? { itemId: entry.itemId } : {}),
+      ...(reasonCode !== undefined ? { reasonCode } : {}),
+      ...(reasonSummary !== undefined ? { reasonSummary } : {}),
+      ...(confirmedSourceId !== undefined ? { confirmedSourceId } : {}),
+    };
+  }
+
+  private approveEntryInDraft(
+    draft: CoreState,
+    entry: ConfirmationQueueEntry,
+    actor: ConfirmationActor,
+  ): ConfirmationApprovalResult {
+    if (!actor.isOwner || !actor.authenticated) {
+      return this.approvalResult(entry, false, 'OWNER_CHANNEL_REQUIRED', 'Only an authenticated owner channel may confirm [C] entries.');
+    }
+    if (entry.status !== 'pending') {
+      return this.approvalResult(entry, false, undefined, `Entry is already ${entry.status}.`);
+    }
+    const now = this.nowFn();
+    if (entry.expiresAtUtc <= now) {
+      entry.status = 'expired';
+      this.archivePendingItem(draft, entry, now);
+      return this.approvalResult(entry, false, 'CONFIRMATION_EXPIRED', 'Confirmation expired; default-deny applied.');
+    }
+    const day = quotaDayKey(now);
+    const usage = draft.quotaUsage[day] ?? { total: 0, highImpact: 0 };
+    const quota = evaluateConfirmationQuota(usage, entry, this.policy.confirmation);
+    if (!quota.ok) {
+      return this.approvalResult(entry, false, quota.reasonCode, quota.reasonSummary);
+    }
+
+    if (entry.kind === 'false_positive_review') {
+      entry.status = 'approved';
+      entry.decidedAtUtc = now;
+      draft.quotaUsage[day] = { total: usage.total + 1, highImpact: usage.highImpact };
+      return this.approvalResult(entry, true, undefined, 'Owner reviewed the repeated leak block.');
+    }
+
+    const firstSpan = entry.evidenceSpans[0];
+    const original = firstSpan ? draft.sources[firstSpan.sourceId] : undefined;
+    const confirmedSourceId = nextStateId(draft, 'src');
+    const confirmedSource: MemorySource = {
+      id: confirmedSourceId,
+      sessionId: original?.sessionId ?? 'confirmation-queue',
+      speaker: original?.speaker ?? entry.subject ?? 'owner',
+      audience: original?.audience ?? ['owner'],
+      rawText: entry.diff.after,
+      frame: 'literal',
+      isRoleplaySegment: false,
+      validTimeUtc: now,
+      timeQuality: 'exact',
+      recordedAtUtc: now,
+      provenance: 'user_confirmation',
+      ...(firstSpan !== undefined ? { confirmedFromSourceId: firstSpan.sourceId } : {}),
+      annotationNote: 'Owner confirmed this statement through the [C] confirmation queue.',
+    };
+    draft.sources[confirmedSourceId] = confirmedSource;
+    draft.sourceStates[confirmedSourceId] = 'active';
+
+    if (entry.itemId !== undefined) {
+      const item = draft.items[entry.itemId];
+      if (item !== undefined) {
+        const fullSpan: EvidenceSpan = {
+          sourceId: confirmedSourceId,
+          startOffset: 0,
+          endOffset: confirmedSource.rawText.length,
+          quotedText: confirmedSource.rawText,
+        };
+        const supportingSourceIds = [...new Set([...item.supportingSourceIds, confirmedSourceId])];
+        const supportingSources = supportingSourceIds
+          .map((id) => draft.sources[id])
+          .filter((s): s is MemorySource => s !== undefined);
+        draft.items[item.id] = {
+          ...item,
+          status: 'active',
+          evidenceSpans: [...item.evidenceSpans, fullSpan],
+          supportingSourceIds,
+          distinctDayCount: countDistinctUtcDays(supportingSources),
+          updatedAtUtc: now,
+        };
+      }
+    }
+
+    entry.status = 'approved';
+    entry.decidedAtUtc = now;
+    entry.confirmedSourceId = confirmedSourceId;
+    draft.quotaUsage[day] = {
+      total: usage.total + 1,
+      highImpact: usage.highImpact + (isHighImpactEntry(entry) ? 1 : 0),
+    };
+    return this.approvalResult(entry, true, undefined, undefined, confirmedSourceId);
+  }
+
+  private archivePendingItem(draft: CoreState, entry: ConfirmationQueueEntry, now: string): void {
+    if (entry.itemId === undefined) return;
+    const item = draft.items[entry.itemId];
+    if (item !== undefined && item.status === 'pending_confirm') {
+      draft.items[item.id] = { ...item, status: 'archived', updatedAtUtc: now };
+    }
+  }
+
+  async approveConfirmation(queueId: string, actor: ConfirmationActor): Promise<ConfirmationApprovalResult> {
+    return this.store.transact((draft) => {
+      const entry = draft.confirmationQueue.find((e) => e.id === queueId);
+      if (!entry) return { ok: false, queueId, reasonSummary: 'Confirmation entry not found.' };
+      return this.approveEntryInDraft(draft, entry, actor);
+    });
+  }
+
+  async rejectConfirmation(
+    queueId: string,
+    actor: ConfirmationActor,
+    note?: string,
+  ): Promise<ConfirmationApprovalResult> {
+    return this.store.transact((draft) => {
+      const entry = draft.confirmationQueue.find((e) => e.id === queueId);
+      if (!entry) return { ok: false, queueId, reasonSummary: 'Confirmation entry not found.' };
+      if (!actor.isOwner || !actor.authenticated) {
+        return this.approvalResult(entry, false, 'OWNER_CHANNEL_REQUIRED', 'Only the authenticated owner may reject entries.');
+      }
+      if (entry.status !== 'pending') {
+        return this.approvalResult(entry, false, undefined, `Entry is already ${entry.status}.`);
+      }
+      const now = this.nowFn();
+      entry.status = 'rejected';
+      entry.decidedAtUtc = now;
+      if (note !== undefined) entry.decisionNote = note;
+      this.archivePendingItem(draft, entry, now);
+      return this.approvalResult(entry, true, undefined, 'Rejected by owner.');
+    });
+  }
+
+  /** Bulk confirmation is rejected entirely if any selected entry is high-impact. */
+  async approveConfirmations(
+    queueIds: readonly string[],
+    actor: ConfirmationActor,
+  ): Promise<ConfirmationApprovalResult[]> {
+    return this.store.transact((draft) => {
+      const entries: ConfirmationQueueEntry[] = [];
+      for (const id of queueIds) {
+        const entry = draft.confirmationQueue.find((e) => e.id === id);
+        if (!entry) throw new Error(`Confirmation entry not found: ${id}`);
+        entries.push(entry);
+      }
+      assertBulkApprovalAllowed(entries);
+      return entries.map((entry) => this.approveEntryInDraft(draft, entry, actor));
+    });
+  }
+
+  async expirePendingConfirmations(nowUtc?: string): Promise<string[]> {
+    return this.store.transact((draft) => {
+      const now = nowUtc ?? this.nowFn();
+      const expiredIds = expireOverdueEntries(draft.confirmationQueue, now);
+      for (const id of expiredIds) {
+        const entry = draft.confirmationQueue.find((e) => e.id === id);
+        if (entry) this.archivePendingItem(draft, entry, now);
+      }
+      return expiredIds;
+    });
+  }
+
+  async runEgress(input: EgressPipelineInput): Promise<EgressPipelineResult> {
+    const state = this.store.read();
+    const visibleItems = input.items.filter(
+      (item) =>
+        ['active', 'candidate', 'contested'].includes(item.status) &&
+        item.autoSink !== true &&
+        !isItemSuppressedByRules(item, state.suppressions, state.salt),
+    );
+    const filteredInput: EgressPipelineInput = { ...input, items: visibleItems };
+    const result = await runEgressPipeline(filteredInput, {
+      leakChecker: this.leakChecker,
+      nowUtc: () => this.nowFn(),
+      idFactory: (prefix) => `${prefix}_${randomUUID()}`,
+    });
+    if (result.leakLogEntry !== undefined) {
+      const entry = result.leakLogEntry;
+      await this.store.transact((draft) => {
+        draft.leakBlockLog.push(entry);
+        draft.leakBlockCounts[entry.passageKey] = (draft.leakBlockCounts[entry.passageKey] ?? 0) + 1;
+      });
+    }
+    return result;
+  }
+
+  async requestFalsePositiveReview(passageKey: string, note = ''): Promise<FalsePositiveReviewResult> {
+    return this.store.transact((draft) => {
+      const count = draft.leakBlockCounts[passageKey] ?? 0;
+      if (count < this.policy.leak.falsePositiveReviewThreshold) {
+        return {
+          ok: false,
+          reasonSummary: `False-positive review needs repeated blocks on the same passage (${count}/${this.policy.leak.falsePositiveReviewThreshold}).`,
+        };
+      }
+      const existing = draft.confirmationQueue.find(
+        (e) => e.kind === 'false_positive_review' && e.passageKey === passageKey && e.status === 'pending',
+      );
+      if (existing) return { ok: true, queueId: existing.id, reasonSummary: 'A review is already pending.' };
+      const now = this.nowFn();
+      const id = nextStateId(draft, 'queue');
+      const expiresAtUtc = new Date(Date.parse(now) + this.policy.confirmation.ttlHours * 3_600_000).toISOString();
+      draft.confirmationQueue.push({
+        id,
+        kind: 'false_positive_review',
+        proposalId: `leak-review:${passageKey}`,
+        proposalDigest: sha256Hex(passageKey),
+        createdAtUtc: now,
+        expiresAtUtc,
+        status: 'pending',
+        evidenceSpans: [],
+        diff: { before: null, after: note },
+        reasonSummary: 'Repeated leak blocks on the same passage; owner false-positive review requested.',
+        passageKey,
+      });
+      return { ok: true, queueId: id, reasonSummary: 'False-positive review queued for the owner.' };
+    });
+  }
+
+  async suppressTopic(input: {
+    readonly subject?: string;
+    readonly topicSlot: string;
+    readonly originReason?: TombstoneRecord['originReason'];
+  }): Promise<SuppressionRecord> {
+    return this.store.transact((draft) => {
+      const now = this.nowFn();
+      const record: SuppressionRecord = {
+        suppressionId: nextStateId(draft, 'sup'),
+        scope: input.subject !== undefined ? 'subject_topic' : 'topic_slot',
+        ...(input.subject !== undefined ? { subject: input.subject } : {}),
+        topicSlot: input.topicSlot,
+        originReason: input.originReason ?? 'suppressed_topic',
+        createdAtUtc: now,
+        active: true,
+      };
+      draft.suppressions.push(record);
+      return record;
+    });
+  }
+
+  async addTombstone(input: {
+    readonly content: string;
+    readonly subject?: string;
+    readonly topicSlot?: string;
+    readonly originReason?: TombstoneRecord['originReason'];
+  }): Promise<TombstoneRecord> {
+    return this.store.transact((draft) => {
+      const now = this.nowFn();
+      const retainUntilUtc = this.policy.tombstone.permanentByDefault
+        ? '9999-12-31T23:59:59.999Z'
+        : new Date(Date.parse(now) + this.policy.tombstone.retainDays * 86_400_000).toISOString();
+      const tombstone = makeTombstoneFromContent({
+        tombstoneId: nextStateId(draft, 'tomb'),
+        content: input.content,
+        salt: draft.salt,
+        originReason: input.originReason ?? 'user_purge',
+        createdAtUtc: now,
+        retainUntilUtc,
+        ...(input.subject !== undefined ? { subject: input.subject } : {}),
+        ...(input.topicSlot !== undefined ? { topicSlot: input.topicSlot } : {}),
+      });
+      draft.tombstones.push(tombstone);
+      return tombstone;
+    });
+  }
+
+  /** Legacy memory_forget: tombstone first + retire item, one transaction. */
+  async forgetItem(itemId: string, reason = ''): Promise<{ itemId: string; tombstoneId: string }> {
+    return this.store.transact((draft) => {
+      const item = draft.items[itemId];
+      if (item === undefined) throw new Error(`Memory item not found: ${itemId}`);
+      const now = this.nowFn();
+      const retainUntilUtc = this.policy.tombstone.permanentByDefault
+        ? '9999-12-31T23:59:59.999Z'
+        : new Date(Date.parse(now) + this.policy.tombstone.retainDays * 86_400_000).toISOString();
+      const tombstone = makeTombstoneFromContent({
+        tombstoneId: nextStateId(draft, 'tomb'),
+        content: item.content,
+        salt: draft.salt,
+        originReason: 'user_purge',
+        createdAtUtc: now,
+        retainUntilUtc,
+        subject: item.subject,
+        topicSlot: item.topicSlot,
+      });
+      draft.tombstones.push(tombstone);
+      draft.items[itemId] = { ...item, status: 'purged', updatedAtUtc: now };
+      if (reason) draft.meta[`forget_reason:${itemId}`] = reason.slice(0, 500);
+      return { itemId, tombstoneId: tombstone.tombstoneId };
+    });
+  }
+
+  /** Legacy memory_deny: mark contested only; do not delete or tombstone. */
+  async denyItem(itemId: string, why = ''): Promise<{ itemId: string; status: 'contested' }> {
+    return this.store.transact((draft) => {
+      const item = draft.items[itemId];
+      if (item === undefined) throw new Error(`Memory item not found: ${itemId}`);
+      draft.items[itemId] = { ...item, status: 'contested', updatedAtUtc: this.nowFn() };
+      if (why) draft.meta[`deny_reason:${itemId}`] = why.slice(0, 200);
+      return { itemId, status: 'contested' };
+    });
+  }
+
+  async expireHypotheses(nowUtc?: string): Promise<string[]> {
+    return this.store.transact((draft) => archiveExpiredHypotheses(draft.items, nowUtc ?? this.nowFn()));
+  }
+
+  async applyPersonaChange(request: PersonaChangeRequest): Promise<PersonaChangeResult> {
+    return this.store.transact((draft) => {
+      const result = applyPersonaChangePure(draft.personaEntries, request, this.nowFn(), (prefix) => nextStateId(draft, prefix));
+      if (result.ok) {
+        draft.personaEntries.length = 0;
+        draft.personaEntries.push(...result.entries);
+      }
+      return result;
+    });
+  }
+
+  async seedPersonaCore(
+    seed: readonly { readonly id: string; readonly key: string; readonly content: string; readonly priority: number }[],
+  ): Promise<readonly PersonaEntry[]> {
+    return this.store.transact((draft) => {
+      const next = seedPersonaCorePure(draft.personaEntries, seed, this.nowFn());
+      draft.personaEntries.length = 0;
+      draft.personaEntries.push(...next);
+      return draft.personaEntries;
+    });
+  }
+
+  async applyLegacyImport(plan: LegacyImportPlan): Promise<{ applied: boolean; report: MigrationAuditReport }> {
+    return this.store.transact((draft) => applyLegacyImportToState(draft, plan));
+  }
+
+  listSuppressions(): readonly SuppressionRecord[] {
+    return this.store.read().suppressions;
+  }
+
+  async liftSuppression(suppressionId: string): Promise<boolean> {
+    return this.store.transact((draft) => {
+      const index = draft.suppressions.findIndex((s) => s.suppressionId === suppressionId);
+      const current = index >= 0 ? draft.suppressions[index] : undefined;
+      if (current === undefined || !current.active) return false;
+      draft.suppressions[index] = { ...current, active: false };
+      return true;
+    });
+  }
+
+  /** Owner-facing suppression audit view: no original content is included. */
+  listSuppressionAuditView(): readonly {
+    suppressionId: string;
+    scope: SuppressionRecord['scope'];
+    subject?: string;
+    topicSlot?: string;
+    originReason: SuppressionRecord['originReason'];
+    createdAtUtc: string;
+    active: boolean;
+  }[] {
+    return this.store.read().suppressions.map((s) => ({
+      suppressionId: s.suppressionId,
+      scope: s.scope,
+      ...(s.subject !== undefined ? { subject: s.subject } : {}),
+      ...(s.topicSlot !== undefined ? { topicSlot: s.topicSlot } : {}),
+      originReason: s.originReason,
+      createdAtUtc: s.createdAtUtc,
+      active: s.active,
+    }));
+  }
+
+
+
+  // ------------------------------------------------------------------
+  // Working memory / access / flush / auto-sink / backup (TS port of the
+  // old Python maintenance features; no second engine involved).
+  // ------------------------------------------------------------------
+
+  async recordAccess(
+    itemIds: readonly string[],
+    kind: AccessLogEntry['kind'] = 'search',
+    nowUtc?: string,
+  ): Promise<string[]> {
+    const now = nowUtc ?? this.nowFn();
+    return this.store.transact((draft) => {
+      const touched: string[] = [];
+      for (const id of new Set(itemIds)) {
+        const item = draft.items[id];
+        if (item === undefined) continue;
+        if (!['active', 'candidate', 'contested'].includes(item.status)) continue;
+        touched.push(id);
+        draft.items[id] = {
+          ...item,
+          accessCount: (item.accessCount ?? 0) + 1,
+          lastAccessSeq: draft.eventSeq,
+          lastAccessedAtUtc: now,
+        };
+        draft.accessLog.push({ itemId: id, atUtc: now, kind });
+      }
+      return touched;
+    });
+  }
+
+  getWorkingSet(capacity?: number): WorkingSetPlan {
+    const state = this.store.read();
+    return planWorkingSet({
+      items: Object.values(state.items),
+      accessLog: state.accessLog,
+      eventSeq: state.eventSeq,
+      capacity: capacity ?? state.workingCapacity,
+      nowUtc: this.nowFn(),
+    });
+  }
+
+  async setWorkingCapacity(capacity: number): Promise<number> {
+    const next = Math.max(0, Math.min(50, Math.trunc(Number(capacity) || 0)));
+    return this.store.transact((draft) => {
+      draft.workingCapacity = next;
+      return next;
+    });
+  }
+
+  async rebalanceWorkingSet(
+    apply = false,
+    capacity?: number,
+  ): Promise<WorkingSetPlan & { applied: boolean; demoted: string[]; promoted: string[] }> {
+    return this.store.transact((draft) => {
+      const cap = capacity ?? draft.workingCapacity;
+      const plan = planWorkingSet({
+        items: Object.values(draft.items),
+        accessLog: draft.accessLog,
+        eventSeq: draft.eventSeq,
+        capacity: cap,
+        nowUtc: this.nowFn(),
+      });
+      if (!apply) return { ...plan, applied: false, demoted: [], promoted: [] };
+      const now = this.nowFn();
+      const promoted: string[] = [];
+      for (const id of plan.promote) {
+        const item = draft.items[id];
+        if (item === undefined) continue;
+        draft.items[id] = { ...item, workingTier: 1, updatedAtUtc: now };
+        promoted.push(id);
+      }
+      const demoted: string[] = [];
+      for (const id of plan.demote) {
+        const item = draft.items[id];
+        if (item === undefined) continue;
+        draft.items[id] = { ...item, workingTier: 0, updatedAtUtc: now };
+        demoted.push(id);
+      }
+      draft.workingCapacity = cap;
+      return { ...plan, applied: true, demoted, promoted };
+    });
+  }
+
+  planFlush(): FlushCandidate[] {
+    const state = this.store.read();
+    return planFlushItems(Object.values(state.items), state.eventSeq);
+  }
+
+  async applyFlush(options: { limit?: number; apply?: boolean } = {}): Promise<{
+    applied: boolean;
+    count: number;
+    plan: FlushCandidate[];
+    demoted: string[];
+    archived: string[];
+  }> {
+    return this.store.transact((draft) => {
+      const plan = planFlushItems(Object.values(draft.items), draft.eventSeq).slice(
+        0,
+        Math.max(1, Math.floor(options.limit ?? 50)),
+      );
+      if (options.apply !== true || plan.length === 0) {
+        return { applied: false, count: plan.length, plan, demoted: [], archived: [] };
+      }
+      const now = this.nowFn();
+      const demoted: string[] = [];
+      const archived: string[] = [];
+      for (const candidate of plan) {
+        const item = draft.items[candidate.itemId];
+        if (item === undefined) continue;
+        if (candidate.action === 'demote') {
+          draft.items[item.id] = { ...item, workingTier: 0, updatedAtUtc: now };
+          demoted.push(item.id);
+        } else {
+          draft.items[item.id] = { ...item, status: 'archived', updatedAtUtc: now };
+          archived.push(item.id);
+        }
+      }
+      return { applied: true, count: plan.length, plan, demoted, archived };
+    });
+  }
+
+  /**
+   * Deterministic auto-sink: summary index for unprocessed session sources.
+   * Never injected, never a Dreaming input, never a flush candidate.
+   */
+  async autoSink(sessionId: string): Promise<{
+    created: boolean;
+    reason?: string;
+    itemId?: string;
+    receipt?: CommitReceipt;
+  }> {
+    const state = this.store.read();
+    const sources = Object.values(state.sources).filter((s) => s.sessionId === sessionId);
+    const cursorKey = `auto_sink_cursor:${sessionId}`;
+    const cursor = Number.parseInt(state.meta[cursorKey] ?? '0', 10) || 0;
+    const pending = sources.slice(cursor);
+    if (pending.length === 0) return { created: false, reason: 'no_new_sources' };
+    const summary = buildAutoSinkSummary(pending, sessionId);
+    if (!summary) return { created: false, reason: 'empty_summary' };
+    const nonEmpty = pending.filter((s) => s.rawText.length > 0);
+    if (nonEmpty.length === 0) return { created: false, reason: 'empty_sources' };
+
+    const runId = `auto-sink-${randomUUID()}`;
+    const snapshot = await this.captureSnapshot({ runId, cycle: 'manual' });
+    const receipt = await this.commitProposal({
+      runId,
+      actorId: 'auto-sink',
+      actorType: 'adapter_helper',
+      inputSnapshotHash: snapshot.snapshotHash,
+      candidateKind: 'experience',
+      subject: 'auto_sink',
+      topicSlot: 'auto_sink',
+      content: summary,
+      evidenceSpans: nonEmpty.map((s) => ({
+        sourceId: s.id,
+        startOffset: 0,
+        endOffset: s.rawText.length,
+        quotedText: s.rawText,
+      })),
+      reason: 'deterministic auto sink summary of recent sources (index, not conclusion)',
+      importanceHint: 0.45,
+    });
+    if (!receipt.accepted) {
+      return { created: false, reason: receipt.reasonCode ?? 'rejected', ...(receipt.itemId !== undefined ? { itemId: receipt.itemId } : {}), receipt };
+    }
+    if (receipt.itemId !== undefined) {
+      await this.store.transact((draft) => {
+        const item = draft.items[receipt.itemId as string];
+        if (item !== undefined) draft.items[item.id] = { ...item, autoSink: true };
+        draft.meta[cursorKey] = String(sources.length);
+      });
+    } else {
+      await this.store.transact((draft) => {
+        draft.meta[cursorKey] = String(sources.length);
+      });
+    }
+    return { created: true, ...(receipt.itemId !== undefined ? { itemId: receipt.itemId } : {}), receipt };
+  }
+
+  exportBackup(): string {
+    return serializeBackup(this.store.read(), this.nowFn());
+  }
+
+  async importBackup(
+    text: string,
+  ): Promise<{ imported: boolean; exportedAtUtc: string }> {
+    const parsed = parseBackup(text);
+    return this.store.transact((draft) => {
+      const target = draft as unknown as Record<string, unknown>;
+      const source = structuredClone(parsed.state) as unknown as Record<string, unknown>;
+      for (const key of Object.keys(target)) delete target[key];
+      for (const [key, value] of Object.entries(source)) target[key] = value;
+      return { imported: true, exportedAtUtc: parsed.exportedAtUtc };
+    });
+  }
+
+  async purgeByIds(ids: readonly string[], saltedHashes: readonly string[]): Promise<readonly PurgeLayerReport[]> {
+    const registry = createCoreStorageRegistry(this.store);
+    return registry.purgeByIds(ids, saltedHashes);
+  }
+}
+
+export interface OpenMemoryCoreOptions extends Omit<MemoryCoreOptions, 'store'> {
+  readonly layout?: StorageLayoutConfig;
+  readonly salt?: string;
+}
+
+export async function openMemoryCore(
+  filePath: string,
+  options: OpenMemoryCoreOptions = {},
+): Promise<MemoryCore> {
+  const { layout, salt, ...rest } = options;
+  const store = await JsonFileStore.open(filePath, {
+    ...(layout !== undefined ? { layout } : {}),
+    ...(salt !== undefined ? { salt } : {}),
+  });
+  return new MemoryCore({ ...rest, store });
+}

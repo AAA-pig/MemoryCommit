@@ -1,0 +1,151 @@
+# 验证记录 — TS Core 单引擎收敛（2.0.0）
+
+日期：2026-12-17（Asia/Taipei）
+阶段：从「Python 旧 Ledger + Python memory_core + TS bridge 试接」收敛为只保留 TS Core 的
+唯一引擎；Python 只剩 AstrBot 必需薄宿主。
+
+## 结果
+
+| 检查 | 结果 |
+|---|---|
+| `cd memorycommit; npm run typecheck` | 通过 |
+| `npm run build` | 通过（`dist/bridge/cli.js` 已重建） |
+| `npm test` | **127 passed / 0 failed** |
+| 全量 Python `pytest -q` | **35 passed** |
+| Python 源码覆盖率（main + bridge + integration） | **100.00% 行** / 96.32% branch / 99.07% combined（808 stmts, 0 miss） |
+| TS 源码覆盖率（dist JS，排除 tests/scripts） | **91.82% 行** / 74.52% branch / 86.23% funcs |
+| main.py 门禁 | **100%**：47 stmts / 0 branch / Miss 0 |
+| `python tools/coverage_check.py` | 全部门禁通过（Python ≥90 行 + main 100% + TS ≥90 行） |
+| `git diff --check` | 通过 |
+| 所有文本文件行尾 | LF，CR=0 |
+
+覆盖命令（完整权限，venv）：
+`$py tools/coverage_check.py`（里面会跑 `coverage run --branch --source=. -m pytest -q`、main.py 100 门禁、SOURCE JSON 检查，以及 Node `--experimental-test-coverage` 的 TS 源行 ≥90 检查）
+也可以单跑 TS：`cd memorycommit; npm run test:coverage`
+
+## 删旧 / 收敛（已实际删除）
+
+- 删除旧 Python 引擎：`ledger.py`、`ledger_*.py`（11 个）、`adapter.py`、`memory_commands.py`、
+  `persona_cmd.py`、`sink.py`、`memory_core/`（Python V1.1 子系统）、`uv.lock`。
+- 删除旧 docs（4 个）、旧 tools 脚本、旧 tests（约 100 个文件）与 fixtures。
+- git status：**96 个 tracked 文件 D**；剩余 tracked 修改为 README.md / conftest.py / main.py /
+  metadata.yaml / pyproject.toml（加 CHANGELOG.md / .gitignore 清理）。
+- 新增（untracked）：`memorycommit/`、`ts_core_bridge.py`、`ts_core_integration.py`、
+  `tests/test_ts_core_bridge.py`、`tests/test_ts_core_bridge_plugin.py`、`tests/test_package_import.py`、
+  `tools/coverage_check.py`。
+- **只有一个引擎**：main.py 不再 import / 调用旧 Ledger 或 Python memory_core；
+  `memory_core` 目录不存在；`grep ledger` 仅剩历史文档/说明中说明被删除的内容。
+- `main.py` 从 42k 减到约 3.8k、65 行（只注册命令/工具/hooks，不做逻辑）。
+- 数据目录：`D:\jingjingMemory\legacy-archive` 只读未动；2026-12-17 已把 ledger 真实迁入 `D:\jingjingMemory\active\state.json`（见文末迁移节）。
+- 旧数据/旧 DB 未删；只删源码和工作树里的旧实现。
+
+## 回滚
+
+- 改动前完整源文件快照：`backups/pre_ts_convergence_20261217_1930.zip`（1.39 MB，277 entries，
+  sha256=4331b9476d52f38d9d61d6d54adb519ce4628be52d804fbf05b711d2c642317a）。
+- 修复前 git HEAD 仍在：`git log -1` → d044d84；可用 `git diff` 查看删除/修改。
+- 回滚 = 解压快照或 `git checkout d044d84 -- <old path>`；旧数据另存，不受影响。
+
+## 本轮新增的 TS/宿主测试
+
+- TS 新增 `src/tests/unit/search.test.ts`（确定性检索 + suppression/status 过滤）与
+  bridge 新 ops 测试（search/get_source/list_sources/persona_*），此前为 106 个 TS 测试。
+- 本轮（维护功能）新增 `src/tests/unit/maintenance.test.ts` 9 条：BM25、30 天半衰期、working memory、冲刷、
+  auto-sink、JSONL 备份 → 合计 **127** 个 TS 测试；Python host 增 2 条 → **35 passed**。
+- Python 换新：`tests/test_package_import.py`（包相对导入）、`tests/test_ts_core_bridge.py`
+  （真实 Node bridge 端到端 + source/context 映射）、`tests/test_ts_core_bridge_plugin.py`
+  （薄宿主 / 新命令 / hooks / 错误吞咽），共 **35 passed**。
+- 旧系统测试随旧系统一并删除（它们只覆盖已删代码，无意义）。
+
+## 当前诚实状态
+
+- 千问小模型未部署：`health.leakCheckerHealthy=false` → egress fail-closed；system prompt 追加
+  `no memory injection` banner，没有任何记忆注入。
+- 旧 Python 的 BM25 / 工作记忆 / 信息冲刷 / 自动沉淀 / 备份 JSONL 已在 TS 重做（见下节）。
+- L-A..L-H 迁移模块已就绪；2026-12-17 已真实导入 `jingjing-memory/ledger.db`，见文末。
+- R13 独立蕴含复核 / R17 微调 taint 未做流水线（Lean 范围注明）。
+- 逐文件哈希：`docs/sha256sums.txt`（memorycommit 树）与 `docs/plugin-bridge-hashes.txt`（Python 宿主文件）。
+
+
+## 维护功能（旧 BM25 等 TS 重做）
+
+- `src/core/search.ts`：BM25 k1=1.5,b=0.75 + 30 天半衰期（访问数对数级拉长，最多 5x）；
+  中文双字滑窗；搜索会 touch accessCount/lastAccessSeq，并记 accessLog。
+- `src/core/working-memory.ts`：默认容量 3；tier1 + 最近 3 天 hit≥2 的 tier0 按 activation 排名抢座；
+  `/记忆 容量 [N|确认]` 查看/换班。CoreState 新增 eventSeq / workingCapacity / accessLog。
+- `src/core/flush.ts`：retentionIndex、flushPressure（FLUSH_K=6）；pressure≥1 才处理，
+  一次一级：tier1→0，tier0→archived；corePinned 才受保护（importanceHint 不做硬规则）。
+- `src/core/auto-sink.ts` + MemoryCore.autoSink：摘要索引（experience，autoSink=true，重要性提示 0.45），
+  cursor 按会话记在 meta；注入排除在 search/egress/Dreaming/working/flush 之外。
+  自动触发：`JJ_MEMORY_AUTO_SINK_EVERY=N`（每条 assistant reply 计数），或 `/记忆 沉淀`。
+- `src/core/backup.ts`：JSONL header/state/eof + sha256；`/记忆 备份 [文件名]` / `/记忆 导入 <文件名>`
+  （BACKUP_DIR=DATA_DIR/backup）。
+- 未恢复旧 Python 引擎；所有实现和测试都是 TS。
+
+
+## 2026-12-17 真实 legacy-ledger 迁移（runId=legacy-ledger-20261217-v1）
+
+- 来源：`D:\jingjingMemory\legacy-archive\jingjing-memory\ledger.db`（只读，迁移前后 sha256 均为 `9335A9AE…525CAE`）。
+- 初始结果：legacy rows 1077 → items **1076**（1071 memory + 5 profile）。随后按 L-H 把 181 条旧 auto_sink 改为 **non-MemoryItem legacySummaryViews**（2026-12-17 L-H rebuild）：
+  最终 items **895**（全部 candidate，L-B 833 / anchored 62）、summary views **181**、sources 61、tombstones 1、persona_self 5。
+  `unaccountedCount=0`；`eventSeq=1093`；selfCheck ok。旧 state 备份在 `active/logs/state-before-lh-reclassify-20261217.json`。
+- metadata 保留：autoSink 181、importanceHint/corePinned 128、workingTier=1 147、accessCount/lastAccessSeq/createdSeq、legacyTags（检索也会用）。
+- 唯一 denied 内容 m222 从 commit_row 历史恢复文本后生成 `legacy_denial` tombstone（m783 的撤销否认按 latest memory_status 视为 active，仅保留作历史）。
+- 5 条旧 core_rule(self) → persona_self；旧的 profile 5 条 → candidate kind=profile（private→D0）。
+- active 文件：`D:\jingjingMemory\active\state.json`（6,270,453 B，L-H 重分类后；sha256 `ded93964…511a940`）；audit: `D:\jingjingMemory\active\logs\legacy-ledger-20261217-v1.report.json`。
+- 重复同 runId 为 no-op。`bilibili_ai_bot` / `companion-946` 旧档未迁。
+- 迁移实现：`src/migrate/legacy-ledger.ts` + `legacy-ledger-runner.ts`；新增 2 条 TS 测试（127 passed）。
+
+## 补回旧入口：链 / 访问 / 自检（2026-12-17）
+
+- `/记忆 链 [N]` → `MemoryCore.getCommitLog`：最近提交回执 receipts + rejections（只读，按时间倒序）。
+- `/记忆 访问 [N]` → `MemoryCore.getAccessSummary`：按 accessCount 排行，迁移带入旧 access_count。
+- `/记忆 自检` 现在除 bridge health 外，还跑 `MemoryCore.selfCheck`：orphanSourceRefs / invalidEvidenceSpans / orphanAccessLogEntries / auditUnaccounted / eventSeqAtLeastMaxCreatedSeq。
+- TS 测试 127 passed，Python host 35 passed；新增 1 条 TS view 测试 + 1 条 host fake bridge 测试。
+
+## 本地模型部署接口（不实际部署）
+
+- `health` 新增 `leakCheckerConfigured`：区分未接与接了不健康；`leakCheckerHealthy` 仍是唯一注射开关。
+- 新增 `scripts/check-local-model.mjs`（`npm run local-model:check` / `:smoke`）与 `config/local-model.env.example`；部署步骤在 `docs/local-model-deploy.md`。
+- 没设置 `JJ_MEMORY_TS_LOCAL_ENDPOINT` 时不发任何网络请求；当前仍 fail-closed，注入 0。
+- TS 测试增至 127 passed（新增 configured/unhealthy 区分测试）。
+
+## 线索 / 联想图谱迁入（2026-12-17）
+
+- 从 legacy ledger 只读提取 `clue` 1514、`memory_clue` 4543（L-H 后）、`memory_link` 17163 条；按 migration report 的 primaryKeyMap 映射到 TS item id，写入 `state.legacyClueGraph`。
+- `src/core/clue-graph.ts`：query→clue→memory 的 IDF 线索加权（稀有线索高；高频线索压到 0.1 附近）；`memory_link` 双向展开，最多 2 跳，0.35 / 0.175 递减。
+- search hit 带 `match`（direct / direct+clue / clue / graph）与 clue 字段；线索命中不绕过 status / suppression / expiry / autoSink 过滤。
+- 旧 autoSink 仍不进搜索；线索图 1514/4543/17163（L-H 后；原 4866 中 323 条属于 L-H 条目，随重分类移除）。
+- TS 测试 127 passed。
+
+## 补回 /记忆 导出 与 /记忆 唤起 预览（2026-12-18 前）
+
+- `/记忆 导出 [文件名]` 把 `bridge.list_items` 导出为 Markdown 到 `DATA_DIR/exports`，同名不覆盖、拒绝路径分隔符。
+- `/记忆 唤起 <query>` 只读搜索预览（明确注明 leakCheckerHealthy=false 不会注入）；search hit 现在显示 `match`（direct / direct+clue / clue / graph）与 clue。
+- Python host 测试增至 35 passed（新增 export/awaken 测试）；TS 仍 127 passed。
+
+## 路径统一到 D:\jingjingMemory（2026-12-17）
+
+- 唯一默认根：`D:\jingjingMemory`（`JJ_STORAGE_ROOT`）；新库为 `D:\jingjingMemory\active\state.json`。
+- 旧库 `D:\jingjingMemory\legacy-archive` 仅只读；`legacy-ledger` 读取映射不变。
+- Python `DATA_DIR` 默认从 `~/.local/share/jingjing-memory` 改为 `D:\jingjingMemory`：`owners.json`、`backup/`、`exports/` 均在根内。
+- 修正隐藏冲突：TS `JJ_MEMORY_DIR` 不再改写 legacy 路径（改用 `JJ_LEGACY_JINGJING_DIR`），避免该 env 被误当旧库路径。
+- TS 测试 127 passed（新增 layout 回归测试）；Python 35 passed。
+
+## LLM 旧工具 + 注入预算/冷却 + L-H 重分类（2026-12-17 续）
+
+- main.py 重新注册旧 6 LLM tools：memory_write/search/forget/deny/profile/persona；memory_write→同一 commitProposal 闸；memory_forget 写 tombstone+purged；memory_deny→contested（搜索×0.3，proactive 过滤）；memory_profile→candidate kind=profile；memory_persona 只列 self、写操作安全拒绝（模型不能自改）。
+- `MemoryCore.forgetItem/denyItem` + bridge `forget_item/deny_item` 新增；main 仍 62 行。
+- 注入预算：`src/core/gate-egress/injection-budget.ts`；每轮 slots 4 / max_chars 420 / 每项 80 字 clip；25 分钟冷却存在 `state.injectionRecency`（重启保留）；`bridge.egress` 现在真的返回 promptBlock（之前漏了），并保持 itemIds 搜索排名顺序。
+- Python 实测：tools/tune_injection_budget.py 200 条真实历史 user 消息；3槽420只均238字，4槽420均321.5字/p95355/满槽100%/top1 100%；采用 4/420。详见 docs/injection-budget-tuning.md。25min 未实测，仅可配置初值。
+- L-H：extractor 设 isMachineSummary←auto_sink；重建后 items 895（全部 candidate、L-B 833/anchored 62）、legacySummaryViews 181、sources61、tombstones1、persona5、eventSeq1093、clue 1514/memory_clue 4543/links17163。旧 state 备份 active/logs/state-before-lh-reclassify-20261217.json；最终 state sha ded93964…511a940。
+- 测试：TS 127 passed；Python host 35 passed；main.py 47 stmts /100% branch coverage；
+
+## 全项目单元覆盖率提升（2026-12-17）
+
+- 新增 `tests/test_ts_core_bridge_surface.py`（bridge 所有便捷包装方法、超时/退出/错误分支）与覆盖补充测试（owners 文件、文本格式化、persona/memory_command 边界、旧工具异常与验证分支），Python 测试 18 → **35 passed**。
+- Python 源码（`main.py` + `ts_core_integration.py` + `ts_core_bridge.py`）：行覆盖 637/808 → **808/808 = 100.00%**；branch 96.32%；coverage.py combined 99.07%。
+- TS 源码（编译后 dist JS，排除 `dist/tests/**` 与 `scripts/**`）：**line 91.82% / branch 74.52% / funcs 86.23%**（Node `--experimental-test-coverage`）。
+- 门禁从“仅 main.py 100%”扩为：**Python 源码行 ≥90% + TS 源码行 ≥90% + main.py statements/branches 100%**。
+  `tools/coverage_check.py` 一次跑完两种覆盖率；Node gate 也做成了 `npm run test:coverage`。
+- 为让 coverage_check 的 Python→Node 子进程写测试 temp，把 Node 的 TEMP/TMP 指到工作区 `.temp`（系统 TEMP 经该链路会 mkdtemp EPERM）。

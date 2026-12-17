@@ -1,7 +1,7 @@
 [project]
 name = "astrbot-plugin-memory-commit"
-version = "1.7.0"
-description = "带提交链和分层检索的外置记忆账本"
+version = "2.0.0"
+description = "TS Core 唯一引擎的 AstrBot 记忆账本"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

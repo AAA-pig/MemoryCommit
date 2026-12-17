@@ -1,0 +1,29 @@
+{
+  "name": "memorycommit-core",
+  "version": "0.1.0-lean",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "exports": {
+    ".": "./dist/index.js",
+    "./storage/layout-resolver": "./dist/core/storage/layout-resolver.js",
+    "./types/storage-layout": "./dist/core/types/storage-layout.js",
+    "./types/constitution": "./dist/core/types/constitution.js",
+    "./types/source-item": "./dist/core/types/source-item.js",
+    "./types/proposal-receipt": "./dist/core/types/proposal-receipt.js",
+    "./types/ledger-egress": "./dist/core/types/ledger-egress.js",
+    "./adapters/platform-adapter": "./dist/adapters/platform-adapter.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "npm run build && node scripts/run-tests.mjs",
+    "local-model:check": "npm run build && node scripts/check-local-model.mjs",
+    "local-model:check:smoke": "npm run build && node scripts/check-local-model.mjs --smoke",
+    "test:coverage": "npm run build && node --experimental-test-coverage --test-coverage-lines=90 --test-coverage-exclude=dist/tests/** --test-coverage-exclude=scripts/** scripts/run-tests.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "5.9.3"
+  }
+}

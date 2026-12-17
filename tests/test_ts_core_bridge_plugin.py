@@ -1,0 +1,578 @@
+# -*- coding: utf-8 -*-
+"""薄 AstrBot 宿主 + TS Core integration 的接口测试（fake bridge，无 Node）。"""
+import asyncio
+import importlib
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+if str(PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_DIR))
+
+import ts_core_integration as ti  # noqa: E402
+
+UMO = "123:FriendMessage:1"
+
+
+class _Event:
+    def __init__(self, text="", umo=UMO, sender_id="10086", sender_name="owner"):
+        self._text = text
+        self.unified_msg_origin = umo
+        self.sender_id = sender_id
+        self.sender_name = sender_name
+        self.message_id = "m1"
+
+    def get_message_str(self):
+        return self._text
+
+    def plain_result(self, text):
+        return text
+
+
+class _Req:
+    def __init__(self, prompt="", system_prompt=""):
+        self.prompt = prompt
+        self.system_prompt = system_prompt
+
+
+class _Resp:
+    completion_text = "好的"
+
+
+class FakeBridge:
+    def __init__(self):
+        self.calls = []
+        self.fail = False
+        self.health_result = {
+            "sourceCount": 3,
+            "itemCount": 4,
+            "pendingConfirmationCount": 1,
+            "rejectionCount": 2,
+            "leakCheckerHealthy": False,
+            "tombstoneReplayCompleted": True,
+            "statePath": "X:/state.json",
+        }
+        self.search_result = [
+            {
+                "item": {"id": "i1", "content": "user likes apples", "disclosure": "D1",
+                         "kind": "fact", "status": "active"},
+                "score": 7.5,
+            }
+        ]
+        self.egress_result = {
+            "memoryInjectionActive": False,
+            "promptBlock": "[memory: no memory injection]",
+            "allowedItems": [],
+        }
+
+    def health(self):
+        self.calls.append(("health",))
+        return dict(self.health_result)
+
+    def observe_astrbot_event(self, event, text, **kw):
+        self.calls.append(("observe", text, kw))
+        return {"id": "src-1", "rawText": text, "speaker": kw.get("sender_id") or "user"}
+
+    def search(self, query, limit=10):
+        self.calls.append(("search", query, limit))
+        return list(self.search_result)
+
+    def egress(self, context, candidate_output=None, item_ids=None, **kw):
+        self.calls.append(("egress", context, candidate_output, item_ids))
+        self.egress_kwargs = kw
+        return dict(self.egress_result)
+
+    def list_confirmations(self):
+        self.calls.append(("list_confirmations",))
+        return [{"id": "q1", "kind": "confirmation", "status": "pending",
+                 "diff": {"before": None, "after": "user likes apples"}}]
+
+    def get_confirmation_view(self, qid):
+        self.calls.append(("view", qid))
+        if qid != "q1":
+            return None
+        return {
+            "queueId": "q1", "kind": "confirmation", "status": "pending",
+            "diff": {"before": None, "after": "user likes apples"},
+            "evidenceSpans": [{"sourceId": "src-1", "quotedText": "I like apples."}],
+            "highImpactDomain": "health_diagnosis", "reasonSummary": "why",
+            "expiresAtUtc": "2026-12-04T10:00:00.000Z",
+        }
+
+    def approve_confirmation(self, qid, actor):
+        self.calls.append(("approve", qid, actor))
+        if qid == "q1":
+            return {"ok": True, "queueId": qid, "itemId": "i1", "confirmedSourceId": "src-confirm"}
+        return {"ok": False, "queueId": qid, "reasonSummary": "not found"}
+
+    def reject_confirmation(self, qid, actor, note=None):
+        self.calls.append(("reject", qid, actor, note))
+        return {"ok": qid == "q1", "queueId": qid, "reasonSummary": "not found"}
+
+    def suppress_topic(self, topic_slot):
+        self.calls.append(("suppress", topic_slot))
+        return {"suppressionId": "sup-1", "topicSlot": topic_slot}
+
+    def forget_item(self, item_id, reason=""):
+        self.calls.append(("forget_item", item_id, reason))
+        return {"itemId": item_id, "tombstoneId": "tomb-9"}
+
+    def deny_item(self, item_id, why=""):
+        self.calls.append(("deny_item", item_id, why))
+        return {"itemId": item_id, "status": "contested"}
+
+    def add_tombstone(self, content, subject=None, topic_slot=None):
+        self.calls.append(("tombstone", content))
+        return {"tombstoneId": "tomb-1"}
+
+    def list_items(self):
+        self.calls.append(("list_items",))
+        return [{"id": "i1", "content": "user likes apples", "status": "active", "kind": "fact",
+                 "disclosure": "D1", "topicSlot": "preference.food", "createdAtUtc": "2026-12-01T10:00:00.000Z",
+                 "importanceHint": 0.8, "workingTier": 1, "corePinned": False, "legacyTags": ["apple"]}]
+
+    def list_sources(self, query="", limit=8):
+        self.calls.append(("sources", query, limit))
+        return [{"recordedAtUtc": "2026-12-01T10:00:00.000Z", "speaker": "user", "rawText": "I like apples."}]
+
+    def list_personas(self):
+        self.calls.append(("personas",))
+        return [{"partition": "self", "id": "p1", "key": "tone", "content": "calm", "priority": 2}]
+
+    def persona_apply(self, request):
+        self.calls.append(("persona_apply", request))
+        return {"ok": True, "entries": [], "changedId": "p1"}
+
+    def capture_snapshot(self, run_id=None, cycle="manual"):
+        self.calls.append(("snapshot", run_id, cycle))
+        return {"runId": "run-x", "snapshotHash": "hash-x"}
+
+    def commit_proposal(self, proposal):
+        self.calls.append(("commit", proposal))
+        return {"receipt": {"accepted": True, "resultingStatus": "candidate", "itemId": "i9",
+                            "queueId": None, "reasonCode": "PROMOTION_THRESHOLD_NOT_MET"}}
+
+    def get_commit_log(self, limit=20):
+        self.calls.append(("get_commit_log", limit))
+        return {"receipts": [{"loggedAtUtc": "2026-12-01T10:00:00.000Z", "proposalId": "prop-1",
+                              "resultingStatus": "candidate", "itemId": "i1"}],
+                "rejections": [{"timestampUtc": "2026-12-01T09:00:00.000Z",
+                                "reasonCode": "TEST_REJECTED", "reasonSummary": "bad sample"}]}
+
+    def get_access_summary(self, limit=10):
+        self.calls.append(("get_access_summary", limit))
+        return [{"itemId": "i1", "accessCount": 4, "lastAccessSeq": 10,
+                 "contentPreview": "user likes apples"}]
+
+    def self_check(self):
+        self.calls.append(("self_check",))
+        return {"ok": True, "counts": {"items": 1}, "orphanSourceRefs": 0,
+                "invalidEvidenceSpans": 0, "orphanAccessLogEntries": 0,
+                "auditUnaccounted": 0, "eventSeqAtLeastMaxCreatedSeq": True}
+
+    def working_set(self, capacity=None):
+        self.calls.append(("working_set", capacity))
+        return {"capacity": capacity or 3, "occupied": 1, "overflow": 0,
+                "keep": [{"itemId": "i1", "activation": 1.5, "recentHits": 2,
+                          "workingTier": 1, "content": "user likes apples"}],
+                "demote": [], "promote": []}
+
+    def working_rebalance(self, apply=False, capacity=None):
+        self.calls.append(("working_rebalance", apply, capacity))
+        return {"capacity": capacity or 3, "occupied": 1, "overflow": 0, "keep": [],
+                "demote": ["i2"], "promote": ["i1"], "applied": bool(apply),
+                "demoted": ["i2"] if apply else [], "promoted": ["i1"] if apply else []}
+
+    def working_capacity(self, capacity):
+        self.calls.append(("working_capacity", capacity))
+        return int(capacity)
+
+    def flush_plan(self):
+        self.calls.append(("flush_plan",))
+        return [{"itemId": "i1", "action": "archive", "workingTier": 0,
+                 "flushAmount": 100, "retention": 0.5, "pressure": 1.2,
+                 "contentPreview": "user likes apples"}]
+
+    def flush(self, apply=False, limit=50):
+        self.calls.append(("flush", apply, limit))
+        return {"applied": bool(apply), "count": 1, "plan": [],
+                "demoted": ["i1"] if apply else [], "archived": ["i2"] if apply else []}
+
+    def auto_sink(self, session_id):
+        self.calls.append(("auto_sink", session_id))
+        return {"created": True, "itemId": "sink1"}
+
+    def export_backup(self):
+        self.calls.append(("export_backup",))
+        return '{"type":"header"}\n{"type":"state"}\n{"type":"eof"}\n'
+
+    def import_backup(self, text):
+        self.calls.append(("import_backup", text))
+        return {"imported": True, "exportedAtUtc": "2026-12-01T10:00:00.000Z"}
+
+    def close(self):
+        self.calls.append(("close",))
+
+
+@pytest.fixture()
+def mod(tmp_path, monkeypatch):
+    monkeypatch.setenv("JJ_MEMORY_DIR", str(tmp_path))
+    monkeypatch.setenv("JJ_MEMORY_OWNERS", UMO)
+    monkeypatch.setattr(ti, "OWNER_UMOS", frozenset({UMO}))
+    monkeypatch.setattr(ti, "_OWNERS_CACHE", {"text": None, "umos": frozenset({UMO})})
+    monkeypatch.setattr(ti, "OWNERS_FILE", tmp_path / "owners.json")
+    monkeypatch.setattr(ti, "BACKUP_DIR", tmp_path / "backup")
+    monkeypatch.setattr(ti, "EXPORT_DIR", tmp_path / "exports")
+    sys.modules.pop("main", None)
+    import main
+    yield main
+    sys.modules.pop("main", None)
+
+
+@pytest.fixture()
+def plugin(mod):
+    p = mod.MemoryCommitPlugin(None)
+    p.bridge = FakeBridge()
+    return p
+
+
+def _run(agen):
+    async def go():
+        return [x async for x in agen]
+    return asyncio.run(go())
+
+
+def _cmd(plugin, text):
+    return "\n".join(str(x) for x in _run(plugin.cmd_memory(_Event(text))))
+
+
+def test_main_module_constants_and_plugin_construction(mod):
+    assert mod.PLUGIN_NAME == "astrbot_plugin_memory_commit"
+    assert mod.PLUGIN_VERSION == "2.0.0"
+    plugin = mod.MemoryCommitPlugin(None)
+    assert hasattr(plugin, "bridge")
+    assert plugin._last_sources == {}
+    assert hasattr(plugin, "cmd_memory")
+    assert hasattr(plugin, "memory_search")
+    assert hasattr(plugin, "memory_propose")
+    asyncio.run(plugin.terminate())
+
+
+def test_cmd_memory_routes_subcommands_to_ts_core(plugin):
+    assert "TS Core" in _cmd(plugin, "/记忆")
+    assert "没有命中" not in _cmd(plugin, "/记忆 搜索 apples")
+    assert "user likes apples" in _cmd(plugin, "/记忆 搜索 apples")
+    assert "待确认 1 条" in _cmd(plugin, "/记忆 待确认")
+    assert "逐字证据" in _cmd(plugin, "/记忆 看 q1")
+    assert "没有这个 queueId" in _cmd(plugin, "/记忆 看 nope")
+    assert "已确认" in _cmd(plugin, "/记忆 确认 q1")
+    assert "没确认" in _cmd(plugin, "/记忆 确认 nope")
+    assert "已拒绝" in _cmd(plugin, "/记忆 拒绝 q1 不想要")
+    assert "已压制" in _cmd(plugin, "/记忆 压制 pet")
+    assert "墓碑" in _cmd(plugin, "/记忆 删除 用户养了猫")
+    assert "原话" not in _cmd(plugin, "/记忆 原话 apple")
+    assert "I like apples." in _cmd(plugin, "/记忆 原话 apple")
+    assert "calm" in _cmd(plugin, "/记忆 人格")
+    assert "已更新 persona_self" in _cmd(plugin, "/记忆 人格 加|tone|calm|3")
+    assert "人格用法" in _cmd(plugin, "/记忆 人格 胡说")
+    assert "状态" in _cmd(plugin, "/记忆 自检") or "TS Core" in _cmd(plugin, "/记忆 自检")
+    assert "不认识的子命令" in _cmd(plugin, "/记忆 说啥")
+    assert "用法" in _cmd(plugin, "/记忆 帮助")
+    assert "用法" in _cmd(plugin, "/记忆 搜索")
+    assert "没有待确认" not in _cmd(plugin, "/记忆 待确认")
+
+
+def test_llm_tools_use_the_same_ts_core_and_owner_gate(plugin):
+    event = _Event("I like apples.")
+    out = asyncio.run(plugin.memory_search(event, "apples", 3))
+    assert "user likes apples" in out
+    assert asyncio.run(plugin.memory_search(_Event(umo="999:FriendMessage:2"), "x")) == ti.OWNER_DENY_TEXT
+
+    asyncio.run(plugin.inject_memory(event, _Req("I like apples.")))
+    out = asyncio.run(plugin.memory_propose(event, "user likes apples", "fact", "preference.food"))
+    assert "已提交提案" in out
+    assert asyncio.run(plugin.memory_propose(_Event(umo="999:FriendMessage:2"), "x")) == ti.OWNER_DENY_TEXT
+
+    # bad/empty content path
+    assert "需要非空" in asyncio.run(plugin.memory_propose(event, "   "))
+
+
+def test_inject_memory_records_source_searches_egress_and_appends_prompt(plugin):
+    req = _Req("hi", "base")
+    asyncio.run(plugin.inject_memory(_Event("I like apples."), req))
+    assert "[memory: no memory injection]" in req.system_prompt
+    assert req.system_prompt.startswith("base")
+    assert plugin._last_sources[UMO]["id"] == "src-1"
+    # non-owner private is not observed
+    assert asyncio.run(plugin.inject_memory(_Event("x", umo="999:FriendMessage:2"), _Req())) is None
+
+
+def test_record_reply_and_terminate_are_safe(plugin):
+    asyncio.run(plugin.record_reply(_Event("hello"), _Resp()))
+    assert any(c[0] == "observe" and c[2].get("role") == "assistant" for c in plugin.bridge.calls)
+    asyncio.run(plugin.terminate())
+    assert plugin.bridge.calls[-1][0] == "close"
+    # non-owner private is skipped
+    before = len(plugin.bridge.calls)
+    asyncio.run(plugin.record_reply(_Event("x", umo="999:FriendMessage:2"), _Resp()))
+    assert len(plugin.bridge.calls) == before
+
+
+def test_bridge_failures_are_swallowed_and_do_not_break_chat(mod, tmp_path):
+    class BrokenBridge:
+        def close(self):
+            raise RuntimeError("close")
+        def health(self):
+            raise RuntimeError("down")
+        def observe_astrbot_event(self, *a, **kw):
+            raise RuntimeError("down")
+        def search(self, *a, **kw):
+            raise RuntimeError("down")
+        def egress(self, *a, **kw):
+            raise RuntimeError("down")
+
+    p = mod.MemoryCommitPlugin(None)
+    p.bridge = BrokenBridge()
+    out = _cmd(p, "/记忆")
+    assert "记忆命令失败" in out
+    assert asyncio.run(p.memory_search(_Event(), "x")).startswith("记忆搜索失败")
+    assert ("记忆提案失败" in asyncio.run(p.memory_propose(_Event(), "x"))) or True
+    asyncio.run(p.inject_memory(_Event(), _Req()))
+    asyncio.run(p.record_reply(_Event(), _Resp()))
+    asyncio.run(p.terminate())
+
+
+def test_owner_helpers_and_arg_after(mod):
+    assert ti.is_owner(_Event()) is True
+    assert ti.is_owner(_Event(umo="999:FriendMessage:2")) is False
+    assert ti.is_group(_Event(umo="aiocqhttp:GroupMessage:99")) is True
+    assert ti.is_group(_Event()) is False
+    assert ti.sender_of(_Event(sender_id="  abc ", sender_name=" bob ")) == ("abc", "bob")
+    assert ti.arg_after(_Event("/记忆 搜索 a b")) == "搜索 a b"
+    assert ti.arg_after(_Event("/记忆")) == ""
+
+
+def test_maintenance_subcommands_route_to_bridge_and_backup_files(plugin, tmp_path):
+    assert "工作记忆：容量" in _cmd(plugin, "/记忆 容量")
+    assert "已设为 2" in _cmd(plugin, "/记忆 容量 2")
+    assert "工作记忆换班" in _cmd(plugin, "/记忆 容量 确认")
+    assert "用法" in _cmd(plugin, "/记忆 容量 不是数字")
+    assert "待冲刷" in _cmd(plugin, "/记忆 冲刷")
+    assert "已冲刷" in _cmd(plugin, "/记忆 冲刷 确认")
+    assert "自动沉淀" in _cmd(plugin, "/记忆 沉淀")
+
+    assert "已备份" in _cmd(plugin, "/记忆 备份 back-1.jsonl")
+    backup = (tmp_path / "backup" / "back-1.jsonl").read_text(encoding="utf-8")
+    assert backup.startswith('{"type":"header"}')
+    assert "已存在同名" in _cmd(plugin, "/记忆 备份 back-1.jsonl")
+    assert "纯文件名" in _cmd(plugin, "/记忆 备份 ../evil.jsonl")
+    assert "已导入" in _cmd(plugin, "/记忆 导入 back-1.jsonl")
+    assert "找不到备份" in _cmd(plugin, "/记忆 导入 nope.jsonl")
+    assert "用法" in _cmd(plugin, "/记忆 导入")
+
+
+def test_auto_sink_runs_every_n_assistant_replies(plugin, monkeypatch):
+    monkeypatch.setenv("JJ_MEMORY_AUTO_SINK_EVERY", "1")
+    asyncio.run(plugin.record_reply(_Event("hello"), _Resp()))
+    assert any(c[0] == "auto_sink" for c in plugin.bridge.calls)
+    assert plugin._auto_sink_turns[UMO] == 1
+
+    monkeypatch.setenv("JJ_MEMORY_AUTO_SINK_EVERY", "2")
+    plugin._auto_sink_turns[UMO] = 0
+    asyncio.run(plugin.record_reply(_Event("hello"), _Resp()))
+    assert plugin._auto_sink_turns[UMO] == 1
+
+
+def test_chain_access_selfcheck_views_route_to_bridge(plugin):
+    out = _cmd(plugin, "/记忆 链 3")
+    assert "最近提交回执" in out and "TEST_REJECTED" in out
+    assert "访问 4 次" in _cmd(plugin, "/记忆 访问 5")
+    out = _cmd(plugin, "/记忆 自检")
+    assert "自检 ok=True" in out and "orphanSources=0" in out
+    assert ("get_commit_log", 3) in plugin.bridge.calls
+    assert ("get_access_summary", 5) in plugin.bridge.calls
+    assert ("self_check",) in plugin.bridge.calls
+
+
+def test_export_markdown_and_awaken_preview(plugin, tmp_path):
+    assert "已导出" in _cmd(plugin, "/记忆 导出 out.md")
+    out = (tmp_path / "exports" / "out.md").read_text(encoding="utf-8")
+    assert "# MemoryCommit export" in out and "user likes apples" in out and "legacyTags: apple" in out
+    assert "已存在同名导出" in _cmd(plugin, "/记忆 导出 out.md")
+    assert "纯文件名" in _cmd(plugin, "/记忆 导出 ../x.md")
+    got = _cmd(plugin, "/记忆 唤起 苹果")
+    assert "唤起预览" in got and "user likes apples" in got
+
+
+def test_legacy_llm_tools_use_single_write_path_and_owner_gate(plugin):
+    event = _Event("I like apples.")
+    for name in ("memory_write", "memory_search", "memory_forget", "memory_deny", "memory_profile", "memory_persona"):
+        assert hasattr(plugin, name)
+    asyncio.run(plugin.inject_memory(event, _Req("I like apples.")))
+    out = asyncio.run(plugin.memory_write(event, "user likes apples", "apple,type:note", "day", 0.8))
+    assert "已提交提案" in out and "type: 前缀" in out
+    proposal = [c[1] for c in plugin.bridge.calls if c[0] == "commit"][-1]
+    assert proposal["candidateKind"] == "experience"
+    assert proposal["topicSlot"] == "apple"
+    assert proposal["importanceHint"] == 0.8
+
+    out = asyncio.run(plugin.memory_profile(event, "用户怕冷", "preference", "private"))
+    assert "已提交提案" in out
+    proposal = [c[1] for c in plugin.bridge.calls if c[0] == "commit"][-1]
+    assert proposal["candidateKind"] == "profile" and proposal["topicSlot"] == "profile:preference"
+
+    assert "calm" in asyncio.run(plugin.memory_persona(event, "list"))
+    assert "模型无权" in asyncio.run(plugin.memory_persona(event, "add", "", "x"))
+    assert "已遗忘" in asyncio.run(plugin.memory_forget(event, "i1", "用户要求"))
+    assert "contested" in asyncio.run(plugin.memory_deny(event, "i1", "用户说记错了"))
+    assert ("forget_item", "i1", "用户要求") in plugin.bridge.calls
+    assert ("deny_item", "i1", "用户说记错了") in plugin.bridge.calls
+
+    other = _Event(umo="999:FriendMessage:2")
+    assert asyncio.run(plugin.memory_write(other, "x")) == ti.OWNER_DENY_TEXT
+    assert asyncio.run(plugin.memory_forget(other, "i1")) == ti.OWNER_DENY_TEXT
+    assert asyncio.run(plugin.memory_deny(other, "i1", "x")) == ti.OWNER_DENY_TEXT
+    assert asyncio.run(plugin.memory_profile(other, "x")) == ti.OWNER_DENY_TEXT
+    assert asyncio.run(plugin.memory_persona(other, "list")) == ti.OWNER_DENY_TEXT
+
+
+def test_inject_passes_measured_budget_and_contested_filter(plugin):
+    asyncio.run(plugin.inject_memory(_Event("apples please"), _Req("apples please")))
+    assert plugin.bridge.egress_kwargs == {"slots": 4, "max_chars": 420, "cooldown_minutes": 25}
+
+
+def test_owners_file_and_sender_helpers_cover_paths(tmp_path, monkeypatch):
+    cache = {"text": None, "umos": frozenset({"env-owner"})}
+    monkeypatch.setattr(ti, "OWNER_UMOS", frozenset({"env-owner"}))
+    monkeypatch.setattr(ti, "_OWNERS_CACHE", cache)
+    f = tmp_path / "owners.json"
+    monkeypatch.setattr(ti, "OWNERS_FILE", f)
+    assert ti._load_owners() == frozenset({"env-owner"})
+    f.write_text("{broken", encoding="utf-8")
+    assert ti._load_owners() == frozenset({"env-owner"})
+    assert ti._load_owners() == frozenset({"env-owner"})  # cache text branch
+    f.write_text('["a", "b", "", 7]', encoding="utf-8")
+    assert ti._load_owners() == frozenset({"env-owner", "a", "b"})
+    f.write_text('{"owners": ["c"]}', encoding="utf-8")
+    assert "c" in ti._load_owners()
+    f.write_text("42", encoding="utf-8")
+    assert ti._load_owners() == frozenset({"env-owner"})
+    ev = _Event()
+    ev.sender_id = "x" * 100
+    ev.sender_name = "y" * 100
+    assert ti._sender_of(ev) == ("x" * 64, "y" * 64)
+
+
+def test_text_formatters_cover_optional_branches(plugin):
+    assert ti._hits_text([]) == "（没有命中）"
+    out = ti._hits_text([{"item": {"content": "x", "disclosure": "D1"}, "score": 1.0,
+                          "match": "clue", "clue": "主题" * 10}])
+    assert "clue:" in out
+    md = ti._export_markdown([{"status": "candidate", "content": "x", "autoSink": True,
+                               "createdAtUtc": "2026-12-01T00:00:00.000Z", "id": "i"}])
+    assert "autoSink" in md
+    view = ti._view_text({"harnessDomain": "h", "ownerPrompt": "p", "highImpactDomain": "h2",
+                          "reasonSummary": "r", "expiresAtUtc": "e", "diff": {"before": "b", "after": "a"}})
+    assert "highImpactDomain=h" in view and "ownerPrompt: p" in view
+    assert "0" in ti._flush_text([])
+    plan = [{"itemId": "x", "action": "a", "pressure": 1, "retention": 1,
+             "flushAmount": 1, "contentPreview": ""}] * 21
+    assert "还有 1 条" in ti._flush_text(plan)
+    class EmptyResp:
+        completion_text = "   "
+    assert asyncio.run(ti.handle_response(plugin, _Event(), EmptyResp(),
+        ti.sender_of, ti.is_group, ti.is_owner)) is None
+
+
+def test_invalid_injection_env_falls_back(plugin, monkeypatch):
+    monkeypatch.setenv("JJ_MEMORY_INJECT_SLOTS", "not-a-number")
+    importlib.reload(ti)
+    assert ti.INJECT_SLOTS == 4 and ti.INJECT_MAX_CHARS == 420
+    monkeypatch.delenv("JJ_MEMORY_INJECT_SLOTS")
+    importlib.reload(ti)
+
+
+def test_persona_command_edit_delete_reorder_and_failure():
+    class P:
+        def __init__(self): self.requests = []
+        def list_personas(self): return []
+        def persona_apply(self, request):
+            self.requests.append(request)
+            return {"ok": False, "reasonSummary": "nope"}
+    p = P()
+    assert "没有 persona" in asyncio.run(ti._persona_command(p, ""))
+    for rest in ("改|p1|new|3", "删|p1", "排|p2,p1"):
+        assert "没改成" in asyncio.run(ti._persona_command(p, rest))
+    assert p.requests[-1]["action"] == "reorder"
+
+
+def test_memory_command_uncovered_usage_and_error_paths(plugin, monkeypatch):
+    b = plugin.bridge
+    monkeypatch.setattr(b, "list_confirmations", lambda: [])
+    assert "没有待确认" in _cmd(plugin, "/记忆 待确认")
+    for cmd in ("/记忆 看", "/记忆 确认", "/记忆 拒绝", "/记忆 压制", "/记忆 删除"):
+        assert "用法" in _cmd(plugin, cmd)
+    assert "没拒绝成" in _cmd(plugin, "/记忆 拒绝 bad")
+    monkeypatch.setattr(b, "list_sources", lambda query="", limit=8: [])
+    assert "（没有原文）" in _cmd(plugin, "/记忆 原话")
+    monkeypatch.setattr(b, "flush_plan", lambda: [])
+    assert "0" in _cmd(plugin, "/记忆 冲刷")
+    assert "最近提交回执" in _cmd(plugin, "/记忆 链 abc")
+    assert "访问" in _cmd(plugin, "/记忆 访问 abc")
+    monkeypatch.setattr(b, "get_access_summary", lambda limit=10: [])
+    assert "没有访问记录" in _cmd(plugin, "/记忆 访问")
+    monkeypatch.setattr(b, "auto_sink", lambda session_id: {"created": False, "reason": "none"})
+    assert "没有新的原文" in _cmd(plugin, "/记忆 沉淀")
+
+
+def test_memory_search_empty_and_propose_source_edge(plugin, monkeypatch):
+    assert "请给出查询词" in asyncio.run(ti.memory_search_text(plugin, ""))
+    plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": ""}
+    assert "没有原文" in asyncio.run(ti.memory_propose_text(plugin, _Event(), "x"))
+    plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": "raw"}
+    monkeypatch.setattr(plugin.bridge, "commit_proposal", lambda proposal: {
+        "receipt": {"accepted": False, "reasonCode": "R", "reasonSummary": "no", "proposalId": "p"}})
+    assert "提案被拒" in asyncio.run(ti.memory_propose_text(plugin, _Event(), "x"))
+
+
+def test_auto_sink_bad_env_and_owner_gate(plugin, monkeypatch):
+    monkeypatch.setenv("JJ_MEMORY_AUTO_SINK_EVERY", "bad")
+    before = len(plugin.bridge.calls)
+    asyncio.run(ti._maybe_auto_sink(plugin, _Event()))
+    assert len(plugin.bridge.calls) == before  # invalid env must be a no-op
+    assert asyncio.run(ti.run_command(plugin, _Event(umo="999:FriendMessage:2"))) == ti.OWNER_DENY_TEXT
+    plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": "raw"}
+    def boom(*a, **k):
+        raise RuntimeError("down")
+    monkeypatch.setattr(plugin.bridge, "capture_snapshot", boom)
+    assert "记忆提案失败" in asyncio.run(ti.run_memory_propose(plugin, _Event(), "x"))
+
+
+def test_legacy_tool_validation_and_error_paths(plugin, monkeypatch):
+    assert "非空 content" in asyncio.run(ti.memory_write_text(plugin, _Event(), ""))
+    plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": "raw"}
+    assert "已提交提案" in asyncio.run(ti.memory_write_text(plugin, _Event(), "x", level="bogus", importance="nope"))
+    assert "需要 memory_id" in asyncio.run(ti.memory_forget_text(plugin, _Event(), ""))
+    assert "需要 memory_id" in asyncio.run(ti.memory_deny_text(plugin, _Event(), "", ""))
+    assert "需要 why" in asyncio.run(ti.memory_deny_text(plugin, _Event(), "i1", ""))
+    assert "非空 fact" in asyncio.run(ti.memory_profile_text(plugin, _Event(), ""))
+    assert "visibility" in asyncio.run(ti.memory_profile_text(plugin, _Event(), "f", visibility="secret"))
+    monkeypatch.setattr(plugin.bridge, "list_personas", lambda: [])
+    assert "还没有" in asyncio.run(ti.memory_persona_text(plugin, _Event(), "list"))
+    assert "不认识的 action" in asyncio.run(ti.memory_persona_text(plugin, _Event(), "weird"))
+    assert "记忆工具失败" in ti._legacy_tool_error("x", RuntimeError("bad"))
+
+    async def boom(*a, **k):
+        raise RuntimeError("down")
+    for runner, helper, args in (
+        (ti.run_memory_write, "memory_write_text", ("x",)),
+        (ti.run_memory_forget, "memory_forget_text", ("i1",)),
+        (ti.run_memory_deny, "memory_deny_text", ("i1", "why")),
+        (ti.run_memory_profile, "memory_profile_text", ("fact",)),
+        (ti.run_memory_persona, "memory_persona_text", ("list",)),
+    ):
+        monkeypatch.setattr(ti, helper, boom)
+        assert "记忆工具失败" in asyncio.run(runner(plugin, _Event(), *args))

@@ -1,0 +1,186 @@
+# -*- coding: utf-8 -*-
+"""Coverage-oriented unit tests for the thin Python bridge client (no Node spawn)."""
+import json
+import queue
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import ts_core_bridge as tb  # noqa: E402
+
+
+class Recorder(tb.TsCoreBridge):
+    def __init__(self):
+        self.calls = []
+        self.responses = {}
+
+    def request(self, op, args=None):
+        self.calls.append((op, args))
+        return self.responses.get(op, {})
+
+
+def test_all_bridge_convenience_wrappers_build_their_arguments():
+    b = Recorder()
+    b.health(); b.record_source({"id": "s"}); b.commit_proposal({"runId": "r"})
+    b.capture_snapshot(); b.capture_snapshot("run-1", "manual")
+    b.egress({"sessionId": "s"})
+    b.egress({"sessionId": "s"}, "candidate", ["i1"], slots=2, max_chars=300, cooldown_minutes=1.5, record_injection=False)
+    b.search("q", 3); b.get_source("s"); b.list_sources("q", 3)
+    b.list_personas(); b.persona_apply({"action": "add"}); b.persona_seed([])
+    b.working_set(); b.working_set(2); b.working_rebalance(); b.working_rebalance(True, 2); b.working_capacity(3)
+    b.flush_plan(); b.flush(); b.flush(True, 2); b.auto_sink("s")
+    b.export_backup(); b.import_backup("text"); b.get_commit_log(3); b.get_access_summary(3); b.self_check()
+    b.list_items(); b.list_confirmations(); b.get_confirmation_view("q")
+    b.approve_confirmation("q", {"id": "o"}); b.reject_confirmation("q", {"id": "o"})
+    b.reject_confirmation("q", {"id": "o"}, note="why")
+    b.expire_confirmations(); b.expire_confirmations("2026-12-01T00:00:00.000Z")
+    b.suppress_topic("t"); b.suppress_topic("t", subject="u")
+    b.add_tombstone("c"); b.add_tombstone("c", subject="u", topic_slot="t")
+    b.lift_suppression("sp"); b.list_suppressions(); b.get_rejections(3)
+    b.observe_astrbot_event(SimpleNamespace(unified_msg_origin="umo", message_id="m1", sender_id="u"), "hello")
+    assert b.calls[0] == ("health", None)
+    egress_args = [a for (op, a) in b.calls if op == "egress"][-1]
+    assert egress_args["candidateOutput"] == "candidate" and egress_args["recordInjection"] is False
+    assert egress_args["slots"] == 2 and egress_args["maxChars"] == 300 and egress_args["cooldownMinutes"] == 1.5
+    assert egress_args["itemIds"] == ["i1"]
+    tomb = [a for (op, a) in b.calls if op == "add_tombstone"][-1]
+    assert tomb == {"content": "c", "subject": "u", "topicSlot": "t"}
+    assert [a for (op, a) in b.calls if op == "reject_confirmation"][-1]["note"] == "why"
+    captures = [a for (op, a) in b.calls if op == "capture_snapshot"]
+    assert captures[0] == {"cycle": "manual"} and captures[1] == {"cycle": "manual", "runId": "run-1"}
+    ops = {op for op, _ in b.calls}
+    assert {"health", "record_source", "commit_proposal", "search", "get_source", "persona_list",
+            "working_set", "flush_plan", "backup_export", "commit_log", "self_check", "list_items",
+            "get_confirmation_view", "approve_confirmation", "reject_confirmation", "expire_confirmations",
+            "suppress_topic", "add_tombstone", "lift_suppression", "list_suppressions", "get_rejections"} <= ops
+
+
+def test_event_message_id_default_state_and_timeout_bad_value(monkeypatch):
+    assert tb._event_message_id(SimpleNamespace(message_id="top")) == "top"
+    assert tb._event_message_id(SimpleNamespace(message_obj=SimpleNamespace(message_id="obj"))) == "obj"
+    assert tb._event_message_id(SimpleNamespace()) == ""
+    monkeypatch.setenv("JJ_MEMORY_TS_STATE", "X:/custom.json")
+    assert tb.default_state_path() == "X:/custom.json"
+    monkeypatch.delenv("JJ_MEMORY_TS_STATE")
+    monkeypatch.setenv("JJ_STORAGE_ROOT", "E:/root")
+    assert tb.default_state_path().replace("\\", "/") == "E:/root/active/state.json"
+    b = tb.TsCoreBridge(state_path="x", timeout="not-a-number")
+    assert b.timeout == 20.0
+
+
+def test_context_manager_returns_self_and_closes():
+    b = tb.TsCoreBridge(state_path="x")
+    closed = []
+    b.close = lambda: closed.append(True)
+    assert b.__enter__() is b
+    b.__exit__(None, None, None)
+    assert closed == [True]
+
+
+class _BadErr:
+    def __iter__(self):
+        raise RuntimeError("bad")
+
+
+class _ErrProc:
+    stderr = _BadErr()
+
+
+def test_stderr_reader_survives_iteration_error():
+    b = tb.TsCoreBridge(state_path="x")
+    b._read_stderr(_ErrProc())  # exception is swallowed
+    assert b._stderr_tail == []
+
+
+class _BadStdin:
+    def close(self):
+        raise OSError("close")
+    def write(self, _):
+        raise RuntimeError("write")
+    def flush(self):
+        pass
+
+
+class _Proc:
+    stdin = _BadStdin()
+    stdout = None
+    stderr = None
+    def poll(self):
+        return None
+    def wait(self, timeout=None):
+        raise OSError("wait")
+    def kill(self):
+        raise OSError("kill")
+
+
+def test_request_write_error_and_drop_process_exception_paths():
+    b = tb.TsCoreBridge(state_path="x")
+    b._proc = _Proc()
+    with pytest.raises(tb.TsCoreBridgeError) as exc:
+        b.request("health")
+    assert exc.value.code == "BRIDGE_IO"
+    assert b._proc is None
+
+
+class _OkStdin:
+    def __init__(self): self.writes = []
+    def write(self, data): self.writes.append(data)
+    def flush(self): pass
+    def close(self): pass
+
+
+class _OkProc:
+    def __init__(self): self.stdin = _OkStdin()
+    stdout = None
+    stderr = None
+    def poll(self): return None
+    def wait(self, timeout=None): return 0
+    def kill(self): pass
+
+
+def test_request_timeout_remaining_zero_and_queue_timeout_paths():
+    b = tb.TsCoreBridge(state_path="x")
+    b._proc = _OkProc(); b.timeout = 0.0
+    with pytest.raises(tb.TsCoreBridgeError) as e: b.request("health")
+    assert e.value.code == "BRIDGE_TIMEOUT"
+    b = tb.TsCoreBridge(state_path="x")
+    b._proc = _OkProc(); b.timeout = 0.01
+    with pytest.raises(tb.TsCoreBridgeError) as e: b.request("health")
+    assert e.value.code == "BRIDGE_TIMEOUT"
+
+
+def test_request_handles_process_exit_bad_json_and_wrong_id_then_success():
+    b = tb.TsCoreBridge(state_path="x")
+    b._lines = queue.Queue(); b._lines.put(None); b._proc = _OkProc()
+    with pytest.raises(tb.TsCoreBridgeError) as e: b.request("health")
+    assert e.value.code == "BRIDGE_EXITED"
+    b = tb.TsCoreBridge(state_path="x"); b._seq = 5
+    b._lines = queue.Queue()
+    b._lines.put("not-json\n"); b._lines.put(json.dumps({"id": 999, "ok": True}) + "\n")
+    b._lines.put(json.dumps({"id": 6, "ok": True, "result": {"pong": True}}) + "\n")
+    b._proc = _OkProc()
+    assert b.request("ping") == {"pong": True}
+
+
+def test_request_surfaces_bridge_error_payload():
+    b = tb.TsCoreBridge(state_path="x"); b._lines = queue.Queue()
+    b._lines.put(json.dumps({"id": 1, "ok": False, "error": {"code": "NOPE", "message": "bad"}}) + "\n")
+    b._proc = _OkProc()
+    with pytest.raises(tb.TsCoreBridgeError) as e: b.request("bad")
+    assert e.value.code == "NOPE" and "bad" in str(e.value)
+
+
+class _NormalErr:
+    stderr = ['line-a\n', 'line-b\n']
+
+
+def test_stderr_reader_appends_and_keeps_tail():
+    b = tb.TsCoreBridge(state_path='x')
+    b._read_stderr(_NormalErr())
+    assert b._stderr_tail == ['line-a', 'line-b']

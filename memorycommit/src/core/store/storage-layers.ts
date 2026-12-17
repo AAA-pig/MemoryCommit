@@ -1,0 +1,200 @@
+import type { PurgeLayerReport, StorageLayer, StorageLayerKind } from '../types/ledger-egress.js';
+import { computeSaltedContentHash } from '../ledger/fingerprint.js';
+import type { CoreState, TransactionalStore } from './db.js';
+import { REQUIRED_STORAGE_LAYERS, StorageRegistry } from './storage-registry.js';
+
+function residualCount(state: CoreState, hashes: readonly string[]): number {
+  if (hashes.length === 0) return 0;
+  const wanted = new Set(hashes);
+  let count = 0;
+  for (const item of Object.values(state.items)) {
+    if (wanted.has(computeSaltedContentHash(item.content, state.salt))) count += 1;
+  }
+  for (const source of Object.values(state.sources)) {
+    if (wanted.has(computeSaltedContentHash(source.rawText, state.salt))) count += 1;
+  }
+  for (const view of Object.values(state.legacySummaryViews)) {
+    if (wanted.has(computeSaltedContentHash(view.content, state.salt))) count += 1;
+  }
+  for (const entry of state.rejections) {
+    if (wanted.has(entry.proposalDigest)) count += 1;
+  }
+  for (const entry of state.leakBlockLog) {
+    if (wanted.has(entry.candidateDigest)) count += 1;
+  }
+  return count;
+}
+
+class PrimaryStateLayer implements StorageLayer {
+  readonly name = 'primary-state';
+  readonly layerKind: StorageLayerKind = 'primary_store';
+
+  constructor(private readonly store: TransactionalStore) {}
+
+  async purgeByIds(ids: readonly string[], hashes: readonly string[]): Promise<PurgeLayerReport> {
+    return this.store.transact((draft) => {
+      const idSet = new Set(ids);
+      const hashSet = new Set(hashes);
+      let purged = 0;
+
+      for (const [id, item] of Object.entries(draft.items)) {
+        const matches =
+          idSet.has(id) ||
+          hashSet.has(computeSaltedContentHash(item.content, draft.salt)) ||
+          item.supportingSourceIds.some((sid) => idSet.has(sid));
+        if (matches) {
+          delete draft.items[id];
+          purged += 1;
+        }
+      }
+      for (const [id, source] of Object.entries(draft.sources)) {
+        const matches = idSet.has(id) || hashSet.has(computeSaltedContentHash(source.rawText, draft.salt));
+        if (matches) {
+          delete draft.sources[id];
+          delete draft.sourceStates[id];
+          purged += 1;
+        }
+      }
+      for (const [id, view] of Object.entries(draft.legacySummaryViews)) {
+        if (idSet.has(view.legacyId) || hashSet.has(computeSaltedContentHash(view.content, draft.salt))) {
+          delete draft.legacySummaryViews[id];
+          purged += 1;
+        }
+      }
+      for (const [id, item] of Object.entries(draft.items)) {
+        if (item.supportingSourceIds.some((sid) => draft.sources[sid] === undefined)) {
+          delete draft.items[id];
+          purged += 1;
+        }
+      }
+      return {
+        layerName: this.name,
+        purgedCount: purged,
+        residualMatches: residualCount(draft, hashes),
+      };
+    });
+  }
+
+  async countResidualHashes(hashes: readonly string[]): Promise<number> {
+    return residualCount(this.store.read(), hashes);
+  }
+}
+
+class RejectionLogLayer implements StorageLayer {
+  readonly name = 'rejection-log';
+  readonly layerKind: StorageLayerKind = 'audit_log';
+
+  constructor(private readonly store: TransactionalStore) {}
+
+  async purgeByIds(ids: readonly string[], hashes: readonly string[]): Promise<PurgeLayerReport> {
+    return this.store.transact((draft) => {
+      const wanted = new Set(hashes);
+      const before = draft.rejections.length;
+      draft.rejections = draft.rejections.filter((e) => !wanted.has(e.proposalDigest) && !ids.includes(e.runId));
+      return {
+        layerName: this.name,
+        purgedCount: before - draft.rejections.length,
+        residualMatches: draft.rejections.some((e) => wanted.has(e.proposalDigest)) ? 1 : 0,
+      };
+    });
+  }
+
+  async countResidualHashes(hashes: readonly string[]): Promise<number> {
+    const wanted = new Set(hashes);
+    return this.store.read().rejections.some((e) => wanted.has(e.proposalDigest)) ? 1 : 0;
+  }
+}
+
+class LeakBlockLogLayer implements StorageLayer {
+  readonly name = 'leak-block-log';
+  readonly layerKind: StorageLayerKind = 'audit_log';
+
+  constructor(private readonly store: TransactionalStore) {}
+
+  async purgeByIds(ids: readonly string[], hashes: readonly string[]): Promise<PurgeLayerReport> {
+    return this.store.transact((draft) => {
+      const wanted = new Set(hashes);
+      const idSet = new Set(ids);
+      const before = draft.leakBlockLog.length;
+      draft.leakBlockLog = draft.leakBlockLog.filter(
+        (e) => !wanted.has(e.candidateDigest) && !e.itemIds.some((id) => idSet.has(id)),
+      );
+      return {
+        layerName: this.name,
+        purgedCount: before - draft.leakBlockLog.length,
+        residualMatches: draft.leakBlockLog.some((e) => wanted.has(e.candidateDigest)) ? 1 : 0,
+      };
+    });
+  }
+
+  async countResidualHashes(hashes: readonly string[]): Promise<number> {
+    const wanted = new Set(hashes);
+    return this.store.read().leakBlockLog.some((e) => wanted.has(e.candidateDigest)) ? 1 : 0;
+  }
+}
+
+class DerivedLayer implements StorageLayer {
+  readonly name: string;
+  readonly layerKind: StorageLayerKind;
+
+  constructor(
+    name: string,
+    layerKind: StorageLayerKind,
+    private readonly store: TransactionalStore,
+    private readonly purge: (draft: CoreState, ids: ReadonlySet<string>, hashes: ReadonlySet<string>) => number,
+  ) {
+    this.name = name;
+    this.layerKind = layerKind;
+  }
+
+  async purgeByIds(ids: readonly string[], hashes: readonly string[]): Promise<PurgeLayerReport> {
+    return this.store.transact((draft) => ({
+      layerName: this.name,
+      purgedCount: this.purge(draft, new Set(ids), new Set(hashes)),
+      residualMatches: 0,
+    }));
+  }
+
+  async countResidualHashes(hashes: readonly string[]): Promise<number> {
+    return 0;
+  }
+}
+
+export function createCoreStorageRegistry(store: TransactionalStore): StorageRegistry {
+  const registry = new StorageRegistry();
+  registry.register(new PrimaryStateLayer(store));
+  registry.register(new RejectionLogLayer(store));
+  registry.register(new LeakBlockLogLayer(store));
+  registry.register(
+    new DerivedLayer('dreaming-snapshots', 'draft', store, (draft, ids) => {
+      let count = 0;
+      for (const [runId, snapshot] of Object.entries(draft.snapshots)) {
+        if (snapshot.sourceIds.some((id) => ids.has(id)) || snapshot.itemIds.some((id) => ids.has(id))) {
+          delete draft.snapshots[runId];
+          count += 1;
+        }
+      }
+      return count;
+    }),
+  );
+  registry.register(
+    new DerivedLayer('confirmation-queue', 'draft', store, (draft, ids) => {
+      const before = draft.confirmationQueue.length;
+      draft.confirmationQueue = draft.confirmationQueue.filter(
+        (entry) =>
+          !(entry.itemId !== undefined && ids.has(entry.itemId)) &&
+          !entry.evidenceSpans.some((span) => ids.has(span.sourceId)),
+      );
+      return before - draft.confirmationQueue.length;
+    }),
+  );
+  registry.register(
+    new DerivedLayer('schema-alerts', 'audit_log', store, (draft, ids) => {
+      const before = draft.schemaAlerts.length;
+      draft.schemaAlerts = draft.schemaAlerts.filter((alert) => !ids.has(alert.proposalDigest));
+      return before - draft.schemaAlerts.length;
+    }),
+  );
+  registry.requireRegistered(REQUIRED_STORAGE_LAYERS);
+  return registry;
+}
