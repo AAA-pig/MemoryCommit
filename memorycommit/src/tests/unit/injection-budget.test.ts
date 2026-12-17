@@ -80,7 +80,7 @@ test('denyItem marks contested and lowers search score; forgetItem tombstones an
   assert.equal(core.readState().meta['deny_reason:' + id], '用户说记错了');
 
   await core.forgetItem(id, '用户要求删掉');
-  assert.equal(core.readState().items[id]?.status, 'purged');
+  assert.equal(core.readState().items[id], undefined);
   assert.equal(core.search('apples', 5).length, 0);
   assert.equal(core.readState().tombstones.some((t) => t.originReason === 'user_purge'), true);
   await assert.rejects(() => core.forgetItem('missing-id'));

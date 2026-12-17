@@ -5,7 +5,7 @@ AstrBot 侧只剩薄宿主：注册命令/hooks/工具，转发给 stdio JSON-li
 所有写入闸、确认队列、出口闸、搜索、persona、Dreaming、迁移都在本包的 `MemoryCore` 里。
 
 - 运行环境：Node.js ≥ 22（本机验证 Node 24.22.2；devDependencies: typescript + @types/node）
-- 当前状态：**127 passed / 0 failed**（`npm test`），`npm run typecheck` 通过
+- 当前状态：**137 passed / 0 failed**（`npm test`），`npm run typecheck` 通过
 - Python 旧 Ledger / Python `memory_core` 已删除；不存在第二引擎，也没有双写
 
 ## Quick start

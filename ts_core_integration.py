@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .ts_core_bridge import TsCoreBridge, build_astrbot_egress_context
+    from .ts_core_bridge import TsCoreBridge, build_astrbot_egress_context, _event_message_id
 except ImportError:  # 平铺测试导入
-    from ts_core_bridge import TsCoreBridge, build_astrbot_egress_context
+    from ts_core_bridge import TsCoreBridge, build_astrbot_egress_context, _event_message_id
 
 _LOG = logging.getLogger("astrbot_plugin_memory_commit")
 OWNER_ACTOR = {"id": "owner", "isOwner": True, "authenticated": True}
@@ -84,10 +84,108 @@ def sender_of(event) -> tuple:
     name = str(getattr(event, "sender_name", "") or "").strip()
     return sid[:64], name[:64]
 USAGE = (
-    "用法：/记忆 [状态|搜索 <关键词>|待确认|看 <queueId>|确认 <queueId>|"
-    "拒绝 <queueId> [原因]|压制 <topicSlot>|删除 <原文>|原话 [关键词]|人格 ...|"
-    "容量 [N|确认]|冲刷 [确认]|沉淀|备份 [文件名]|导入 <文件名>|链 [N]|访问 [N]|导出 [文件名]|唤起 <关键词>|自检|帮助]"
+    "用法：/记忆 [状态|搜索 <关键词>|待确认|看 <queueId>|确认 <queueId>|批量确认 <id1,id2>|"
+    "拒绝 <queueId> [原因]|误报 [passageKey] [说明]|旧档 <关键词>|压制 <topicSlot>|删除 <原文>|原话 [关键词]|人格 ...|"
+    "容量 [N|确认]|冲刷 [确认]|沉淀|做梦 [small|large]|备份 [文件名]|导入 <文件名>|链 [N]|访问 [N]|导出 [文件名]|唤起 <关键词>|自检|帮助]"
 )
+
+_HOUSEKEEPING_INTERVAL_S = 300.0
+_last_housekeeping: dict = {}
+
+async def _is_roleplay(bridge, umo: str) -> bool:
+    fn = getattr(bridge, "is_roleplay", None)
+    if fn is None:
+        return False
+    try:
+        return bool(await asyncio.to_thread(fn, umo))
+    except Exception as e:
+        _LOG.warning("[记忆账本 TS] 读取扮演状态失败: %r", e)
+        return False
+
+
+async def _housekeeping(bridge) -> None:
+    """每 5 分钟最多一次：到期 [C] 默认拒绝 + 过期假设归档。"""
+    key = str(getattr(bridge, "state_path", "") or id(bridge))
+    now = time.monotonic()
+    if now - float(_last_housekeeping.get(key, 0.0)) < _HOUSEKEEPING_INTERVAL_S:
+        return
+    _last_housekeeping[key] = now
+    for method in ("expire_confirmations", "expire_hypotheses"):
+        fn = getattr(bridge, method, None)
+        if fn is None:
+            continue
+        try:
+            await asyncio.to_thread(fn)
+        except Exception as e:
+            _LOG.warning("[记忆账本 TS] %s 失败: %r", method, e)
+    dream_tick = getattr(bridge, "dreaming_tick", None)
+    if dream_tick is not None:
+        raw_interval = os.environ.get("JJ_MEMORY_DREAM_INTERVAL_MINUTES", "360").strip()
+        try:
+            dream_interval = float(raw_interval or 360)
+        except ValueError:
+            dream_interval = 360.0
+        if dream_interval > 0:
+            dream_cycle = os.environ.get("JJ_MEMORY_DREAM_CYCLE", "small").strip().lower()
+            if dream_cycle not in ("small", "large"):
+                dream_cycle = "small"
+            try:
+                await asyncio.to_thread(dream_tick, dream_interval, False, dream_cycle)
+            except Exception as e:
+                _LOG.warning("[记忆账本 TS] dreaming_tick 失败: %r", e)
+    await _maybe_schedule_retrieval_eval(bridge)
+
+
+_RETRIEVAL_EVAL_TASKS: set = set()
+_retrieval_eval_attempts: dict = {}
+
+
+def _retrieval_eval_interval_seconds() -> float:
+    raw = os.environ.get("JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS", "24").strip()
+    try:
+        hours = float(raw or 24)
+    except ValueError:
+        hours = 24.0
+    return max(0.0, hours) * 3600.0
+
+
+def _retrieval_eval_done(task) -> None:
+    _RETRIEVAL_EVAL_TASKS.discard(task)
+    try:
+        error = task.exception()
+    except asyncio.CancelledError:
+        return
+    if error is not None:
+        _LOG.warning("[记忆账本 TS] retrieval_eval 后台任务失败: %r", error)
+
+
+async def _maybe_schedule_retrieval_eval(bridge) -> None:
+    """Throttled background eval only; uses a state copy and never blocks a reply."""
+    interval = _retrieval_eval_interval_seconds()
+    if interval <= 0:
+        return
+    state_path = str(getattr(bridge, "state_path", "") or "")
+    if not state_path:
+        return
+    try:
+        import retrieval_eval
+        last = retrieval_eval.last_run_epoch(state_path)
+    except Exception as e:
+        _LOG.warning("[记忆账本 TS] retrieval_eval 准备失败: %r", e)
+        return
+    now = time.time()
+    last_attempt = float(_retrieval_eval_attempts.get(state_path, 0.0))
+    if (last is not None and now - last < interval) or now - last_attempt < interval:
+        return
+    _retrieval_eval_attempts[state_path] = now
+    raw_sample = os.environ.get("JJ_MEMORY_RETRIEVAL_EVAL_SAMPLE", "30").strip()
+    try:
+        sample = max(1, int(raw_sample or 30))
+    except ValueError:
+        sample = 30
+    task = asyncio.create_task(asyncio.to_thread(retrieval_eval.run_retrieval_eval, state_path, sample=sample))
+    _RETRIEVAL_EVAL_TASKS.add(task)
+    task.add_done_callback(_retrieval_eval_done)
 
 
 def make_bridge() -> TsCoreBridge:
@@ -107,10 +205,12 @@ async def _health(bridge: TsCoreBridge) -> dict:
 async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> dict:
     """on_llm_request：记录 user Source → 搜索 → 出口闸 → 拼 system_prompt。"""
     bridge = plugin.bridge
+    await _housekeeping(bridge)
     umo = str(getattr(event, "unified_msg_origin", "") or "")
     text = event.get_message_str() or ""
     if text:
         sender_id, sender_name = sender_of(event)
+        roleplay = await _is_roleplay(bridge, umo)
         source = await asyncio.to_thread(
             bridge.observe_astrbot_event,
             event,
@@ -120,8 +220,14 @@ async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> d
             sender_name=sender_name,
             group=is_group(event),
             owner=is_owner(event),
+            frame="roleplay" if roleplay else "literal",
+            is_roleplay=roleplay,
         )
+        source = dict(source or {})
+        source["_event_message_id"] = _event_message_id(event)
         plugin._last_sources[umo] = source
+    else:
+        plugin._last_sources.pop(umo, None)
 
     health = await _health(bridge)
     sender_id, _ = sender_of(event)
@@ -142,16 +248,51 @@ async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> d
     if block:
         base = getattr(req, "system_prompt", "") or ""
         req.system_prompt = (base + "\n\n" + block) if base else block
+    guard = getattr(plugin, "_last_egress", None)
+    if guard is None:
+        guard = {}
+        plugin._last_egress = guard
+    allowed = egress.get("allowedItems") or []
+    if egress.get("memoryInjectionActive") and allowed:
+        guard[umo] = {"context": ctx, "itemIds": [x.get("id") for x in allowed if x.get("id")]}
+    else:
+        guard.pop(umo, None)
     return egress
 
 
 async def handle_response(plugin, event, resp, sender_of, is_group, is_owner) -> dict | None:
-    """on_llm_response：把助手回复作为 assistant Source 记入 TS Core。"""
+    """on_llm_response：先过候选回复的泄漏闸，再把回复作为 assistant Source 落链。"""
     bridge = plugin.bridge
     text = (getattr(resp, "completion_text", "") or "").strip()
     if not text:
         return None
+    umo = str(getattr(event, "unified_msg_origin", "") or "")
+    guard = getattr(plugin, "_last_egress", None) or {}
+    pending = guard.pop(umo, None)
+    if pending and pending.get("itemIds"):
+        try:
+            check = await asyncio.to_thread(bridge.egress, pending.get("context") or {}, text, pending["itemIds"])
+            if check.get("candidateAllowed") is False or check.get("candidateBlocked") is True:
+                if check.get("passageKey"):
+                    passages = getattr(plugin, "_last_block_passage", None)
+                    if passages is None:
+                        passages = {}
+                        plugin._last_block_passage = passages
+                    passages[umo] = check.get("passageKey")
+                text = str(check.get("safeResponse") or "我不能展开这段内容。")
+                try:
+                    resp.completion_text = text
+                except Exception:
+                    pass
+        except Exception as e:
+            _LOG.warning("[记忆账本 TS] 候选回复出口检查失败，改用安全回复: %r", e)
+            text = "no memory injection — I cannot safely access memories right now."
+            try:
+                resp.completion_text = text
+            except Exception:
+                pass
     sender_id, sender_name = sender_of(event)
+    roleplay = await _is_roleplay(bridge, umo)
     return await asyncio.to_thread(
         bridge.observe_astrbot_event,
         event,
@@ -161,6 +302,8 @@ async def handle_response(plugin, event, resp, sender_of, is_group, is_owner) ->
         sender_name=sender_name,
         group=is_group(event),
         owner=is_owner(event),
+        frame="roleplay" if roleplay else "literal",
+        is_roleplay=roleplay,
     )
 
 
@@ -332,15 +475,29 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
             return "用法：/记忆 看 <queueId>"
         view = await asyncio.to_thread(bridge.get_confirmation_view, rest.split()[0])
         return _view_text(view) if view else "没有这个 queueId。"
-    if sub == "确认":
-        if not rest:
-            return "用法：/记忆 确认 <queueId>"
-        res = await asyncio.to_thread(bridge.approve_confirmation, rest.split()[0], OWNER_ACTOR)
-        if res.get("ok"):
-            return "已确认。%s" % (
-                "itemId=%s sourceId=%s" % (res.get("itemId"), res.get("confirmedSourceId"))
-            )
-        return "没确认：%s" % (res.get("reasonSummary") or res.get("reasonCode") or "未知原因")
+    if sub in ("确认", "批量确认"):
+        ids = [x for x in re.split(r"[\s,，]+", rest) if x]
+        if not ids:
+            return "用法：/记忆 确认 <queueId> 或 /记忆 批量确认 <id1,id2>"
+        if sub == "确认" and len(ids) == 1:
+            res = await asyncio.to_thread(bridge.approve_confirmation, ids[0], OWNER_ACTOR)
+            if res.get("ok"):
+                return "已确认。%s" % (
+                    "itemId=%s sourceId=%s" % (res.get("itemId"), res.get("confirmedSourceId"))
+                )
+            return "没确认：%s" % (res.get("reasonSummary") or res.get("reasonCode") or "未知原因")
+        if len(ids) < 2:
+            return "批量确认至少需要两个 queueId。"
+        try:
+            results = await asyncio.to_thread(bridge.approve_confirmations, ids, OWNER_ACTOR)
+        except Exception as e:
+            return "没批量确认（全部回滚）：%s" % e
+        ok = [x for x in results if x.get("ok")]
+        if len(ok) == len(ids):
+            return "已批量确认 %d 条。" % len(ok)
+        fails = ["%s: %s" % (x.get("queueId"), x.get("reasonSummary") or x.get("reasonCode") or "未知原因")
+                 for x in results if not x.get("ok")]
+        return "批量确认完成：成功 %d/%d；%s" % (len(ok), len(ids), "; ".join(fails))
     if sub == "拒绝":
         if not rest:
             return "用法：/记忆 拒绝 <queueId> [原因]"
@@ -352,6 +509,61 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
         if res.get("ok"):
             return "已拒绝 %s" % parts[0]
         return "没拒绝成：%s" % (res.get("reasonSummary") or res.get("reasonCode") or "未知原因")
+    if sub == "误报":
+        parts = rest.split(None, 1)
+        key = parts[0] if parts else ""
+        if not key:
+            blocks = await asyncio.to_thread(bridge.list_leak_blocks, 10)
+            if not blocks:
+                return "没有泄漏阻断记录。"
+            lines = ["最近泄漏阻断 %d 条（/记忆 误报 <passageKey> [说明]）" % len(blocks)]
+            for b in blocks:
+                lines.append("%s ×%s · %s · %s · %s" % (
+                    b.get("passageKey"), b.get("count"), b.get("action"), b.get("rule"),
+                    str(b.get("reason") or "")[:80]))
+            return "\n".join(lines)
+        note = parts[1] if len(parts) > 1 else ""
+        res = await asyncio.to_thread(bridge.request_false_positive_review, key, note)
+        if res.get("ok"):
+            return "已提交误报复审：queueId=%s" % res.get("queueId")
+        return "没提交误报复审：%s" % (res.get("reasonSummary") or "未知原因")
+    if sub == "旧档":
+        if not rest:
+            return "用法：/记忆 旧档 <关键词>"
+        try:
+            found = await asyncio.to_thread(bridge.legacy_search, rest, 5)
+        except Exception as e:
+            return "旧档查询失败：%s" % e
+        recs = found.get("records") or []
+        if not recs:
+            return "旧档（只读）未找到匹配。"
+        lines = ["旧档（只读，不参与注入）共 %s 条，显示 %d 条" % (found.get("total"), len(recs))]
+        for r in recs:
+            lines.append("%s [%s] %s" % (
+                r.get("legacyId"), r.get("legacyTable"),
+                str(r.get("content") or "").replace("\n", " ")[:200]))
+        return "\n".join(lines)
+    if sub == "做梦":
+        cycle = rest.lower() if rest.lower() in ("small", "large") else "small"
+        try:
+            res = await asyncio.to_thread(bridge.dreaming_tick, 0.0, True, cycle)
+        except Exception as e:
+            return "Dreaming 运行失败：%s" % e
+        if res.get("status") == "completed":
+            return "Dreaming 完成：cycle=%s proposals=%s accepted=%s rejected=%s" % (
+                res.get("cycle"), res.get("proposalCount"), res.get("acceptedCount"), res.get("rejectedCount"))
+        return "Dreaming 未完成：status=%s reason=%s" % (res.get("status"), res.get("reason") or "-")
+    if sub == "扮演":
+        if not session_id:
+            return "无法识别会话，不能用扮演开关。"
+        if rest in ("进入", "开", "开始", "on"):
+            await asyncio.to_thread(bridge.set_roleplay, session_id, True)
+            return "本会话已进入 roleplay：直到 /记忆 扮演 退出 前，新 Source 都标 frame=roleplay。"
+        if rest in ("退出", "关", "结束", "off"):
+            await asyncio.to_thread(bridge.set_roleplay, session_id, False)
+            return "本会话已退出 roleplay，之后 Source 恢复 frame=literal。"
+        active = await _is_roleplay(bridge, session_id)
+        return "当前会话扮演状态：%s" % ("roleplay（/记忆 扮演 退出）" if active else "literal")
     if sub == "压制":
         if not rest:
             return "用法：/记忆 压制 <topicSlot>"
@@ -498,9 +710,16 @@ async def memory_propose_text(
     source = (getattr(plugin, "_last_sources", {}) or {}).get(umo)
     if not source:
         return "没有当前消息的 Source（需要先经过 on_llm_request），无法提案。"
+    bound_mid = str(source.get("_event_message_id") or "")
+    current_mid = _event_message_id(event)
+    if bound_mid and current_mid != bound_mid:
+        return "当前消息与证据 Source 不一致（旧消息或并发串线），请重新发起本轮提问。"
     raw = source.get("rawText") or ""
     if not raw:
         return "当前 Source 没有原文，无法生成 evidence span。"
+    current_text = (event.get_message_str() or "").strip()
+    if current_text and current_text != raw.strip():
+        return "当前消息正文与证据 Source 不一致，请重新发起本轮提问。"
     snap = await asyncio.to_thread(bridge.capture_snapshot, None, "manual")
     proposal = {
         "runId": snap["runId"],
@@ -515,7 +734,7 @@ async def memory_propose_text(
             {
                 "sourceId": source["id"],
                 "startOffset": 0,
-                "endOffset": len(raw),
+                "endOffset": _utf16_len(raw),
                 "quotedText": raw,
             }
         ],
@@ -728,3 +947,8 @@ def close_bridge(plugin) -> None:
         plugin.bridge.close()
     except Exception as e:
         _LOG.warning("[记忆账本 TS] 关闭 bridge 失败: %r", e)
+
+
+def _utf16_len(text: str) -> int:
+    """JS String.length / slice offsets count UTF-16 code units, not Python code points."""
+    return len((text or "").encode("utf-16-le")) // 2

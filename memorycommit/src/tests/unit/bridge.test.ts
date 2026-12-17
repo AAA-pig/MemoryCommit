@@ -176,3 +176,26 @@ test('bridge egress: budget preserves caller search-rank order, returns promptBl
   assert.equal(r2.allowedItems[0]?.id, 'x1');
   assert.equal(core.readState().injectionRecency?.['x3'] !== undefined, true);
 });
+
+
+test('bridge: roleplay flag persists in meta; expiry and leak-review ops are exposed', async () => {
+  const core = makeCore();
+  const dispatcher = new BridgeDispatcher(core, 'state.json');
+  const on = await dispatcher.handle({ id: 1, op: 'set_roleplay', args: { sessionId: 'sess', active: true } });
+  assert.equal(on.ok, true);
+  assert.equal(core.isRoleplayActive('sess'), true);
+  const get = await dispatcher.handle({ id: 2, op: 'get_roleplay', args: { sessionId: 'sess' } });
+  assert.equal((get.result as { active: boolean }).active, true);
+  await dispatcher.handle({ id: 3, op: 'set_roleplay', args: { sessionId: 'sess', active: false } });
+  assert.equal(core.isRoleplayActive('sess'), false);
+  const exp = await dispatcher.handle({ id: 4, op: 'expire_hypotheses' });
+  assert.deepEqual((exp.result as { expiredItemIds: string[] }).expiredItemIds, []);
+  const leak = await dispatcher.handle({ id: 5, op: 'list_leak_blocks' });
+  assert.deepEqual((leak.result as { blocks: unknown[] }).blocks, []);
+  const review = await dispatcher.handle({ id: 6, op: 'request_false_positive_review', args: { passageKey: 'p' } });
+  assert.equal(review.ok, true);
+  assert.equal((review.result as { ok: boolean }).ok, false);
+  const bulk = await dispatcher.handle({ id: 7, op: 'approve_confirmations', args: { queueIds: [], actor: {} } });
+  assert.equal(bulk.ok, true);
+  assert.deepEqual((bulk.result as { results: unknown[] }).results, []);
+});

@@ -22,12 +22,12 @@ memorycommit/dist/bridge/cli.js → MemoryCore（唯一裁决）`。
 cd memorycommit
 npm install
 npm run build
-npm test                       # 127 passed
+npm test                       # 137 passed
 cd ..
 .\.venv\Scripts\python.exe -m pytest -q       # 35 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 100.00%、TS 源 91.82%），另保留 `main.py` 行+分支 100%（47 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 96.00%、TS 源 91.48%），另保留 `main.py` 行+分支 100%（47 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 
 ## 命令（owner）
@@ -40,7 +40,11 @@ TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `
 /记忆 唤起 <关键词>            只读唤起预览（当前未注入）
 /记忆 待确认                   [C] 队列
 /记忆 看 <queueId>             diff + 逐字证据
-/记忆 确认 <queueId>
+/记忆 确认 <queueId> | 批量确认 <id1,id2>
+/记忆 误报 [passageKey] [说明]  泄漏阻断列表 / 提交误报复审
+/记忆 旧档 <关键词>            只读查询旧 ledger（不注入）
+/记忆 扮演 进入|退出|状态      持久化 roleplay frame
+/记忆 做梦 [small|large]      手动跑一轮 Dreaming（需已配本地模型）
 /记忆 拒绝 <queueId> [原因]
 /记忆 压制 <topicSlot>
 /记忆 删除 <原文>
@@ -74,6 +78,10 @@ LLM 工具（7 个）：`memory_search`、`memory_propose` + 旧五件 `memory_w
 | `JJ_MEMORY_TS_TIMEOUT` | `20` | 单次 bridge 请求超时（秒） |
 | `JJ_MEMORY_TS_LOCAL_ENDPOINT` | 空（当前未部署） | 本地 Qwen endpoint（OpenAI compatible） |
 | `JJ_MEMORY_TS_LOCAL_MODEL` | `qwen2.5-3b-instruct` | 本地模型名 |
+| `JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS` | `24`（默认启用, 0 关） | 后台检索质量评测间隔；按 state 目录写 `evaluation/retrieval-eval.jsonl` |
+| `JJ_MEMORY_RETRIEVAL_EVAL_SAMPLE` | `30` | 每次自动评测抽多少条 self-recall |
+| `JJ_MEMORY_DREAM_INTERVAL_MINUTES` | `360`（有本地模型才生效） | 自动 Dreaming 间隔；0 关闭；由 5 分钟 housekeeping 节流触发（无请求不跑） |
+| `JJ_MEMORY_DREAM_CYCLE` | `small` | 自动 Dreaming 周期 small/large |
 | `JJ_MEMORY_AUTO_SINK_EVERY` | `0`（关） | 每 N 条 assistant 回复后自动截一段 session 原文做摘要索引 |
 | `JJ_MEMORY_INJECT_SLOTS` | `4`（实测） | 每轮最多注入条数（200 条真实 query 扫描） |
 | `JJ_MEMORY_INJECT_MAX_CHARS` | `420`（实测） | promptBlock 最大字数 |
@@ -100,7 +108,7 @@ owner 名单也可写在 `DATA_DIR/owners.json`（字符串列表或 `{"owners":
   `memorycommit/src/core/backup.ts` JSONL 备份（header/state/eof + sha256）。
 - 升级前快照：`backups/pre_ts_convergence_20261217_1930.zip`（源文件备份，供回滚）。
 - 完整工程方案：`memorycommit/docs/harness-engineering-spec.md`；
-  验证记录：`memorycommit/docs/verification.md`。
+  验证记录：`memorycommit/docs/verification.md`；长期检索评测：`memorycommit/docs/retrieval-eval.md`。
 
 ## 迁移/回滚
 

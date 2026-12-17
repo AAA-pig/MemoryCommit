@@ -22,6 +22,9 @@ function residualCount(state: CoreState, hashes: readonly string[]): number {
   for (const entry of state.leakBlockLog) {
     if (wanted.has(entry.candidateDigest)) count += 1;
   }
+  for (const clue of state.legacyClueGraph?.clues ?? []) {
+    if (wanted.has(computeSaltedContentHash(clue.content, state.salt))) count += 1;
+  }
   return count;
 }
 
@@ -66,6 +69,25 @@ class PrimaryStateLayer implements StorageLayer {
           delete draft.items[id];
           purged += 1;
         }
+      }
+      // Derived maintenance state must not keep ids/clue terms after purge.
+      draft.accessLog = (draft.accessLog ?? []).filter((entry) => draft.items[entry.itemId] !== undefined);
+      if (draft.injectionRecency !== undefined) {
+        for (const key of Object.keys(draft.injectionRecency)) {
+          if (draft.items[key] === undefined) delete draft.injectionRecency[key];
+        }
+      }
+      if (draft.legacyClueGraph !== undefined) {
+        const memberships = draft.legacyClueGraph.memoryClues.filter((m) => draft.items[m.itemId] !== undefined);
+        const links = draft.legacyClueGraph.links.filter(
+          (l) => draft.items[l.fromItemId] !== undefined && draft.items[l.toItemId] !== undefined,
+        );
+        const usedClues = new Set(memberships.map((m) => m.clueId));
+        draft.legacyClueGraph = {
+          clues: draft.legacyClueGraph.clues.filter((c) => usedClues.has(c.id)),
+          memoryClues: memberships,
+          links,
+        };
       }
       return {
         layerName: this.name,
@@ -142,21 +164,26 @@ class DerivedLayer implements StorageLayer {
     layerKind: StorageLayerKind,
     private readonly store: TransactionalStore,
     private readonly purge: (draft: CoreState, ids: ReadonlySet<string>, hashes: ReadonlySet<string>) => number,
+    private readonly residual?: (draft: CoreState, hashes: ReadonlySet<string>) => number,
   ) {
     this.name = name;
     this.layerKind = layerKind;
   }
 
   async purgeByIds(ids: readonly string[], hashes: readonly string[]): Promise<PurgeLayerReport> {
-    return this.store.transact((draft) => ({
-      layerName: this.name,
-      purgedCount: this.purge(draft, new Set(ids), new Set(hashes)),
-      residualMatches: 0,
-    }));
+    return this.store.transact((draft) => {
+      const wanted = new Set(hashes);
+      const purgedCount = this.purge(draft, new Set(ids), wanted);
+      return {
+        layerName: this.name,
+        purgedCount,
+        residualMatches: this.residual ? this.residual(draft, wanted) : 0,
+      };
+    });
   }
 
   async countResidualHashes(hashes: readonly string[]): Promise<number> {
-    return 0;
+    return this.residual ? this.residual(this.store.read(), new Set(hashes)) : 0;
   }
 }
 
@@ -186,7 +213,10 @@ export function createCoreStorageRegistry(store: TransactionalStore): StorageReg
           !entry.evidenceSpans.some((span) => ids.has(span.sourceId)),
       );
       return before - draft.confirmationQueue.length;
-    }),
+    }, (draft, hashes) => draft.confirmationQueue.filter((entry) =>
+      hashes.has(computeSaltedContentHash(entry.diff.after, draft.salt)) ||
+      entry.evidenceSpans.some((span) => hashes.has(computeSaltedContentHash(span.quotedText, draft.salt))),
+    ).length),
   );
   registry.register(
     new DerivedLayer('schema-alerts', 'audit_log', store, (draft, ids) => {

@@ -44,6 +44,11 @@ def test_all_bridge_convenience_wrappers_build_their_arguments():
     b.add_tombstone("c"); b.add_tombstone("c", subject="u", topic_slot="t")
     b.lift_suppression("sp"); b.list_suppressions(); b.get_rejections(3)
     b.observe_astrbot_event(SimpleNamespace(unified_msg_origin="umo", message_id="m1", sender_id="u"), "hello")
+    b.approve_confirmations(["q1", "q2"], {"isOwner": True})
+    b.expire_hypotheses(); b.expire_hypotheses("2026-12-01T00:00:00.000Z")
+    b.request_false_positive_review("pk", "note"); b.list_leak_blocks(4)
+    b.legacy_search("tea", 3); b.is_roleplay("s"); b.set_roleplay("s", True)
+    b.dreaming_tick(30, True, "large")
     assert b.calls[0] == ("health", None)
     egress_args = [a for (op, a) in b.calls if op == "egress"][-1]
     assert egress_args["candidateOutput"] == "candidate" and egress_args["recordInjection"] is False
@@ -52,6 +57,10 @@ def test_all_bridge_convenience_wrappers_build_their_arguments():
     tomb = [a for (op, a) in b.calls if op == "add_tombstone"][-1]
     assert tomb == {"content": "c", "subject": "u", "topicSlot": "t"}
     assert [a for (op, a) in b.calls if op == "reject_confirmation"][-1]["note"] == "why"
+    assert [a for (op, a) in b.calls if op == "approve_confirmations"][-1]["queueIds"] == ["q1", "q2"]
+    assert [a for (op, a) in b.calls if op == "request_false_positive_review"][-1] == {"passageKey": "pk", "note": "note"}
+    assert [a for (op, a) in b.calls if op == "legacy_search"][-1] == {"query": "tea", "limit": 3}
+    assert [a for (op, a) in b.calls if op == "set_roleplay"][-1] == {"sessionId": "s", "active": True}
     captures = [a for (op, a) in b.calls if op == "capture_snapshot"]
     assert captures[0] == {"cycle": "manual"} and captures[1] == {"cycle": "manual", "runId": "run-1"}
     ops = {op for op, _ in b.calls}

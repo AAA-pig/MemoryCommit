@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """测试环境：最小 AstrBot 假外壳 + 仓内临时目录。"""
 import importlib.util
+import os
 import shutil
 import sys
 import tempfile
@@ -68,6 +69,9 @@ def _install_stub():
 
 
 _install_stub()
+
+# Automatic background retrieval evaluations are explicitly tested; keep other tests quiet.
+os.environ.setdefault("JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS", "0")
 
 
 @pytest.fixture(scope="session", autouse=True)

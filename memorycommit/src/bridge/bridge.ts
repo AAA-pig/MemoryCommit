@@ -3,6 +3,9 @@ import type { EgressContext } from '../core/types/ledger-egress.js';
 import type { MemoryCore, RecordSourceInput } from '../core/memory-core.js';
 import { renderPromptMemoryBlock, type EgressPipelineResult } from '../core/gate-egress/egress-pipeline.js';
 import { listPersona } from '../core/persona/persona-manager.js';
+import { resolveStorageLayout } from '../core/storage/layout-resolver.js';
+import { readLegacyLedger } from '../migrate/legacy-ledger.js';
+import path from 'node:path';
 
 export interface BridgeRequest {
   readonly id?: string | number | null;
@@ -215,6 +218,83 @@ export class BridgeDispatcher {
         return { expiredQueueIds: await this.core.expirePendingConfirmations(
           typeof args.nowUtc === 'string' ? args.nowUtc : undefined,
         ) };
+
+      case 'expire_hypotheses':
+        return { expiredItemIds: await this.core.expireHypotheses(
+          typeof args.nowUtc === 'string' ? args.nowUtc : undefined,
+        ) };
+
+      case 'dreaming_tick':
+        return this.core.dreamingTick({
+          ...(typeof args.intervalMinutes === 'number' ? { intervalMinutes: args.intervalMinutes } : {}),
+          ...(args.force === true ? { force: true } : {}),
+          ...(args.cycle === 'large' ? { cycle: 'large' as const } : {}),
+          ...(typeof args.maxItems === 'number' ? { maxItems: args.maxItems } : {}),
+          ...(typeof args.runId === 'string' ? { runId: args.runId } : {}),
+        });
+
+      case 'get_roleplay':
+        return { active: this.core.isRoleplayActive(asString(args, 'sessionId')) };
+
+      case 'set_roleplay':
+        return this.core.setRoleplayActive(asString(args, 'sessionId'), args.active === true);
+
+      case 'approve_confirmations': {
+        const queueIds = asStringArray(args, 'queueIds');
+        const actor = asRecord(args.actor, 'actor') as unknown as ConfirmationActor;
+        return { results: await this.core.approveConfirmations(queueIds, actor) };
+      }
+
+      case 'request_false_positive_review':
+        return this.core.requestFalsePositiveReview(
+          asString(args, 'passageKey'),
+          typeof args.note === 'string' ? args.note : '',
+        );
+
+      case 'list_leak_blocks': {
+        const state = this.core.readState();
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.min(20, Math.max(1, Math.floor(args.limit)))
+          : 10;
+        return {
+          blocks: state.leakBlockLog.slice(-limit).reverse().map((entry) => ({
+            logId: entry.logId,
+            timestampUtc: entry.timestampUtc,
+            passageKey: entry.passageKey,
+            action: entry.action,
+            rule: entry.rule,
+            reason: entry.reason,
+            itemIds: entry.itemIds,
+            count: state.leakBlockCounts[entry.passageKey] ?? 0,
+          })),
+        };
+      }
+
+      case 'legacy_search': {
+        const query = asString(args, 'query').trim();
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.min(20, Math.max(1, Math.floor(args.limit)))
+          : 5;
+        const layout = resolveStorageLayout();
+        const extract = readLegacyLedger(path.join(layout.legacyArchivePaths.jingjingMemory, 'ledger.db'), { layout });
+        const needle = query.toLowerCase();
+        const matches = extract.records.filter(
+          (r) => r.content.toLowerCase().includes(needle) || r.legacyId.toLowerCase().includes(needle),
+        );
+        return {
+          query,
+          total: matches.length,
+          records: matches.slice(0, limit).map((r) => ({
+            legacyId: r.legacyId,
+            legacyTable: r.legacyTable,
+            content: r.content,
+            ...(r.createdAtUtc !== undefined ? { createdAtUtc: r.createdAtUtc } : {}),
+            ...(r.topicSlot !== undefined ? { topicSlot: r.topicSlot } : {}),
+            ...(r.denial === true ? { denial: true } : {}),
+          })),
+          readOnly: true,
+        };
+      }
 
       case 'suppress_topic':
         return this.core.suppressTopic({

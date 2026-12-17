@@ -9,8 +9,11 @@ import type {
 } from './types/constitution.js';
 import type {
   CommitReceipt,
+  MemoryProposal,
   RejectionLogEntry,
 } from './types/proposal-receipt.js';
+import { ITEM_KINDS, isItemKind } from './types/constitution.js';
+import type { JsonSchema } from '../adapters/local-model-client.js';
 import type { MemoryItem, MemorySource, SourceProvenance, EvidenceSpan } from './types/source-item.js';
 import type { PersonaEntry, SuppressionRecord, TombstoneRecord } from './types/ledger-egress.js';
 import type { StorageLayoutConfig } from './types/storage-layout.js';
@@ -19,7 +22,12 @@ import {
   buildDreamingSnapshot,
   toStoredSnapshot,
 } from './dreaming/snapshot-builder.js';
-import { archiveExpiredHypotheses } from './dreaming/dreaming-guard.js';
+import {
+  archiveExpiredHypotheses,
+  DEFAULT_DREAMING_BUDGETS,
+  DreamingBudgetExceededError,
+  DreamingCycleGuard,
+} from './dreaming/dreaming-guard.js';
 import {
   computeProposalDigest,
   commitProposal as runCommitPipeline,
@@ -48,7 +56,7 @@ import {
 import { createCoreStorageRegistry } from './store/storage-layers.js';
 import type { PurgeLayerReport } from './types/ledger-egress.js';
 import { computeSourceStateDigest } from './ledger/cas.js';
-import { sha256Hex } from './ledger/fingerprint.js';
+import { computeSaltedContentHash, sha256Hex } from './ledger/fingerprint.js';
 import {
   DEFAULT_POLICY,
   admissionConfigFromPolicy,
@@ -145,6 +153,45 @@ export interface CaptureSnapshotInput {
   readonly maxItems?: number;
 }
 
+export interface DreamingProposalDraft {
+  readonly candidateKind: string;
+  readonly subject: string;
+  readonly topicSlot: string;
+  readonly content: string;
+  readonly reason: string;
+  readonly evidenceSpans: readonly { readonly sourceId: string; readonly quotedText: string }[];
+  readonly importanceHint?: number;
+  readonly nominateForConfirm?: boolean;
+}
+
+export interface DreamingModelPort {
+  isHealthy(): Promise<boolean>;
+  runFencedJsonTask<T>(input: { task: string; schema: JsonSchema; data: unknown }): Promise<
+    { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: string }
+  >;
+}
+
+export type DreamingTickStatus =
+  | 'completed'
+  | 'skipped_model_unavailable'
+  | 'skipped_model_unhealthy'
+  | 'skipped_no_input'
+  | 'not_due'
+  | 'model_failed'
+  | 'budget_exceeded'
+  | 'error';
+
+export interface DreamingTickResult {
+  readonly status: DreamingTickStatus;
+  readonly cycle: DreamingCycle;
+  readonly runId?: string;
+  readonly snapshotHash?: string;
+  readonly proposalCount?: number;
+  readonly acceptedCount?: number;
+  readonly rejectedCount?: number;
+  readonly reason?: string;
+}
+
 export function nextStateId(state: CoreState, prefix: string): string {
   const n = (state.idCounters[prefix] ?? 0) + 1;
   state.idCounters[prefix] = n;
@@ -214,6 +261,196 @@ export class MemoryCore {
   /** True once a local model was wired; healthy may still be false (not deployed / not reachable). */
   isLeakCheckerConfigured(): boolean {
     return this.localModel !== undefined;
+  }
+
+  private dreamingModel(): DreamingModelPort | undefined {
+    const model = this.localModel as unknown as Partial<DreamingModelPort> | undefined;
+    return model !== undefined && typeof model.runFencedJsonTask === 'function'
+      ? (model as DreamingModelPort)
+      : undefined;
+  }
+
+  /** Runs one bounded Dreaming cycle from exactly one frozen snapshot. */
+  async runDreamingCycle(options: { cycle?: DreamingCycle; maxItems?: number; runId?: string } = {}): Promise<DreamingTickResult> {
+    const cycle = options.cycle ?? 'small';
+    const model = this.dreamingModel();
+    if (model === undefined) return { status: 'skipped_model_unavailable', cycle };
+    if (!(await this.isLeakCheckerHealthy())) return { status: 'skipped_model_unhealthy', cycle };
+    const now = this.nowFn();
+    const runId = options.runId ?? `dream-${now.replace(/[^0-9]/g, '').slice(0, 14)}-${randomUUID().slice(0, 8)}`;
+    const maxItems = Math.max(1, Math.floor(options.maxItems ?? (cycle === 'small' ? 20 : 60)));
+    let snapshot: DreamingSnapshot;
+    try {
+      snapshot = await this.captureSnapshot({ runId, cycle, maxItems });
+    } catch (error) {
+      return { status: 'error', cycle, runId, reason: error instanceof Error ? error.message : String(error) };
+    }
+    if (snapshot.items.length === 0) {
+      return { status: 'skipped_no_input', cycle, runId, snapshotHash: snapshot.snapshotHash };
+    }
+    const budget = DEFAULT_DREAMING_BUDGETS[cycle === 'large' ? 'large' : 'small'];
+    const guard = new DreamingCycleGuard();
+    guard.startCycle(runId, cycle, budget, Date.now());
+    const schema: JsonSchema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['proposals'],
+      properties: {
+        proposals: {
+          type: 'array',
+          maxItems: budget.maxProposals,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['candidateKind', 'subject', 'topicSlot', 'content', 'reason', 'evidenceSpans'],
+            properties: {
+              candidateKind: { type: 'string', enum: ITEM_KINDS },
+              subject: { type: 'string', minLength: 1, maxLength: 80 },
+              topicSlot: { type: 'string', minLength: 1, maxLength: 120 },
+              content: { type: 'string', minLength: 1, maxLength: 500 },
+              reason: { type: 'string', minLength: 1, maxLength: 500 },
+              importanceHint: { type: 'number', minimum: 0, maximum: 1 },
+              nominateForConfirm: { type: 'boolean' },
+              evidenceSpans: {
+                type: 'array',
+                minItems: 1,
+                maxItems: 5,
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['sourceId', 'quotedText'],
+                  properties: {
+                    sourceId: { type: 'string', minLength: 1 },
+                    quotedText: { type: 'string', minLength: 1, maxLength: 500 },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+    const task = [
+      'You are the Dreaming proposal helper. Given the frozen snapshot below, propose new memory candidates',
+      'only when directly supported by exact source quotes. Each quotedText must be a verbatim substring of',
+      'the named source rawText. Do not modify sources, do not claim certainty, do not create facts from fantasy.',
+      `Return at most ${budget.maxProposals} proposals; return {"proposals":[]} when unsure.`,
+      'Every proposal will still pass the normal deterministic write gate.',
+    ].join(' ');
+    let result:
+      | { readonly ok: true; readonly value: { readonly proposals: readonly DreamingProposalDraft[] } }
+      | { readonly ok: false; readonly reason: string };
+    try {
+      result = await model.runFencedJsonTask<{ proposals: DreamingProposalDraft[] }>({
+        task,
+        schema,
+        data: { snapshot },
+      });
+    } catch (error) {
+      guard.closeCycle(runId);
+      return { status: 'model_failed', cycle, runId, snapshotHash: snapshot.snapshotHash, reason: error instanceof Error ? error.message : String(error) };
+    }
+    if (!result.ok) {
+      guard.closeCycle(runId);
+      return { status: 'model_failed', cycle, runId, snapshotHash: snapshot.snapshotHash, reason: result.reason };
+    }
+    const drafts = Array.isArray(result.value.proposals) ? result.value.proposals : [];
+    const tokensEstimate = Math.ceil(JSON.stringify(result.value).length / 4);
+    try {
+      guard.record(runId, { proposals: drafts.length, tokens: tokensEstimate }, Date.now());
+    } catch (error) {
+      if (error instanceof DreamingBudgetExceededError) {
+        return { status: 'budget_exceeded', cycle, runId, snapshotHash: snapshot.snapshotHash, proposalCount: drafts.length, acceptedCount: 0, rejectedCount: drafts.length, reason: error.message };
+      }
+      throw error;
+    }
+    let acceptedCount = 0;
+    let rejectedCount = 0;
+    for (const draft of drafts) {
+      const proposal = this.dreamingProposalFromDraft(snapshot, runId, draft);
+      if (proposal === undefined) {
+        rejectedCount += 1;
+        continue;
+      }
+      try {
+        const receipt = await this.commitProposal(proposal);
+        if (receipt.accepted) acceptedCount += 1;
+        else rejectedCount += 1;
+      } catch {
+        rejectedCount += 1;
+      }
+    }
+    guard.closeCycle(runId);
+    return { status: 'completed', cycle, runId, snapshotHash: snapshot.snapshotHash, proposalCount: drafts.length, acceptedCount, rejectedCount };
+  }
+
+  private dreamingProposalFromDraft(
+    snapshot: DreamingSnapshot,
+    runId: string,
+    draft: DreamingProposalDraft,
+  ): MemoryProposal | undefined {
+    if (!isItemKind(draft.candidateKind)) return undefined;
+    const evidenceSpans: EvidenceSpan[] = [];
+    for (const draftSpan of draft.evidenceSpans ?? []) {
+      if (typeof draftSpan?.sourceId !== 'string' || typeof draftSpan?.quotedText !== 'string' || draftSpan.quotedText.length === 0) return undefined;
+      const source = snapshot.sources.find((item) => item.id === draftSpan.sourceId);
+      if (source === undefined) return undefined;
+      const startOffset = source.rawText.indexOf(draftSpan.quotedText);
+      if (startOffset < 0) return undefined;
+      evidenceSpans.push({
+        sourceId: source.id,
+        startOffset,
+        endOffset: startOffset + draftSpan.quotedText.length,
+        quotedText: draftSpan.quotedText,
+      });
+    }
+    if (evidenceSpans.length === 0) return undefined;
+    return {
+      runId,
+      actorId: 'dreaming-runner',
+      actorType: 'dreaming',
+      inputSnapshotHash: snapshot.snapshotHash,
+      candidateKind: draft.candidateKind,
+      subject: draft.subject,
+      topicSlot: draft.topicSlot,
+      content: draft.content,
+      reason: draft.reason,
+      evidenceSpans,
+      ...(draft.importanceHint !== undefined ? { importanceHint: draft.importanceHint } : {}),
+      ...(draft.nominateForConfirm !== undefined ? { nominateForConfirm: draft.nominateForConfirm } : {}),
+    };
+  }
+
+  /** Persistent throttled scheduler entry: no model => no work, no network, no meta write. */
+  async dreamingTick(options: { intervalMinutes?: number; force?: boolean; cycle?: DreamingCycle; maxItems?: number; runId?: string } = {}): Promise<DreamingTickResult> {
+    const cycle = options.cycle ?? 'small';
+    const model = this.dreamingModel();
+    if (model === undefined) return { status: 'skipped_model_unavailable', cycle };
+    if (!(await this.isLeakCheckerHealthy())) return { status: 'skipped_model_unhealthy', cycle };
+    const now = this.nowFn();
+    const last = this.store.read().meta['dreaming:lastAttemptAtUtc'];
+    const intervalMs = Math.max(0, options.intervalMinutes ?? 360) * 60_000;
+    if (!options.force && last !== undefined && Date.parse(now) - Date.parse(last) < intervalMs) {
+      return { status: 'not_due', cycle };
+    }
+    let result: DreamingTickResult;
+    try {
+      result = await this.runDreamingCycle({
+        cycle,
+        ...(options.maxItems !== undefined ? { maxItems: options.maxItems } : {}),
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+      });
+    } catch (error) {
+      result = { status: 'error', cycle, reason: error instanceof Error ? error.message : String(error) };
+    }
+    if (result.status !== 'skipped_model_unavailable' && result.status !== 'skipped_model_unhealthy') {
+      await this.store.transact((draft) => {
+        draft.meta['dreaming:lastAttemptAtUtc'] = now;
+        draft.meta['dreaming:lastOutcome'] = result.status;
+        if (result.runId !== undefined) draft.meta['dreaming:lastRunId'] = result.runId;
+      });
+    }
+    return result;
   }
 
   async recordSource(input: RecordSourceInput): Promise<MemorySource> {
@@ -643,6 +880,14 @@ export class MemoryCore {
       draft.quotaUsage[day] = { total: usage.total + 1, highImpact: usage.highImpact };
       return this.approvalResult(entry, true, undefined, 'Owner reviewed the repeated leak block.');
     }
+    if (entry.itemId !== undefined) {
+      const target = draft.items[entry.itemId];
+      if (target === undefined || target.status !== 'pending_confirm') {
+        entry.status = 'rejected';
+        entry.decidedAtUtc = now;
+        return this.approvalResult(entry, false, undefined, 'Target item is no longer pending confirmation; it may have been forgotten or archived.');
+      }
+    }
 
     const firstSpan = entry.evidenceSpans[0];
     const original = firstSpan ? draft.sources[firstSpan.sourceId] : undefined;
@@ -851,7 +1096,7 @@ export class MemoryCore {
     readonly topicSlot?: string;
     readonly originReason?: TombstoneRecord['originReason'];
   }): Promise<TombstoneRecord> {
-    return this.store.transact((draft) => {
+    const result = await this.store.transact((draft) => {
       const now = this.nowFn();
       const retainUntilUtc = this.policy.tombstone.permanentByDefault
         ? '9999-12-31T23:59:59.999Z'
@@ -867,34 +1112,35 @@ export class MemoryCore {
         ...(input.topicSlot !== undefined ? { topicSlot: input.topicSlot } : {}),
       });
       draft.tombstones.push(tombstone);
-      return tombstone;
+      // Deleting by content retroactively retires matching items. Topic-level
+      // blockers only guard future proposals (they must not wipe a whole slot).
+      const victimIds = Object.values(draft.items)
+        .filter((item) => computeSaltedContentHash(item.content, draft.salt) === tombstone.saltedContentHash)
+        .map((item) => item.id);
+      return { tombstone, victimIds };
     });
+    if (result.victimIds.length > 0) {
+      await this.purgeByIds(result.victimIds, result.tombstone.saltedContentHash ? [result.tombstone.saltedContentHash] : []);
+    }
+    return result.tombstone;
   }
 
-  /** Legacy memory_forget: tombstone first + retire item, one transaction. */
+  /** Legacy memory_forget: tombstone + full cascade purge (no stale clones/edges). */
   async forgetItem(itemId: string, reason = ''): Promise<{ itemId: string; tombstoneId: string }> {
-    return this.store.transact((draft) => {
-      const item = draft.items[itemId];
-      if (item === undefined) throw new Error(`Memory item not found: ${itemId}`);
-      const now = this.nowFn();
-      const retainUntilUtc = this.policy.tombstone.permanentByDefault
-        ? '9999-12-31T23:59:59.999Z'
-        : new Date(Date.parse(now) + this.policy.tombstone.retainDays * 86_400_000).toISOString();
-      const tombstone = makeTombstoneFromContent({
-        tombstoneId: nextStateId(draft, 'tomb'),
-        content: item.content,
-        salt: draft.salt,
-        originReason: 'user_purge',
-        createdAtUtc: now,
-        retainUntilUtc,
-        subject: item.subject,
-        topicSlot: item.topicSlot,
-      });
-      draft.tombstones.push(tombstone);
-      draft.items[itemId] = { ...item, status: 'purged', updatedAtUtc: now };
-      if (reason) draft.meta[`forget_reason:${itemId}`] = reason.slice(0, 500);
-      return { itemId, tombstoneId: tombstone.tombstoneId };
+    const item = this.store.read().items[itemId];
+    if (item === undefined) throw new Error(`Memory item not found: ${itemId}`);
+    const tombstone = await this.addTombstone({
+      content: item.content,
+      subject: item.subject,
+      topicSlot: item.topicSlot,
+      originReason: 'user_purge',
     });
+    if (reason) {
+      await this.store.transact((draft) => {
+        draft.meta[`forget_reason:${itemId}`] = reason.slice(0, 500);
+      });
+    }
+    return { itemId, tombstoneId: tombstone.tombstoneId };
   }
 
   /** Legacy memory_deny: mark contested only; do not delete or tombstone. */
@@ -910,6 +1156,20 @@ export class MemoryCore {
 
   async expireHypotheses(nowUtc?: string): Promise<string[]> {
     return this.store.transact((draft) => archiveExpiredHypotheses(draft.items, nowUtc ?? this.nowFn()));
+  }
+
+  /** Explicit host-managed roleplay segment state, persisted in meta. */
+  isRoleplayActive(sessionId: string): boolean {
+    return this.store.read().meta[`roleplay:${sessionId}`] === '1';
+  }
+
+  async setRoleplayActive(sessionId: string, active: boolean): Promise<{ active: boolean }> {
+    return this.store.transact((draft) => {
+      const key = `roleplay:${sessionId}`;
+      if (active) draft.meta[key] = '1';
+      else delete draft.meta[key];
+      return { active };
+    });
   }
 
   async applyPersonaChange(request: PersonaChangeRequest): Promise<PersonaChangeResult> {
@@ -1160,14 +1420,40 @@ export class MemoryCore {
 
   async importBackup(
     text: string,
-  ): Promise<{ imported: boolean; exportedAtUtc: string }> {
+  ): Promise<{ imported: boolean; exportedAtUtc: string; blockedByTombstone: number }> {
     const parsed = parseBackup(text);
     return this.store.transact((draft) => {
+      const restored = structuredClone(parsed.state);
+      // Restoring an old backup must never undo later deletions. Tombstones and
+      // suppressions are monotonic: union current with restored, then filter.
+      const tombstoneById = new Map(restored.tombstones.map((t) => [t.tombstoneId, t]));
+      for (const t of draft.tombstones) tombstoneById.set(t.tombstoneId, t);
+      const suppressionById = new Map(restored.suppressions.map((s) => [s.suppressionId, s]));
+      for (const s of draft.suppressions) suppressionById.set(s.suppressionId, s);
+      restored.tombstones = [...tombstoneById.values()];
+      restored.suppressions = [...suppressionById.values()];
+      const now = this.nowFn();
+      let blockedByTombstone = 0;
+      for (const [id, item] of Object.entries(restored.items)) {
+        const blocked = checkTombstones(
+          { subject: item.subject, topicSlot: item.topicSlot, content: item.content },
+          restored.tombstones,
+          restored.suppressions,
+          { salt: restored.salt, nowUtc: now },
+        );
+        if (blocked.blocked) {
+          delete restored.items[id];
+          blockedByTombstone += 1;
+        }
+      }
+      restored.confirmationQueue = restored.confirmationQueue.filter(
+        (entry) => entry.itemId === undefined || restored.items[entry.itemId] !== undefined,
+      );
       const target = draft as unknown as Record<string, unknown>;
-      const source = structuredClone(parsed.state) as unknown as Record<string, unknown>;
+      const source = restored as unknown as Record<string, unknown>;
       for (const key of Object.keys(target)) delete target[key];
       for (const [key, value] of Object.entries(source)) target[key] = value;
-      return { imported: true, exportedAtUtc: parsed.exportedAtUtc };
+      return { imported: true, exportedAtUtc: parsed.exportedAtUtc, blockedByTombstone };
     });
   }
 

@@ -54,6 +54,12 @@ def test_build_astrbot_source_maps_group_owner_and_assistant_fields():
     assert assistant["speaker"] == "assistant"
     assert assistant["audience"] == ["10086"]
 
+    assistant_with_mid = build_astrbot_source(
+        umo="u", sender_id="10086", text="回复", role="assistant", message_id="m1", owner=True
+    )
+    assert assistant_with_mid["id"] == "astrbot:u:m1:assistant"
+    assert assistant_with_mid["id"] != "astrbot:u:m1"
+
     no_mid = build_astrbot_source(umo="u", sender_id="u", text="x")
     assert no_mid["id"].startswith("astrbot:u:")
     assert len(no_mid["id"]) > len("astrbot:u:")

@@ -10,10 +10,10 @@
 |---|---|
 | `cd memorycommit; npm run typecheck` | 通过 |
 | `npm run build` | 通过（`dist/bridge/cli.js` 已重建） |
-| `npm test` | **127 passed / 0 failed** |
-| 全量 Python `pytest -q` | **35 passed** |
-| Python 源码覆盖率（main + bridge + integration） | **100.00% 行** / 96.32% branch / 99.07% combined（808 stmts, 0 miss） |
-| TS 源码覆盖率（dist JS，排除 tests/scripts） | **91.82% 行** / 74.52% branch / 86.23% funcs |
+| `npm test` | **137 passed / 0 failed** |
+| 全量 Python `pytest -q` | **50 passed** |
+| Python 源码覆盖率（main + bridge + integration） | **96.00% 行** / 92.49% branch / 95.11% combined（1024 stmts, 41 miss） |
+| TS 源码覆盖率（dist JS，排除 tests/scripts） | **91.48% 行** / 74.49% branch / 85.27% funcs |
 | main.py 门禁 | **100%**：47 stmts / 0 branch / Miss 0 |
 | `python tools/coverage_check.py` | 全部门禁通过（Python ≥90 行 + main 100% + TS ≥90 行） |
 | `git diff --check` | 通过 |
@@ -149,3 +149,51 @@
 - 门禁从“仅 main.py 100%”扩为：**Python 源码行 ≥90% + TS 源码行 ≥90% + main.py statements/branches 100%**。
   `tools/coverage_check.py` 一次跑完两种覆盖率；Node gate 也做成了 `npm run test:coverage`。
 - 为让 coverage_check 的 Python→Node 子进程写测试 temp，把 Node 的 TEMP/TMP 指到工作区 `.temp`（系统 TEMP 经该链路会 mkdtemp EPERM）。
+
+
+## 2026-12-17 安全复核修复（review regressions）
+
+- `ts_core_bridge.py` 补回 `forget_item` / `deny_item` 包装，真实 Node bridge 回归验证 `memory_forget` / `memory_deny` 可用。
+- AstrBot assistant Source ID 追加 `:assistant`，同一事件的 user/assistant 两条 Source 不再撞 ID，回复可落链。
+- Python evidence offset 改用 UTF-16 code-unit 长度（`_utf16_len`），含 emoji 的原文可过 evidence guard。
+- `addTombstone` 按 content hash 清退现有条目并走 StorageRegistry cascade purge（clue graph、accessLog、injectionRecency、confirmation queue、snapshots 等）；`forgetItem` 复用该路径；旧 pending confirmation 不会复活已遗忘条目（approve 另加 target 必须 pending_confirm 的防御检查）。
+- `importBackup` 合并当前墓碑/suppression 后过滤被 block 的旧条目，返回 `blockedByTombstone`；旧备份不能撤销删除。
+- `JsonFileStore` 加跨进程 `.lock` 文件锁，每次 transact 在锁内重读盘上最新 state；`read()` 按 mtime/size 刷新。双 bridge 不再丢写。
+- `on_llm_response` 在写 assistant Source 前用上轮 allowedItems + candidateOutput 调 `bridge.egress`；`candidateAllowed=false` 时把 `resp.completion_text` 改写为 safeResponse 再落链；egress 抛错时 fail-closed 写安全文本。
+- `JsonFileStore.open` 无 layout 时也 `assertWritableStoragePath`，CLI 不能写 legacy-archive；`handle_request` 写入 `_event_message_id`，提案时 message_id 或正文不匹配直接拒绝，旧消息不能再借上轮 Source。
+- 新增 TS 回归 `src/tests/unit/security-regressions.test.ts`（5 条）与 Python 端到端 `tests/test_review_regressions.py`（9 条），另有 egress 异常 fail-closed 回归 1 条。
+- 复核后：TS **132 passed**，Python **45 passed**；Python 源 line **99.53%** / branch 96.13% / combined 98.68%（851 stmts, 4 miss）；TS line **91.97%** / branch 74.83% / funcs 85.56%。`tools/coverage_check.py` 通过。
+- 真实 `D:\jingjingMemory\active\state.json` 未修改（sha256 `ded93964…511a940` 未变）。
+
+
+## 2026-12-17 复核修复第二轮（宿主入口补齐）
+
+- `handle_request` 每 5 分钟（按 state path 节流）自动调用 `expire_confirmations` 与 `expire_hypotheses`；新增 `expire_hypotheses` bridge op。
+- `确认 <queueId>` 支持 `/记忆 批量确认 <id1,id2>`；新增 `approve_confirmations` bridge op，继续沿用 Core 的高影响整批拒绝规则。
+- 新增泄漏阻断列表 `/记忆 误报`（`list_leak_blocks`）和 `/记忆 误报 <passageKey> [说明]`（`request_false_positive_review`）；候选回复被阻断时记下 passageKey。
+- 新增 `/记忆 旧档 <关键词>` → `legacy_search`（对 `jingjing-memory/ledger.db` 只读调用 `readLegacyLedger`）；实测 223 条命中且旧 DB sha256 前后一致。
+- 角色扮演持久状态：`state.meta[roleplay:<session>]`；`/记忆 扮演 进入|退出` 控制，开启后 user/assistant Source 均为 `frame=roleplay`、`isRoleplaySegment=true`，新 bridge 进程也能看到。
+- 迁移审计不再写死 `unaccountedCount=0` / `accountedCount=legacyCount`：由 `primaryKeyMap`、excluded 与 converted tombstone ID 实际计算；这抓出了 denial→tombstone 行原先未入任何 bucket 的真实计数错误并已修正。
+- `DerivedLayer` 不再一律 `residualMatches=0`：confirmation-queue 对 diff.after 与证据 quotedText 做 salted hash 实际扫描。仅存不透明 id/digest 的层仍无正文可匹配。
+- 本轮：TS **133 passed**，Python **47 passed**；Python 源 line **97.80%** / branch 93.90% / combined 96.80%（954 stmts, 21 miss）；TS line **91.62%** / branch 74.92% / funcs 85.12%。`tools/coverage_check.py` 通过。
+
+
+## 2026-12-17 Dreaming 自动周期调度（本地模型可选）
+
+- `MemoryCore.runDreamingCycle()`：模型健康且已配置时才运行；先 `captureSnapshot`（small maxItems 20 / large 60），把这一份冻结快照交给 `QwenLocalModelClient.runFencedJsonTask`，strict JSON schema（proposals 数量≤budget，evidence 只允许 sourceId+quotedText），解析为完整 offsets 后全部走既有 `commitProposal`。
+- `DreamingCycleGuard` 实际用于预算：small 30 proposals / 120s / 6000 tokens，超过任一项立即 `budget_exceeded` 且不提交任何提案；模型输出 quote 不匹配则 rejected，不留部分 item。
+- 自动调度：`handle_request` 的 5 分钟 housekeeping 调 `dreaming_tick`；`JJ_MEMORY_DREAM_INTERVAL_MINUTES` 默认 360（>0 时启用），`JJ_MEMORY_DREAM_CYCLE` 默认 small。上次尝试时刻存于 `state.meta['dreaming:lastAttemptAtUtc']`（重启保持）；同一时刻不会重复，force 可强跑。
+- 无本地模型 / 模型不健康：`skipped_model_unavailable` / `skipped_model_unhealthy`，不发网络请求、不写 meta、不制造记忆。没有请求活动时不会跑（不是独立 cron）。
+- 手动：`/记忆 做梦 [small|large]`；`/记忆 状态` 不变。
+- 测试：新增 `src/tests/unit/dreaming-cycle.test.ts` 5 条（成功、坏 quote、预算超、无模型 no-op、节流/force）；TS **137 passed**，Python **48 passed**。
+- 覆盖率：Python line **97.04%** / branch 93.20% / combined 96.05%（980 stmts, 29 miss）；TS line **91.48%** / branch 74.49% / funcs 85.27%；`tools/coverage_check.py` 通过。
+
+
+## 2026-12-17 长期检索质量评测脚本（retrieval-eval/v1）
+
+- 新增根模块 `retrieval_eval.py` 与文档 `memorycommit/docs/retrieval-eval.md`。每次把 state 复制到临时目录，`search` 带 `touch:false`，并比较运行前后原 state SHA-256，stateUnchanged 必须 true。
+- 自动 self-recall 抽样按 item id 哈希稳定取 30 条（env 可调）：query=item.content，expected=item.id；产出 Recall@5/10、top1、MRR、mean/p95 latency；结果追加 `evaluation/retrieval-eval.jsonl`，latest 保留每条 case。
+- 支持人工 golden：`evaluation/golden_cases.jsonl`，每行 `{query, expectedItemIds, note}`，分 golden 指标组。
+- 自动调度：`handle_request` 的 5 分钟 housekeeping 检查 `JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS`（默认 24；0 关闭）；到期用 `asyncio.create_task(asyncio.to_thread(...))` 后台跑，不阻塞回复；按 jsonl mtime 节流并进程内防重入。无请求不会跑。
+- 测试：`tests/test_retrieval_eval.py` 2 条（状态不变+golden+趋势、housekeeping 调度节流）；TS 137 passed、Python 50 passed；Python line 96.00%/branch 92.49%/combined95.11%；TS line91.48%/branch74.49%/funcs85.27%；coverage gate 通过。
+- 真实 state 副本 smoke：30 条 self-recall top1=100%、MRR=1.0、mean=151.17ms、p95=179.65ms；state hash 不变。注意 self-recall 是回归基线，不代表真实满意度。

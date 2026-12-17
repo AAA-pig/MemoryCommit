@@ -535,7 +535,7 @@ def test_memory_search_empty_and_propose_source_edge(plugin, monkeypatch):
     plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": "raw"}
     monkeypatch.setattr(plugin.bridge, "commit_proposal", lambda proposal: {
         "receipt": {"accepted": False, "reasonCode": "R", "reasonSummary": "no", "proposalId": "p"}})
-    assert "提案被拒" in asyncio.run(ti.memory_propose_text(plugin, _Event(), "x"))
+    assert "提案被拒" in asyncio.run(ti.memory_propose_text(plugin, _Event("raw"), "x"))
 
 
 def test_auto_sink_bad_env_and_owner_gate(plugin, monkeypatch):
@@ -548,13 +548,13 @@ def test_auto_sink_bad_env_and_owner_gate(plugin, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("down")
     monkeypatch.setattr(plugin.bridge, "capture_snapshot", boom)
-    assert "记忆提案失败" in asyncio.run(ti.run_memory_propose(plugin, _Event(), "x"))
+    assert "记忆提案失败" in asyncio.run(ti.run_memory_propose(plugin, _Event("raw"), "x"))
 
 
 def test_legacy_tool_validation_and_error_paths(plugin, monkeypatch):
     assert "非空 content" in asyncio.run(ti.memory_write_text(plugin, _Event(), ""))
     plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": "raw"}
-    assert "已提交提案" in asyncio.run(ti.memory_write_text(plugin, _Event(), "x", level="bogus", importance="nope"))
+    assert "已提交提案" in asyncio.run(ti.memory_write_text(plugin, _Event("raw"), "x", level="bogus", importance="nope"))
     assert "需要 memory_id" in asyncio.run(ti.memory_forget_text(plugin, _Event(), ""))
     assert "需要 memory_id" in asyncio.run(ti.memory_deny_text(plugin, _Event(), "", ""))
     assert "需要 why" in asyncio.run(ti.memory_deny_text(plugin, _Event(), "i1", ""))
@@ -576,3 +576,58 @@ def test_legacy_tool_validation_and_error_paths(plugin, monkeypatch):
     ):
         monkeypatch.setattr(ti, helper, boom)
         assert "记忆工具失败" in asyncio.run(runner(plugin, _Event(), *args))
+
+
+def test_response_egress_exception_fails_closed_and_records_safe_text(plugin, monkeypatch):
+    plugin._last_egress = {UMO: {"context": {}, "itemIds": ["i1"]}}
+    def boom(*a, **k):
+        raise RuntimeError("down")
+    monkeypatch.setattr(plugin.bridge, "egress", boom)
+    resp = _Resp()
+    resp.completion_text = "sensitive output"
+    asyncio.run(plugin.record_reply(_Event("hello"), resp))
+    assert resp.completion_text == "no memory injection — I cannot safely access memories right now."
+    assert any(c[0] == "observe" and c[1] == resp.completion_text for c in plugin.bridge.calls)
+
+
+def test_new_host_commands_batch_review_legacy_and_roleplay(plugin, monkeypatch):
+    plugin.bridge.approve_confirmations = lambda ids, actor: [{"ok": True, "queueId": ids[0]}, {"ok": True, "queueId": ids[1]}]
+    plugin.bridge.list_leak_blocks = lambda limit=10: [
+        {"passageKey": "pk1", "count": 3, "action": "blocked", "rule": "literal_echo", "reason": "same phrase"}
+    ]
+    plugin.bridge.request_false_positive_review = lambda key, note="": {"ok": True, "queueId": "q9"}
+    plugin.bridge.legacy_search = lambda query, limit=5: {
+        "total": 1, "records": [{"legacyId": "L1", "legacyTable": "memory", "content": "旧档里的一句话"}],
+    }
+    roleplay = {"on": False}
+    plugin.bridge.set_roleplay = lambda session_id, active: roleplay.update(on=bool(active)) or bool(active)
+    plugin.bridge.is_roleplay = lambda session_id: roleplay["on"]
+    command = lambda text: asyncio.run(ti.memory_command(plugin, text, UMO))
+    assert "已批量确认 2 条" in command("批量确认 q1 q2")
+    assert "pk1 ×3" in command("误报")
+    assert "queueId=q9" in command("误报 pk1 这不是记忆")
+    assert "L1" in command("旧档 旧档")
+    assert "已进入 roleplay" in command("扮演 进入")
+    assert roleplay["on"] is True
+    assert "roleplay" in command("扮演 状态")
+    assert "已退出 roleplay" in command("扮演 退出")
+    assert roleplay["on"] is False
+
+
+def test_host_dreaming_manual_and_housekeeping(plugin, monkeypatch):
+    calls = []
+    plugin.bridge.dreaming_tick = lambda interval, force, cycle: calls.append((interval, force, cycle)) or {
+        "status": "completed", "cycle": cycle, "proposalCount": 2, "acceptedCount": 1, "rejectedCount": 1,
+    }
+    out = asyncio.run(ti.memory_command(plugin, "做梦 large", UMO))
+    assert "cycle=large proposals=2 accepted=1 rejected=1" in out
+    assert calls[-1] == (0.0, True, "large")
+
+    calls.clear()
+    monkeypatch.setenv("JJ_MEMORY_DREAM_INTERVAL_MINUTES", "60")
+    monkeypatch.setenv("JJ_MEMORY_DREAM_CYCLE", "large")
+    ti._last_housekeeping.clear()
+    asyncio.run(ti._housekeeping(plugin.bridge))
+    assert calls and calls[-1][0] == 60.0 and calls[-1][1] is False and calls[-1][2] == "large"
+    asyncio.run(ti._housekeeping(plugin.bridge))
+    assert len(calls) == 1  # same state path throttled for 5 minutes

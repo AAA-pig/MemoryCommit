@@ -58,7 +58,9 @@ def build_astrbot_source(
     now = now_utc or utc_now_iso()
     sid = str(sender_id or "unknown")
     if message_id:
-        source_id = "astrbot:%s:%s" % (umo, message_id)
+        # One AstrBot event is used for both the user message and its assistant reply.
+        # They must not share the same immutable Source id; keep the old user form.
+        source_id = "astrbot:%s:%s%s" % (umo, message_id, ":assistant" if role == "assistant" else "")
     else:
         source_id = "astrbot:%s:%s" % (umo, uuid.uuid4().hex)
     speaker = "assistant" if role == "assistant" else sid
@@ -395,11 +397,44 @@ class TsCoreBridge:
         args = {"nowUtc": now_utc} if now_utc else {}
         return self.request("expire_confirmations", args).get("expiredQueueIds") or []
 
+    def approve_confirmations(self, queue_ids: list[str], actor: dict) -> list:
+        return self.request("approve_confirmations", {"queueIds": list(queue_ids), "actor": actor}).get("results") or []
+
+    def expire_hypotheses(self, now_utc: str | None = None) -> list:
+        args = {"nowUtc": now_utc} if now_utc else {}
+        return self.request("expire_hypotheses", args).get("expiredItemIds") or []
+
+    def request_false_positive_review(self, passage_key: str, note: str = "") -> dict:
+        return self.request("request_false_positive_review", {"passageKey": passage_key, "note": note})
+
+    def list_leak_blocks(self, limit: int = 10) -> list:
+        return self.request("list_leak_blocks", {"limit": int(limit)}).get("blocks") or []
+
+    def legacy_search(self, query: str, limit: int = 5) -> dict:
+        return self.request("legacy_search", {"query": query, "limit": int(limit)})
+
+    def dreaming_tick(self, interval_minutes: float = 360.0, force: bool = False, cycle: str = "small") -> dict:
+        return self.request("dreaming_tick", {
+            "intervalMinutes": float(interval_minutes), "force": bool(force), "cycle": cycle,
+        })
+
+    def is_roleplay(self, session_id: str) -> bool:
+        return bool(self.request("get_roleplay", {"sessionId": session_id}).get("active"))
+
+    def set_roleplay(self, session_id: str, active: bool) -> bool:
+        return bool(self.request("set_roleplay", {"sessionId": session_id, "active": bool(active)}).get("active"))
+
     def suppress_topic(self, topic_slot: str, subject: str | None = None) -> dict:
         args: dict = {"topicSlot": topic_slot}
         if subject is not None:
             args["subject"] = subject
         return self.request("suppress_topic", args)
+
+    def forget_item(self, item_id: str, reason: str = "") -> dict:
+        return self.request("forget_item", {"itemId": item_id, "reason": reason})
+
+    def deny_item(self, item_id: str, why: str = "") -> dict:
+        return self.request("deny_item", {"itemId": item_id, "why": why})
 
     def add_tombstone(
         self, content: str, subject: str | None = None, topic_slot: str | None = None
@@ -434,6 +469,8 @@ class TsCoreBridge:
         group: bool = False,
         owner: bool = False,
         now_utc: str | None = None,
+        frame: str = "literal",
+        is_roleplay: bool = False,
     ) -> dict:
         source = build_astrbot_source(
             umo=umo,
@@ -445,6 +482,8 @@ class TsCoreBridge:
             group=group,
             owner=owner,
             now_utc=now_utc,
+            frame=frame,
+            is_roleplay=is_roleplay,
         )
         return self.record_source(source)
 
@@ -458,6 +497,8 @@ class TsCoreBridge:
         sender_name: str = "",
         group: bool = False,
         owner: bool = False,
+        frame: str = "literal",
+        is_roleplay: bool = False,
     ) -> dict:
         """从 AstrBot 事件对象提取会话与消息 id，再送 Source。"""
         return self.observe_astrbot_message(
@@ -469,4 +510,6 @@ class TsCoreBridge:
             message_id=_event_message_id(event),
             group=bool(group),
             owner=bool(owner),
+            frame=frame,
+            is_roleplay=is_roleplay,
         )

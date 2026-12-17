@@ -182,6 +182,7 @@ export function prepareLegacyImport(
   const excludedByTable = new Map<string, number>();
   const legacyCountByTable = new Map<string, number>();
   const convertedByTable = new Map<string, number>();
+  const convertedIds = new Set<string>();
 
   const allTombstones: TombstoneRecord[] = [...(options.existingTombstones ?? [])];
 
@@ -202,6 +203,7 @@ export function prepareLegacyImport(
       tombstones.push(tombstone);
       allTombstones.push(tombstone);
       convertedByTable.set(row.legacyTable, (convertedByTable.get(row.legacyTable) ?? 0) + 1);
+      convertedIds.add(row.legacyId);
       continue;
     }
 
@@ -335,17 +337,26 @@ export function prepareLegacyImport(
   }
 
   const tableNames = [...legacyCountByTable.keys()].sort();
+  const excludedIds = new Set(excluded.map((entry) => entry.legacyId));
+  const accountedIdsByTable = new Map<string, Set<string>>();
+  for (const row of records) {
+    if (primaryKeyMap[row.legacyId] === undefined && !excludedIds.has(row.legacyId) && !convertedIds.has(row.legacyId)) continue;
+    const bucket = accountedIdsByTable.get(row.legacyTable) ?? new Set<string>();
+    bucket.add(row.legacyId);
+    accountedIdsByTable.set(row.legacyTable, bucket);
+  }
   const tableCounts: LegacyTableCount[] = tableNames.map((table) => {
     const legacyCount = legacyCountByTable.get(table) ?? 0;
     const migratedCount = migratedByTable.get(table) ?? 0;
     const converted = convertedByTable.get(table) ?? 0;
+    const accountedCount = accountedIdsByTable.get(table)?.size ?? 0;
     return {
       table,
       legacyCount,
-      accountedCount: legacyCount,
+      accountedCount,
       migratedCount,
       excludedOrDowngradedCount: excludedByTable.get(table) ?? 0,
-      unaccountedCount: 0,
+      unaccountedCount: Math.max(0, legacyCount - accountedCount),
       convertedToTombstoneCount: converted,
     };
   });
