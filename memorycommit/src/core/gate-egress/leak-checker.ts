@@ -95,7 +95,7 @@ export function deterministicLeakScan(
     }
 
     let longHit = false;
-    for (const n of [10, 8, 6]) {
+    for (const n of [10, 8]) {
       if (normalized.length < n) continue;
       for (let i = 0; i + n <= normalized.length; i += 1) {
         if (candidate.includes(normalized.slice(i, i + n))) {
@@ -128,7 +128,7 @@ export function deterministicLeakScan(
       }
     }
 
-    const tokens = (item.content.normalize('NFKC').match(/[A-Za-z][A-Za-z0-9_-]{3,}|[\u4e00-\u9fff]{3,}/g) ?? [])
+    const tokens = (item.content.normalize('NFKC').match(/[A-Za-z][A-Za-z0-9_-]{3,}/g) ?? [])
       .map((t) => t.toLowerCase())
       .filter((t) => !['用户', '我们', '你们', '他们', '这个', '那个', '知道', '因为', '所以', '就是', '自己', '时候', '没有', '一个', '不是'].includes(t));
     for (const token of tokens) {
@@ -165,7 +165,7 @@ export interface LeakCheckerOptions {
   readonly localModel?: LocalModelLeakDetector;
 }
 
-/** Deterministic rules first, then the local model; any failure is fail-closed. */
+/** Deterministic rules first, then optional healthy local model; checkerFailed lets the pipeline scope fail-closed. */
 export class LeakChecker {
   private readonly localModel: LocalModelLeakDetector | undefined;
 

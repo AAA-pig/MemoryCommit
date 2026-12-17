@@ -5,10 +5,18 @@
 ## 2.0.0 复核修复 — 2026-12-17
 
 - 修复复核确认的安全/一致性问题：bridge forget/deny 接线；assistant Source ID 碰撞；非 BMP 证据 UTF-16；删除/遗忘级联 purge 与确认复活、旧备份撤销墓碑；JsonFileStore 跨进程锁+锁内重读；候选回复泄漏检查接入 on_llm_response（阻断→safeResponse、异常 fail-closed）；CLI legacy 路径防护与当前 message_id/正文绑定。
-- 回归：TS 137 passed，Python 50 passed；源码行覆盖 Python 96.00%、TS 91.48%；coverage_check gate pass。
+- [已被 2.0.0 验收修正取代] 回归：TS 137 passed，Python 50 passed；源码行覆盖 Python 96.00%、TS 91.48%；coverage_check gate pass。
 - 第二轮补齐宿主入口：到期自动 housekeeping（确认/假设）、批量确认、误报复审列表与提交、旧档只读查询、持久化 roleplay frame；迁移 accounting 改为实际计算并修了 denial→tombstone 漏计。
 - Dreaming 自动周期调度：MemoryCore.runDreamingCycle 冻结快照→严格 JSON 模型→既有 commitProposal；DreamingCycleGuard 预算、quote 校验、无模型 no-op；state.meta 持久节流；/记忆 做梦 手动入口。
 - 长期检索质量评测 retrieval_eval.py：只读 state copy、self-recall + golden cases、JSONL 趋势；handle_request housekeeping 默认每 24h 后台跑，不阻塞回复。
+
+## 2.0.0 Round-2 验收修正 — 2026-12-17
+
+- Owner identity: GroupMessage UMO is never owner (even if listed in owners.json/JJ_MEMORY_OWNERS); owner commands and LLM tools are private-chat only; group egress still runs.
+- Legacy candidates batch promotion: audited promotionAudits, skipped reasons, clock updatedAtUtc; scripts/promote_legacy_candidates.mjs --dry-run; live-copy verified 895 promoted.
+- Leak precision: long_substring 10/8, CJK distinctive_token removed, single-shingle anchor retained; 50 distinct labeled precision cases + must-block probes.
+- Sidecar robustness: ColdClueGraphUnavailableError (path/digest/importBackup recovery), 60s-grace cleanup of superseded clue files, live-scale sidecar split test.
+- Degraded surfacing: throttled warning per UMO 10min; status/唤起 text fixed; spec/adapter/verification/README sync; 147 TS /55 Python; gate pass.
 
 ## 2.0.0 验收修正 — 2026-12-17
 
@@ -35,8 +43,8 @@
   auto-sink 摘要索引、JSONL 备份/导入（不恢复旧 Python 引擎）。
 - 补回旧 6 LLM tools：memory_write（同 proposal 闸，importanceHint 只作提示）、memory_forget（tombstone + purged）、memory_deny（contested 降权+proactive过滤）、memory_profile（candidate kind=profile）、memory_persona（list 只读，模型不能改 self）；main.py 仍 62 行。
 - 注入预算：旧 3 槽 420 字不直接引用；Python 实测 200 条真实历史 user 查询后采用 4 槽 / 420 字 / 80 字条目截断（均 321.5 字，p95 355，满槽 100%），25min 冷却为未实测 env 可调初值。
-- 测试：TS `npm test` 137 passed；Python host `pytest` 50 passed；main.py 47 stmts /100% branch coverage。
+- [已被 2.0.0 验收修正取代] 测试：TS `npm test` 137 passed；Python host `pytest` 50 passed；main.py 47 stmts /100% branch coverage。
 - 全项目单元覆盖率门禁：Python 源码 line 96.00%（branch 92.49%, combined95.11%），TS 源码 line 91.48%（branch 74.49%, funcs 85.27%）；`tools/coverage_check.py` 要求两语言源码 line≥90%，main.py 100%。
-- 千问未部署：leakCheckerHealthy=false → 出口 fail-closed，不注入记忆。
+- 千问未部署：leakCheckerHealthy=false → 出口 fail-closed，不注入记忆。（已被上方"2.0.0 验收修正"取代）
 
 1.7.0 及更早历史见 git 历史与 backups/pre_ts_convergence_20261217_1930.zip。

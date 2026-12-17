@@ -2,7 +2,7 @@
 """MemoryCommit TS bridge 的 Python 侧接口测试。
 
 真实启动 Node 桥（dist/bridge/cli.js）做最小端到端：health / 记 Source /
-快照 / 提 proposal / egress fail-closed / 进程重启。Node 缺失时跳过。
+快照 / 提 proposal / owner_dm 无模型注入 / 进程重启。Node 缺失时跳过。
 """
 import os
 import shutil

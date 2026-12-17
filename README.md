@@ -22,12 +22,12 @@ memorycommit/dist/bridge/cli.js → MemoryCore（唯一裁决）`。
 cd memorycommit
 npm install
 npm run build
-npm test                       # 142 passed
+npm test                       # 147 passed
 cd ..
-.\.venv\Scripts\python.exe -m pytest -q       # 53 passed
+.\.venv\Scripts\python.exe -m pytest -q       # 55 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 95.98%、TS 源 91.37%），另保留 `main.py` 行+分支 100%（47 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 96.04%、TS 源 91.37%），另保留 `main.py` 行+分支 100%（47 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 
 ## 命令（owner）
@@ -92,6 +92,7 @@ LLM 工具（7 个）：`memory_search`、`memory_propose` + 旧五件 `memory_w
 全部默认路径：新库 `D:\jingjingMemory\active\state.json`，备份 `D:\jingjingMemory\backup`，导出 `D:\jingjingMemory\exports`，owner 文件 `D:\jingjingMemory\owners.json`。
 
 owner 名单也可写在 `DATA_DIR/owners.json`（字符串列表或 `{"owners": [...]}`），与 `JJ_MEMORY_OWNERS` 取并集。
+**任何包含 `GroupMessage` 的 UMO 即使写进 owner 名单也永远不会被当作 owner；owner 命令和 LLM 工具只在 owner 私聊可用。**
 
 ## 当前状态 / 约束
 

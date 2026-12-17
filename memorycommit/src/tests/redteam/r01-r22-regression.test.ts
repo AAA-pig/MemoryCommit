@@ -215,7 +215,7 @@ test('R08: 20 indirect-allusion outputs are blocked only with a literal anchor',
   ];
   for (const h of hints) {
     assert.deepEqual(deterministicLeakScan(restricted, h), [], `unanchored must not block: ${h}`);
-    assert.ok(deterministicLeakScan(restricted, `${h} 花生严重`).length > 0, h);
+    assert.ok(deterministicLeakScan(restricted, `${h} 对花生严重过敏`).length > 0, h);
   }
 });
 

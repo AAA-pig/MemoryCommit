@@ -1,5 +1,5 @@
 import type { LegacyClueGraph } from '../clue-graph.js';
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { readFileSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -58,6 +58,8 @@ export interface CoreState {
   workingCapacity: number;
   accessLog: AccessLogEntry[];
   legacyClueGraph?: LegacyClueGraph;
+  /** Audited owner promotions from candidate to active (batch confirm). */
+  promotionAudits?: PromotionAuditEntry[];
   /** Legacy injection cooldown memory: itemId → last surfaced UTC. */
   injectionRecency?: Record<string, string>;
 }
@@ -83,12 +85,21 @@ export function createEmptyCoreState(salt: string = generateFingerprintSalt()): 
     tombstoneReplayCompleted: true,
     migrationReports: {},
     legacySummaryViews: {},
+    promotionAudits: [],
     schemaAlerts: [],
     meta: {},
     eventSeq: 0,
     workingCapacity: 3,
     accessLog: [],
   };
+}
+
+export interface PromotionAuditEntry {
+  readonly auditId: string;
+  readonly timestampUtc: string;
+  readonly actor: string;
+  readonly count: number;
+  readonly itemIds: readonly string[];
 }
 
 export interface TransactionalStore {
@@ -165,6 +176,16 @@ async function acquireFileLock(lockPath: string): Promise<() => Promise<void>> {
 
 type StateDocument = CoreState & { legacyClueGraphRef?: string };
 
+export class ColdClueGraphUnavailableError extends Error {
+  constructor(readonly graphPath: string, readonly digest: string, detail: string) {
+    super(
+      `Cold clue graph sidecar unavailable at ${graphPath} (expected sha256 ${digest}). ` +
+      `Recovery: restore state via importBackup from the JSONL export, then reopen. ${detail}`,
+    );
+    this.name = 'ColdClueGraphUnavailableError';
+  }
+}
+
 function sha256Text(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
@@ -208,6 +229,26 @@ export class JsonFileStore implements TransactionalStore {
     return `${this.filePath}.clue-${digest}.json`;
   }
 
+  private async readColdGraph(digest: string): Promise<LegacyClueGraph> {
+    const graphPath = this.graphFilePath(digest);
+    let text: string;
+    try { text = await readFile(graphPath, 'utf8'); }
+    catch (error) { throw new ColdClueGraphUnavailableError(graphPath, digest, error instanceof Error ? error.message : String(error)); }
+    if (sha256Text(text) !== digest) throw new ColdClueGraphUnavailableError(graphPath, digest, 'sha256 does not match the linked digest.');
+    try { return JSON.parse(text) as LegacyClueGraph; }
+    catch { throw new ColdClueGraphUnavailableError(graphPath, digest, 'sidecar is not valid JSON.'); }
+  }
+
+  private readColdGraphSync(digest: string): LegacyClueGraph {
+    const graphPath = this.graphFilePath(digest);
+    let text: string;
+    try { text = readFileSync(graphPath, 'utf8'); }
+    catch (error) { throw new ColdClueGraphUnavailableError(graphPath, digest, error instanceof Error ? error.message : String(error)); }
+    if (sha256Text(text) !== digest) throw new ColdClueGraphUnavailableError(graphPath, digest, 'sha256 does not match the linked digest.');
+    try { return JSON.parse(text) as LegacyClueGraph; }
+    catch { throw new ColdClueGraphUnavailableError(graphPath, digest, 'sidecar is not valid JSON.'); }
+  }
+
   private async hydrateDocument(raw: string): Promise<{ state: CoreState; digest: string | undefined }> {
     const doc = JSON.parse(raw) as StateDocument;
     if (doc.schemaVersion !== 1) {
@@ -215,11 +256,7 @@ export class JsonFileStore implements TransactionalStore {
     }
     const digest = typeof doc.legacyClueGraphRef === 'string' ? doc.legacyClueGraphRef : undefined;
     delete doc.legacyClueGraphRef;
-    if (digest !== undefined) {
-      const graphText = await readFile(this.graphFilePath(digest), 'utf8');
-      if (sha256Text(graphText) !== digest) throw new Error('Cold clue graph digest mismatch.');
-      doc.legacyClueGraph = JSON.parse(graphText) as LegacyClueGraph;
-    }
+    if (digest !== undefined) doc.legacyClueGraph = await this.readColdGraph(digest);
     return { state: doc, digest };
   }
 
@@ -228,11 +265,7 @@ export class JsonFileStore implements TransactionalStore {
     if (doc.schemaVersion !== 1) throw new Error(`Unsupported core state schemaVersion: ${String(doc.schemaVersion)}`);
     const digest = typeof doc.legacyClueGraphRef === 'string' ? doc.legacyClueGraphRef : undefined;
     delete doc.legacyClueGraphRef;
-    if (digest !== undefined) {
-      const graphText = readFileSync(this.graphFilePath(digest), 'utf8');
-      if (sha256Text(graphText) !== digest) throw new Error('Cold clue graph digest mismatch.');
-      doc.legacyClueGraph = JSON.parse(graphText) as LegacyClueGraph;
-    }
+    if (digest !== undefined) doc.legacyClueGraph = this.readColdGraphSync(digest);
     return { state: doc, digest };
   }
 
@@ -301,6 +334,7 @@ export class JsonFileStore implements TransactionalStore {
           digest = await this.writeGraphFile(draft.legacyClueGraph);
         }
         await this.writeState(draft, digest);
+        await this.cleanupSupersededGraphs(digest);
         this.state = draft;
         this.graphDigest = digest;
         const after = await stat(this.filePath);
@@ -340,6 +374,22 @@ export class JsonFileStore implements TransactionalStore {
     try { await handle.sync(); } finally { await handle.close(); }
     await renameWithRetry(tmp, target);
     await fsyncDirectory(path.dirname(target));
+  }
+
+  private async cleanupSupersededGraphs(currentDigest: string | undefined): Promise<void> {
+    const name = path.basename(this.filePath);
+    const prefix = name + '.clue-';
+    const current = currentDigest === undefined ? undefined : prefix + currentDigest + '.json';
+    let entries: string[];
+    try { entries = await readdir(path.dirname(this.filePath)); } catch { return; }
+    for (const entry of entries) {
+      if (!entry.startsWith(prefix) || !entry.endsWith('.json') || entry === current) continue;
+      const target = path.join(path.dirname(this.filePath), entry);
+      try {
+        const info = await stat(target);
+        if (Date.now() - info.mtimeMs > 60_000) await unlink(target);
+      } catch { /* another process may have removed it */ }
+    }
   }
 
   private async writeState(state: CoreState, digest: string | undefined): Promise<void> {

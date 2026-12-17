@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync, utimesSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { addSource } from '../helpers.js';
 import {
   LegacyArchiveReadOnlyError,
   StoragePathNotWritableError,
@@ -24,6 +27,8 @@ import {
   TombstoneReplayGate,
   ReplayGateError,
   JsonFileStore,
+  ColdClueGraphUnavailableError,
+  openMemoryCore,
   InMemoryStore,
   createEmptyCoreState,
 } from '../../index.js';
@@ -261,4 +266,86 @@ test('JsonFileStore: a crash after temp fsync and before rename leaves the previ
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+
+test('Cold clue graph sidecar: missing or corrupt file gives path+digest+recovery and keeps hot file unchanged', async () => {
+  const dir = await mkdtemp(join(process.cwd(), '.test-tmp-'));
+  try {
+    const file = join(dir, 'state.json');
+    const store = await JsonFileStore.open(file);
+    await store.transact((draft) => {
+      draft.legacyClueGraph = { clues: [{ id: 'c1', content: 'clue' }], memoryClues: [], links: [] };
+    });
+    const raw = await readFile(file, 'utf8');
+    const digest = JSON.parse(raw).legacyClueGraphRef as string;
+    const sidecar = join(dir, `state.json.clue-${digest}.json`);
+    const before = await readFile(file);
+    await rm(sidecar);
+    await assert.rejects(JsonFileStore.open(file), (error: unknown) => {
+      assert.ok(error instanceof ColdClueGraphUnavailableError);
+      assert.ok(error.message.includes(sidecar));
+      assert.ok(error.message.includes(digest));
+      assert.match(error.message, /importBackup/);
+      assert.match(error.message, /JSONL export/);
+      return true;
+    });
+    assert.deepEqual(await readFile(file), before);
+    await writeFile(sidecar, '{"tampered":true}', 'utf8');
+    await assert.rejects(JsonFileStore.open(file), ColdClueGraphUnavailableError);
+    assert.deepEqual(await readFile(file), before);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('Cold clue graph cleanup: old sidecars survive 60s grace, current always remains', async () => {
+  const dir = await mkdtemp(join(process.cwd(), '.test-tmp-'));
+  try {
+    const file = join(dir, 'state.json');
+    const store = await JsonFileStore.open(file);
+    const graph = (tag: string) => ({ clues: [{ id: 'c-' + tag, content: tag }], memoryClues: [], links: [] });
+    const ref = async () => JSON.parse(await readFile(file, 'utf8')).legacyClueGraphRef as string;
+    const pathOf = (d: string) => join(dir, `state.json.clue-${d}.json`);
+    await store.transact((d) => { d.legacyClueGraph = graph('A'); });
+    const a = await ref(); const ap = pathOf(a);
+    const old = new Date(Date.now() - 120_000); utimesSync(ap, old, old);
+    await store.transact((d) => { d.legacyClueGraph = graph('B'); });
+    const b = await ref(); const bp = pathOf(b);
+    assert.equal(existsSync(ap), false); assert.equal(existsSync(bp), true);
+    await store.transact((d) => { d.legacyClueGraph = graph('C'); });
+    const c = await ref(); const cp = pathOf(c);
+    assert.equal(existsSync(bp), true); assert.equal(existsSync(cp), true);
+    utimesSync(bp, old, old); utimesSync(cp, old, old);
+    await store.transact((d) => { d.legacyClueGraph = graph('D'); });
+    const dn = await ref(); const dp = pathOf(dn);
+    assert.equal(existsSync(bp), false); assert.equal(existsSync(cp), false); assert.equal(existsSync(dp), true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('JsonFileStore live scale: 1500 clues / 4000 memoryClues / 15000 links split on addSource and hydrate deepEqual', async () => {
+  const dir = await mkdtemp(join(process.cwd(), '.test-tmp-'));
+  try {
+    const file = join(dir, 'state.json');
+    const state = createEmptyCoreState('scale-salt');
+    state.legacyClueGraph = {
+      clues: Array.from({ length: 1500 }, (_, i) => ({ id: 'clue-' + i, content: 'clue content ' + i })),
+      memoryClues: Array.from({ length: 4000 }, (_, i) => ({ clueId: 'clue-' + (i % 1500), itemId: 'item-' + i, weight: 1 })),
+      links: Array.from({ length: 15000 }, (_, i) => ({ fromItemId: 'item-' + (i % 4000), toItemId: 'item-' + ((i + 1) % 4000), concept: 'concept-' + (i % 300), strength: 1 })),
+    };
+    await writeFile(file, JSON.stringify(state), 'utf8');
+    const beforeSize = (await stat(file)).size;
+    const core = await openMemoryCore(file);
+    await addSource(core, { rawText: 'one unrelated hot write' });
+    const after = await readFile(file, 'utf8');
+    assert.equal(after.includes('"legacyClueGraph"'), false);
+    assert.equal(after.includes('"legacyClueGraphRef"'), true);
+    const digest = JSON.parse(after).legacyClueGraphRef as string;
+    const sidecar = join(dir, `state.json.clue-${digest}.json`);
+    const bytes = await readFile(sidecar);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), digest);
+    const afterSize = (await stat(file)).size;
+    assert.ok(afterSize < beforeSize, `hot file did not shrink: ${beforeSize} -> ${afterSize}`);
+    const reopened = await openMemoryCore(file);
+    assert.deepEqual(reopened.readState().legacyClueGraph, state.legacyClueGraph);
+    console.log('live-scale hot size before=' + beforeSize + ' after=' + afterSize + ' sidecar=' + sidecar);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

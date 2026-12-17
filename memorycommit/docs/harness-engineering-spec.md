@@ -21,7 +21,7 @@ The system converges onto **one unified TypeScript Core** and retires parallel m
   - Single-instance statements can be nominated into the `[C]` confirmation queue without lowering automatic promotion thresholds.
   - Roleplay segments default to `frame = "roleplay"` until explicit exit; statements explicitly confirmed by the user in-segment as true do not mutate the immutable `Source`, but instead generate a new `user_confirmation` `Source` / annotation along the `literal` path.
   - Group/unknown-audience chats restrict egress to `D3` with an explicit note that this is an egress disclosure boundary rather than "amnesia/forgetting."
-  - Egress `leak` checker blocks/rewrites log reasons, supports false-positive review nominations to the owner queue on repeated blocks, and explicitly states `"no memory injection"` when degraded/unavailable (`fail-closed`).
+  - Egress leak checking is scoped: request-side injection is gated by audience policy only; `leakCheckerHealthy` affects only candidate-output checking, which always runs deterministic rules (plus the local model when healthy). Fail-closed applies only to a restricted audience with withheld items when the checker fails; otherwise the candidate check is `degraded`. `no memory injection` is stated only when injection truly did not happen.
 
 ---
 
@@ -352,10 +352,11 @@ Runs prior to injecting memory items into prompts and prior to emitting assistan
    - If `channelType` is `group`, `channel`, or `unknown` (or `O` contains unknown/unverified participants): only `D3` items may be emitted, and `statusBanner` must clarify that this is an egress disclosure boundary rather than memory loss/amnesia.
    - For any item about private subject `B`: if `B` is in `O` and `B` is not in `A`, force `D0` (never leak private info about `B` in front of `B` or to unauthorized parties).
    - Default diary inner thoughts to `D0`; default exam grades/scores to `D0` (or `D1` with no proactive unprompted mention).
-2. **Leak Detection & Fail-Closed Behavior (`leak-checker.ts` & `egress-pipeline.ts`):**
-   - When `leakCheckerHealthy === true`, inspect **restricted item full text + candidate output** using deterministic rules plus the local model to catch both literal leakage and indirect allusions (e.g., `"that thing you said last time"`).
+2. **Leak Detection & Scoped Fail-Closed Behavior (`leak-checker.ts` & `egress-pipeline.ts`):**
+   - Request-side injection (no `candidateOutput`) is gated by audience policy only and is **never** disabled by `leakCheckerHealthy`; owner_dm injects without a local model.
+   - Candidate-output checking always runs deterministic rules against the audience-withheld restricted items, and also uses the local model only when it is healthy. Missing/unhealthy model is `degraded`; fail-closed applies only to a restricted audience with withheld items when the checker fails.
    - Blocked or rewritten outputs log the block/rewrite reason locally; repeated blocks on the same passage allow submitting a false-positive review proposal to the owner queue.
-   - When `leakCheckerHealthy === false` (or any required safety/model dependency is down): enforce **fail-closed** (`memoryInjectionActive = false`), suppress memory injection, fall back to a safe generic response, and explicitly state `"no memory injection"` in the response / status banner.
+   - `no memory injection` is stated only when injection truly did not happen (e.g. a fail-closed result).
 
 ---
 

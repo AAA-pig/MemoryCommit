@@ -2,6 +2,8 @@
 """薄 AstrBot 宿主 + TS Core integration 的接口测试（fake bridge，无 Node）。"""
 import asyncio
 import importlib
+import logging
+import json
 import os
 import sys
 from pathlib import Path
@@ -633,3 +635,62 @@ def test_host_dreaming_manual_and_housekeeping(plugin, monkeypatch):
     assert calls and calls[-1][0] == 60.0 and calls[-1][1] is False and calls[-1][2] == "large"
     asyncio.run(ti._housekeeping(plugin.bridge))
     assert len(calls) == 1  # same state path throttled for 5 minutes
+
+
+def test_group_umo_is_never_owner_even_when_configured(mod, plugin, tmp_path, monkeypatch):
+    group_umo = "aiocqhttp:GroupMessage:owner-configured:123"
+    owner_id = "10086"
+    (tmp_path / "owners.json").write_text(json.dumps({"owners": [UMO, group_umo]}), encoding="utf-8")
+    monkeypatch.setenv("JJ_MEMORY_OWNERS", UMO + "," + group_umo)
+    monkeypatch.setattr(ti, "OWNER_UMOS", frozenset({UMO, group_umo}))
+    monkeypatch.setattr(ti, "_OWNERS_CACHE", {"text": None, "umos": frozenset({UMO, group_umo})})
+    owner_event = _Event("hello", umo=UMO, sender_id=owner_id)
+    group_event = _Event("/记忆 状态", umo=group_umo, sender_id=owner_id)
+    nonowner_event = _Event("hello", umo="999:FriendMessage:2", sender_id=owner_id)
+    assert ti.is_owner(owner_event) is True
+    assert ti.is_owner(group_event) is False
+    assert ti.is_owner(nonowner_event) is False
+
+    tools = [
+        ("memory_search", ("x", 3)),
+        ("memory_propose", ("candidate", "quote")),
+        ("memory_write", ("content", "quote")),
+        ("memory_forget", ("i1", "why")),
+        ("memory_deny", ("i1", "why")),
+        ("memory_profile", ("fact", "quote")),
+        ("memory_persona", ("list",)),
+    ]
+    before = list(plugin.bridge.calls)
+    for name, args in tools:
+        group_out = asyncio.run(getattr(plugin, name)(group_event, *args))
+        private_out = asyncio.run(getattr(plugin, name)(nonowner_event, *args))
+        assert group_out == private_out == ti.OWNER_DENY_TEXT, name
+    assert plugin.bridge.calls == before
+    assert asyncio.run(ti.run_command(plugin, group_event)) == ti.OWNER_DENY_TEXT
+    assert asyncio.run(ti.memory_command(plugin, "状态", group_umo)) == ti.OWNER_DENY_TEXT
+    assert plugin.bridge.calls == before
+
+
+def test_degraded_warning_throttled_and_status_text(plugin, monkeypatch, caplog):
+    def report():
+        plugin._last_egress[UMO] = {"context": {}, "itemIds": ["i1"]}
+        plugin.bridge.egress_result = {"candidateAllowed": True, "degraded": True, "allowedItems": []}
+        asyncio.run(plugin.record_reply(_Event("hi"), _Resp()))
+    monkeypatch.setattr(ti, "_last_degraded_warning", {})
+    plugin._last_egress = {}
+    caplog.set_level(logging.WARNING, logger="astrbot_plugin_memory_commit")
+    report(); report()
+    hits = [r for r in caplog.records if "出口检查降级" in r.getMessage()]
+    assert len(hits) == 1, [r.getMessage() for r in hits]
+    report()
+    hits = [r for r in caplog.records if "出口检查降级" in r.getMessage()]
+    assert len(hits) == 1
+    ti._last_degraded_warning[UMO] -= 601
+    report()
+    hits = [r for r in caplog.records if "出口检查降级" in r.getMessage()]
+    assert len(hits) == 2
+    false_text = ti._status_text({"leakCheckerHealthy": False, "tombstoneReplayCompleted": True})
+    true_text = ti._status_text({"leakCheckerHealthy": True, "tombstoneReplayCompleted": True})
+    assert "注入照常" in false_text and "仅确定性规则" in false_text
+    assert "本地模型=已接入" in true_text
+    assert "不会注入" not in _cmd(plugin, "/记忆 唤起 apple")

@@ -10,8 +10,7 @@
 - AstrBot / QQ / NapCat / Console 都只是可替换的 I/O 适配器：只读事件、只送
   `MemorySource` / proposal / `EgressContext`，不直接读写下层的 `CoreState` 文件。
 - 所有写入、状态迁移、压制、确认、出口裁决仍然只能在 `MemoryCore`（`src/core/memory-core.ts`）。
-- owner 口径与 Python 插件一致：`owners.json` 里列出的 `unified_msg_origin`；群聊仍然用
-  `unified_msg_origin` 是否包含 `GroupMessage` 判定（和 `ts_core_integration.is_group` 一致）。
+- owner 口径与 Python 插件一致：只认 owner 私聊 UMO（`owners.json` / `JJ_MEMORY_OWNERS` 条目）。任何包含 `GroupMessage` 的 UMO 即使列入 owners 也永远不是 owner；owner 命令和 LLM 工具只在 owner 私聊可用。群聊仍用 `unified_msg_origin` 是否包含 `GroupMessage` 判定（同 `ts_core_integration.is_group`）。
 - 插件的 `ts_core_integration.sender_of(event)` 给出的 `sender_id` / `sender_name` 原样作为 sender。
 
 ## AstrBot 事件 → `AstrBotEventSnapshot`
@@ -63,7 +62,7 @@ await core.recordSource(source);
 const snapshot = await core.captureSnapshot({ runId, cycle: 'manual' });
 //    （模型只能看 snapshot；产出 proposal 后传 core.commitProposal(proposal)）
 
-// 3) 出口闸：健康位必须真实取自本地模型；当前 Qwen 未部署 → false → fail-closed。
+// 3) 出口闸：request-side 注入只受 audience 约束；leakCheckerHealthy 只影响候选回复检查。未部署时 owner_dm 仍按 audience 注入（候选回复只跑 deterministic 并 degraded）。
 const healthy = await core.isLeakCheckerHealthy();
 const egress = await core.runEgress({
   items: candidateItems,
@@ -113,7 +112,7 @@ AstrBot main.py（薄宿主，62 行）
 | `JJ_MEMORY_TS_NODE` | `node` | Node 可执行文件 |
 | `JJ_MEMORY_TS_SCRIPT` | 插件根 → `memorycommit/dist/bridge/cli.js` | bridge CLI |
 | `JJ_MEMORY_TS_TIMEOUT` | `20` | 单次 bridge 请求超时秒数 |
-| `JJ_MEMORY_TS_LOCAL_ENDPOINT` | 空 | 本地 Qwen endpoint；空 → health=false → fail-closed |
+| `JJ_MEMORY_TS_LOCAL_ENDPOINT` | 空 | 本地 Qwen endpoint；空 → health=false（request-side 注入不受影响，候选回复仅确定性规则/degraded） |
 | `JJ_MEMORY_TS_LOCAL_MODEL` | `qwen2.5-3b-instruct` | 本地模型名 |
 
 TS bridge 协议：一行一个 JSON 请求（`{"id":1,"op":"health","args":{}}`），一行一个回复

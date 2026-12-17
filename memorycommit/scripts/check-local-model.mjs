@@ -17,7 +17,7 @@ for (let i = 2; i < process.argv.length; i += 1) {
 }
 if (!endpoint) {
   console.log('LOCAL_MODEL_NOT_CONFIGURED: set JJ_MEMORY_TS_LOCAL_ENDPOINT (and JJ_MEMORY_TS_LOCAL_MODEL), then restart AstrBot.');
-  console.log('No endpoint was contacted; memory injection remains fail-closed.');
+  console.log('No endpoint was contacted; request-side injection is unaffected, candidate-output checks use deterministic rules only (degraded).');
   process.exit(0);
 }
 const client = new QwenLocalModelClient({ endpoint, model });

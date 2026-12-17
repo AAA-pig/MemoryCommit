@@ -5,7 +5,7 @@ AstrBot 侧只剩薄宿主：注册命令/hooks/工具，转发给 stdio JSON-li
 所有写入闸、确认队列、出口闸、搜索、persona、Dreaming、迁移都在本包的 `MemoryCore` 里。
 
 - 运行环境：Node.js ≥ 22（本机验证 Node 24.22.2；devDependencies: typescript + @types/node）
-- 当前状态：**137 passed / 0 failed**（`npm test`），`npm run typecheck` 通过
+- 当前状态：**147 passed / 0 failed**（`npm test`），`npm run typecheck` 通过
 - Python 旧 Ledger / Python `memory_core` 已删除；不存在第二引擎，也没有双写
 
 ## Quick start
@@ -80,7 +80,7 @@ Hooks：`on_llm_request` → observe user Source → 搜索 → 出口闸 → `r
 | schema 白名单 / 证据 / 准入 / 原子提交 | `src/core/gate-write/*` |
 | [C] 确认队列 / 配额 / 超时 | `src/core/confirm-queue/confirmation-queue.ts` |
 | audience / D0–D3 / 第三方 / diary floor | `src/core/gate-egress/audience-policy.ts` |
-| leak 规则 + 本地模型 / fail-closed | `src/core/gate-egress/leak-checker.ts`、`egress-pipeline.ts` |
+| leak 规则 + 可选本地模型 / scoped fail-closed | `src/core/gate-egress/leak-checker.ts`、`egress-pipeline.ts` |
 | persona core 只读 / self owner-only | `src/core/persona/persona-manager.ts` |
 | Dreaming 只读快照 + 预算/三锁/过期 | `src/core/dreaming/*` |
 | BM25 检索 / 30天半衰期 / 线索加权+两跳联想 | `src/core/search.ts`、`src/core/clue-graph.ts` |

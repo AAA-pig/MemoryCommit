@@ -10,10 +10,10 @@
 |---|---|
 | `cd memorycommit; npm run typecheck` | 通过 |
 | `npm run build` | 通过（`dist/bridge/cli.js` 已重建） |
-| `npm test` | **142 passed / 0 failed** |
-| 全量 Python `pytest -q` | **53 passed** |
-| Python 源码覆盖率（main + bridge + integration） | **95.98% 行** / 92.50% branch / 95.09% combined（1046 stmts, 42 miss） |
-| TS 源码覆盖率（dist JS，排除 tests/scripts） | **91.37% 行** / 74.47% branch / 85.59% funcs |
+| `npm test` | **147 passed / 0 failed** |
+| 全量 Python `pytest -q` | **55 passed** |
+| Python 源码覆盖率（main + bridge + integration） | **96.04% 行** / 92.93% branch / 95.24% combined（1061 stmts, 42 miss） |
+| TS 源码覆盖率（dist JS，排除 tests/scripts） | **91.37% 行** / 74.99% branch / 85.69% funcs |
 | main.py 门禁 | **100%**：47 stmts / 0 branch / Miss 0 |
 | `python tools/coverage_check.py` | 全部门禁通过（Python ≥90 行 + main 100% + TS ≥90 行） |
 | `git diff --check` | 通过 |
@@ -93,21 +93,23 @@
 - 5 条旧 core_rule(self) → persona_self；旧的 profile 5 条 → candidate kind=profile（private→D0）。
 - active 文件：`D:\jingjingMemory\active\state.json`（6,270,453 B，L-H 重分类后；sha256 `ded93964…511a940`）；audit: `D:\jingjingMemory\active\logs\legacy-ledger-20261217-v1.report.json`。
 - 重复同 runId 为 no-op。`bilibili_ai_bot` / `companion-946` 旧档未迁。
-- 迁移实现：`src/migrate/legacy-ledger.ts` + `legacy-ledger-runner.ts`；新增 2 条 TS 测试（127 passed）。
+- [已被 2.0.0 验收修正取代] 迁移实现：`src/migrate/legacy-ledger.ts` + `legacy-ledger-runner.ts`；新增 2 条 TS 测试（127 passed）。
 
 ## 补回旧入口：链 / 访问 / 自检（2026-12-17）
 
 - `/记忆 链 [N]` → `MemoryCore.getCommitLog`：最近提交回执 receipts + rejections（只读，按时间倒序）。
 - `/记忆 访问 [N]` → `MemoryCore.getAccessSummary`：按 accessCount 排行，迁移带入旧 access_count。
 - `/记忆 自检` 现在除 bridge health 外，还跑 `MemoryCore.selfCheck`：orphanSourceRefs / invalidEvidenceSpans / orphanAccessLogEntries / auditUnaccounted / eventSeqAtLeastMaxCreatedSeq。
-- TS 测试 127 passed，Python host 35 passed；新增 1 条 TS view 测试 + 1 条 host fake bridge 测试。
+- [已被 2.0.0 验收修正取代] TS 测试 127 passed，Python host 35 passed；新增 1 条 TS view 测试 + 1 条 host fake bridge 测试。
 
 ## 本地模型部署接口（不实际部署）
 
-- `health` 新增 `leakCheckerConfigured`：区分未接与接了不健康；`leakCheckerHealthy` 仍是唯一注射开关。
+> [已被 2.0.0 验收修正取代]
+
+- [已被 2.0.0 验收修正取代] `health` 新增 `leakCheckerConfigured`：区分未接与接了不健康；`leakCheckerHealthy` 仍是唯一注射开关。
 - 新增 `scripts/check-local-model.mjs`（`npm run local-model:check` / `:smoke`）与 `config/local-model.env.example`；部署步骤在 `docs/local-model-deploy.md`。
-- 没设置 `JJ_MEMORY_TS_LOCAL_ENDPOINT` 时不发任何网络请求；当前仍 fail-closed，注入 0。
-- TS 测试增至 127 passed（新增 configured/unhealthy 区分测试）。
+- [已被 2.0.0 验收修正取代] 没设置 `JJ_MEMORY_TS_LOCAL_ENDPOINT` 时不发任何网络请求；当前仍 fail-closed，注入 0。
+- [已被 2.0.0 验收修正取代] TS 测试增至 127 passed（新增 configured/unhealthy 区分测试）。
 
 ## 线索 / 联想图谱迁入（2026-12-17）
 
@@ -115,13 +117,13 @@
 - `src/core/clue-graph.ts`：query→clue→memory 的 IDF 线索加权（稀有线索高；高频线索压到 0.1 附近）；`memory_link` 双向展开，最多 2 跳，0.35 / 0.175 递减。
 - search hit 带 `match`（direct / direct+clue / clue / graph）与 clue 字段；线索命中不绕过 status / suppression / expiry / autoSink 过滤。
 - 旧 autoSink 仍不进搜索；线索图 1514/4543/17163（L-H 后；原 4866 中 323 条属于 L-H 条目，随重分类移除）。
-- TS 测试 127 passed。
+- [已被 2.0.0 验收修正取代] TS 测试 127 passed。
 
 ## 补回 /记忆 导出 与 /记忆 唤起 预览（2026-12-18 前）
 
 - `/记忆 导出 [文件名]` 把 `bridge.list_items` 导出为 Markdown 到 `DATA_DIR/exports`，同名不覆盖、拒绝路径分隔符。
 - `/记忆 唤起 <query>` 只读搜索预览；search hit 显示 `match`（direct / direct+clue / clue / graph）与 clue。（2026-12-17 验收修正后 owner_dm 无模型仍可注入。）
-- Python host 测试增至 35 passed（新增 export/awaken 测试）；TS 仍 127 passed。
+- [已被 2.0.0 验收修正取代] Python host 测试增至 35 passed（新增 export/awaken 测试）；TS 仍 127 passed。
 
 ## 路径统一到 D:\jingjingMemory（2026-12-17）
 
@@ -129,7 +131,7 @@
 - 旧库 `D:\jingjingMemory\legacy-archive` 仅只读；`legacy-ledger` 读取映射不变。
 - Python `DATA_DIR` 默认从 `~/.local/share/jingjing-memory` 改为 `D:\jingjingMemory`：`owners.json`、`backup/`、`exports/` 均在根内。
 - 修正隐藏冲突：TS `JJ_MEMORY_DIR` 不再改写 legacy 路径（改用 `JJ_LEGACY_JINGJING_DIR`），避免该 env 被误当旧库路径。
-- TS 测试 127 passed（新增 layout 回归测试）；Python 35 passed。
+- [已被 2.0.0 验收修正取代] TS 测试 127 passed（新增 layout 回归测试）；Python 35 passed。
 
 ## LLM 旧工具 + 注入预算/冷却 + L-H 重分类（2026-12-17 续）
 
@@ -138,7 +140,7 @@
 - 注入预算：`src/core/gate-egress/injection-budget.ts`；每轮 slots 4 / max_chars 420 / 每项 80 字 clip；25 分钟冷却存在 `state.injectionRecency`（重启保留）；`bridge.egress` 现在真的返回 promptBlock（之前漏了），并保持 itemIds 搜索排名顺序。
 - Python 实测：tools/tune_injection_budget.py 200 条真实历史 user 消息；3槽420只均238字，4槽420均321.5字/p95355/满槽100%/top1 100%；采用 4/420。详见 docs/injection-budget-tuning.md。25min 未实测，仅可配置初值。
 - L-H：extractor 设 isMachineSummary←auto_sink；重建后 items 895（全部 candidate、L-B 833/anchored 62）、legacySummaryViews 181、sources61、tombstones1、persona5、eventSeq1093、clue 1514/memory_clue 4543/links17163。旧 state 备份 active/logs/state-before-lh-reclassify-20261217.json；最终 state sha ded93964…511a940。
-- 测试：TS 127 passed；Python host 35 passed；main.py 47 stmts /100% branch coverage；
+- [已被 2.0.0 验收修正取代] 测试：TS 127 passed；Python host 35 passed；main.py 47 stmts /100% branch coverage；
 
 ## 全项目单元覆盖率提升（2026-12-17）
 
@@ -158,9 +160,9 @@
 - `addTombstone` 按 content hash 清退现有条目并走 StorageRegistry cascade purge（clue graph、accessLog、injectionRecency、confirmation queue、snapshots 等）；`forgetItem` 复用该路径；旧 pending confirmation 不会复活已遗忘条目（approve 另加 target 必须 pending_confirm 的防御检查）。
 - `importBackup` 合并当前墓碑/suppression 后过滤被 block 的旧条目，返回 `blockedByTombstone`；旧备份不能撤销删除。
 - `JsonFileStore` 加跨进程 `.lock` 文件锁，每次 transact 在锁内重读盘上最新 state；`read()` 按 mtime/size 刷新。双 bridge 不再丢写。
-- `on_llm_response` 在写 assistant Source 前用上轮 allowedItems + candidateOutput 调 `bridge.egress`；`candidateAllowed=false` 时把 `resp.completion_text` 改写为 safeResponse 再落链；egress 抛错时 fail-closed 写安全文本。
+[已被 2.0.0 验收修正取代] - `on_llm_response` 在写 assistant Source 前用上轮 allowedItems + candidateOutput 调 `bridge.egress`；`candidateAllowed=false` 时把 `resp.completion_text` 改写为 safeResponse 再落链；egress 抛错时 fail-closed 写安全文本。
 - `JsonFileStore.open` 无 layout 时也 `assertWritableStoragePath`，CLI 不能写 legacy-archive；`handle_request` 写入 `_event_message_id`，提案时 message_id 或正文不匹配直接拒绝，旧消息不能再借上轮 Source。
-- 新增 TS 回归 `src/tests/unit/security-regressions.test.ts`（5 条）与 Python 端到端 `tests/test_review_regressions.py`（9 条），另有 egress 异常 fail-closed 回归 1 条。
+[已被 2.0.0 验收修正取代] - 新增 TS 回归 `src/tests/unit/security-regressions.test.ts`（5 条）与 Python 端到端 `tests/test_review_regressions.py`（9 条），另有 egress 异常 fail-closed 回归 1 条。
 - 复核后：TS **132 passed**，Python **45 passed**；Python 源 line **99.53%** / branch 96.13% / combined 98.68%（851 stmts, 4 miss）；TS line **91.97%** / branch 74.83% / funcs 85.56%。`tools/coverage_check.py` 通过。
 - 真实 `D:\jingjingMemory\active\state.json` 未修改（sha256 `ded93964…511a940` 未变）。
 
@@ -184,7 +186,7 @@
 - 自动调度：`handle_request` 的 5 分钟 housekeeping 调 `dreaming_tick`；`JJ_MEMORY_DREAM_INTERVAL_MINUTES` 默认 360（>0 时启用），`JJ_MEMORY_DREAM_CYCLE` 默认 small。上次尝试时刻存于 `state.meta['dreaming:lastAttemptAtUtc']`（重启保持）；同一时刻不会重复，force 可强跑。
 - 无本地模型 / 模型不健康：`skipped_model_unavailable` / `skipped_model_unhealthy`，不发网络请求、不写 meta、不制造记忆。没有请求活动时不会跑（不是独立 cron）。
 - 手动：`/记忆 做梦 [small|large]`；`/记忆 状态` 不变。
-- 测试：新增 `src/tests/unit/dreaming-cycle.test.ts` 5 条（成功、坏 quote、预算超、无模型 no-op、节流/force）；TS **137 passed**，Python **48 passed**。
+- [已被 2.0.0 验收修正取代] 测试：新增 `src/tests/unit/dreaming-cycle.test.ts` 5 条（成功、坏 quote、预算超、无模型 no-op、节流/force）；TS **137 passed**，Python **48 passed**。
 - 覆盖率：Python line **97.04%** / branch 93.20% / combined 96.05%（980 stmts, 29 miss）；TS line **91.48%** / branch 74.49% / funcs 85.27%；`tools/coverage_check.py` 通过。
 
 
@@ -194,7 +196,7 @@
 - 自动 self-recall 抽样按 item id 哈希稳定取 30 条（env 可调）：query=item.content，expected=item.id；产出 Recall@5/10、top1、MRR、mean/p95 latency；结果追加 `evaluation/retrieval-eval.jsonl`，latest 保留每条 case。
 - 支持人工 golden：`evaluation/golden_cases.jsonl`，每行 `{query, expectedItemIds, note}`，分 golden 指标组。
 - 自动调度：`handle_request` 的 5 分钟 housekeeping 检查 `JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS`（默认 24；0 关闭）；到期用 `asyncio.create_task(asyncio.to_thread(...))` 后台跑，不阻塞回复；按 jsonl mtime 节流并进程内防重入。无请求不会跑。
-- 测试：`tests/test_retrieval_eval.py` 2 条（状态不变+golden+趋势、housekeeping 调度节流）；TS 137 passed、Python 50 passed；Python line 96.00%/branch 92.49%/combined95.11%；TS line91.48%/branch74.49%/funcs85.27%；coverage gate 通过。
+- [已被 2.0.0 验收修正取代] 测试：`tests/test_retrieval_eval.py` 2 条（状态不变+golden+趋势、housekeeping 调度节流）；TS 137 passed、Python 50 passed；Python line 96.00%/branch 92.49%/combined95.11%；TS line91.48%/branch74.49%/funcs85.27%；coverage gate 通过。
 - 真实 state 副本 smoke：30 条 self-recall top1=100%、MRR=1.0、mean=151.17ms、p95=179.65ms；state hash 不变。注意 self-recall 是回归基线，不代表真实满意度。
 
 
@@ -210,3 +212,15 @@
 - I：删除 dead `loadPolicyDefaults` + `config/policy.defaults.json`（DEFAULT_POLICY 为唯一源）；删除手维护 sha256 manifest 引用；strip `pytest.ini` / `memorycommit/.gitignore` 的 BOM；修 README 旧 35→实际 53 测试数。
 - J `local-model-client.ts`/`cli.ts`：`JJ_MEMORY_TS_LOCAL_TIMEOUT_MS`，默认 6000ms（3×6s<20s bridge timeout）；Dreaming token estimate 改 CJK 逐字≈1 + 非CJK ceil(len/4)，测试覆盖。
 - 最终测试：TS **142 passed**、Python **53 passed**；Python 源 line 95.98%/branch92.50%/combined95.09%（1046 stmts, 42 miss）；TS line91.37%/branch74.47%/funcs85.59%；`tools/coverage_check.py` 通过。
+
+
+## 2026-12-17 Round-2 harness 验收修正（owner / legacy promotion / precision / sidecar / degraded / spec）
+
+- A：`is_owner` 对任何含 GroupMessage 的 UMO 永远 false；`memory_command` 也按 session_id 拒绝 group。owner 命令/LLM 工具 private-chat only；group handle_request/response 与 opt-in source recording 保持。
+- B：Core `promoteCandidatesToActive` 单事务 candidate→active，skipped reason、注入 clock updatedAtUtc、`promotionAudits`（actor/count/itemIds）；`selectLegacyImportCandidateIds` + `scripts/promote_legacy_candidates.mjs`（--dry-run、路径护栏）。
+- C：long_substring 10/8；CJK distinctive_token 删除；单 4-gram 仅作 indirect anchor；50 条不重复 precision cases（30 benign-unanchored / 10 benign-single-shingle / 10 echo-conservative）覆盖 peanut/stress/English；must-block probes 保留。
+- D：missing/digest-mismatch sidecar 抛 `ColdClueGraphUnavailableError`（path+digest+importBackup JSONL recovery）；hot rename 后清理 >60s 旧 sidecar（exclude current）；live-scale 1500/4000/15000 inline graph test（before 1577976 B → after 1088 B）。
+- E：response egress degraded 同 UMO 10min 一次 warning（内存 map）；_status_text 本地模型 state（未接入（注入照常；候选回复检查=仅确定性规则））；/记忆 唤起 文案只读预览不注入。
+- F：spec Egress 规则按现实改写；adapter owner/fail-closed 文本、README 147、verification superseded 前缀、CHANGELOG superseded 后缀。grep 指定旧词已无未标记的错误断言（32 hits 全为正确新语义或已标 superseded 的历史日志）。
+- 最终：TS **147 passed**（+5），Python **55 passed**（+2）；Python line96.04%/branch92.93%/combined95.24%（1061 stmts, 42 miss）；TS line91.37%/branch74.99%/funcs85.69%；coverage gate pass。
+- live copy verification（.temp/promote_verify，删后）：dry-run selected=895；real promoted=895 skipped=0；active=895 candidate=0 eventSeq=1093；graph 1514 clues /4543 memoryClues /17163 links，reopen hydrated；hot 6270453→2090267 B；sidecar state.json.clue-<digest>.json 3047878 B；owner_dm promptBlock 无 [unconfirmed]；原 state hash 仍 ded93964…511a940。

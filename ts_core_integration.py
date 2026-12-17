@@ -66,6 +66,10 @@ def _load_owners() -> frozenset:
 
 
 def is_owner(event) -> bool:
+    # A UMO is a conversation, not a person. Every group member shares it, so a
+    # GroupMessage UMO must never grant owner commands/tools, even if configured.
+    if "GroupMessage" in (getattr(event, "unified_msg_origin", "") or ""):
+        return False
     return event.unified_msg_origin in _load_owners()
 
 
@@ -91,6 +95,17 @@ USAGE = (
 
 _HOUSEKEEPING_INTERVAL_S = 300.0
 _last_housekeeping: dict = {}
+
+_DEGRADED_WARNING_INTERVAL_S = 600.0
+_last_degraded_warning: dict = {}
+
+
+def _warn_degraded_once(umo: str) -> None:
+    now = time.monotonic()
+    if now - float(_last_degraded_warning.get(umo, 0.0)) < _DEGRADED_WARNING_INTERVAL_S:
+        return
+    _last_degraded_warning[umo] = now
+    _LOG.warning("[记忆账本 TS] 候选回复出口检查降级：仅确定性规则（umo=%s）", umo)
 
 async def _is_roleplay(bridge, umo: str) -> bool:
     fn = getattr(bridge, "is_roleplay", None)
@@ -277,6 +292,8 @@ async def handle_response(plugin, event, resp, sender_of, is_group, is_owner) ->
     if pending and pending.get("itemIds"):
         try:
             check = await asyncio.to_thread(bridge.egress, pending.get("context") or {}, text, pending["itemIds"])
+            if check.get("degraded") is True:
+                _warn_degraded_once(umo)
             if check.get("candidateAllowed") is False or check.get("candidateBlocked") is True:
                 if check.get("passageKey"):
                     passages = getattr(plugin, "_last_block_passage", None)
@@ -326,16 +343,17 @@ def _is_restricted_context(ctx: dict) -> bool:
 
 
 def _status_text(health: dict) -> str:
+    model = "已接入" if bool(health.get("leakCheckerHealthy")) else "未接入（注入照常；候选回复检查=仅确定性规则）"
     return (
         "记忆引擎：TS Core（唯一引擎）\n"
         "来源 %d 条 · 条目 %d 条 · 待确认 %d 条 · 拒绝记录 %d 条\n"
-        "leakCheckerHealthy=%s · 墓碑回放完成=%s"
+        "本地模型=%s · 墓碑回放完成=%s"
         % (
             int(health.get("sourceCount") or 0),
             int(health.get("itemCount") or 0),
             int(health.get("pendingConfirmationCount") or 0),
             int(health.get("rejectionCount") or 0),
-            bool(health.get("leakCheckerHealthy")),
+            model,
             bool(health.get("tombstoneReplayCompleted")),
         )
     )
@@ -466,7 +484,9 @@ def _flush_text(plan: list) -> str:
 
 
 async def memory_command(plugin, arg: str, session_id: str = "") -> str:
-    """处理 /记忆 <子命令>；main 已做 owner 门。"""
+    """处理 /记忆 <子命令>；main 已做 owner 门，group session 这里再拒一次。"""
+    if "GroupMessage" in str(session_id or ""):
+        return OWNER_DENY_TEXT
     bridge = plugin.bridge
     arg = (arg or "").strip()
     if arg == "" or arg == "状态":
@@ -479,7 +499,7 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
         if not rest:
             return "用法：/记忆 搜索 <关键词>"
         hits = await asyncio.to_thread(bridge.search, rest, 5)
-        return (("唤起预览（只读；leakCheckerHealthy=false 时不会注入）\n" if sub == "唤起" else "") + _hits_text(hits))
+        return (("唤起预览（只读预览，不注入）\n" if sub == "唤起" else "") + _hits_text(hits))
     if sub == "待确认":
         entries = [e for e in await asyncio.to_thread(bridge.list_confirmations) if e.get("status") == "pending"]
         if not entries:

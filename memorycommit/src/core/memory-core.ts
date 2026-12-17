@@ -1159,6 +1159,41 @@ export class MemoryCore {
     });
   }
 
+  /** Explicit audited owner batch-confirm: candidate -> active only. */
+  async promoteCandidatesToActive(
+    itemIds: readonly string[],
+    actor = 'owner',
+  ): Promise<{
+    promotedIds: string[];
+    skipped: { itemId: string; reason: string }[];
+    auditId?: string;
+  }> {
+    return this.store.transact((draft) => {
+      const now = this.nowFn();
+      const unique = [...new Set(itemIds)];
+      const promoted: string[] = [];
+      const skipped: { itemId: string; reason: string }[] = [];
+      for (const itemId of unique) {
+        const item = draft.items[itemId];
+        if (item === undefined) {
+          skipped.push({ itemId, reason: 'not_found' });
+          continue;
+        }
+        if (item.status !== 'candidate') {
+          skipped.push({ itemId, reason: `not_candidate:${item.status}` });
+          continue;
+        }
+        draft.items[itemId] = { ...item, status: 'active', updatedAtUtc: now };
+        promoted.push(itemId);
+      }
+      if (promoted.length === 0) return { promotedIds: promoted, skipped };
+      const audits = draft.promotionAudits ?? (draft.promotionAudits = []);
+      const auditId = nextStateId(draft, 'promotion');
+      audits.push({ auditId, timestampUtc: now, actor, count: promoted.length, itemIds: [...promoted] });
+      return { promotedIds: promoted, skipped, auditId };
+    });
+  }
+
   async expireHypotheses(nowUtc?: string): Promise<string[]> {
     return this.store.transact((draft) => archiveExpiredHypotheses(draft.items, nowUtc ?? this.nowFn()));
   }

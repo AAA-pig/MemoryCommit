@@ -166,8 +166,8 @@ export interface LocalModelEndpointOptions {
 
 /**
  * OpenAI-compatible POST /v1/chat/completions client for a locally hosted Qwen.
- * If no endpoint is configured the client is simply unhealthy; all callers are
- * fail-closed (no memory injection) until a local deployment is wired in.
+ * If no endpoint is configured the client is simply unhealthy: candidate-output
+ * checks degrade to deterministic rules, while request-side injection is not gated by it.
  */
 export class QwenLocalModelClient implements LocalModelLeakDetector {
   private readonly endpoint: string | undefined;
