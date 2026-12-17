@@ -33,3 +33,10 @@ tools/drill_out/
 .temp/
 # 工作约定：记的是我们俩的分工和习惯，属私事，不进库、不上远端
 AGENTS.md
+
+# TS engine build/cache
+memorycommit/node_modules/
+memorycommit/dist/
+memorycommit/.npm-cache/
+*.tsbuildinfo
+.test-tmp-*/

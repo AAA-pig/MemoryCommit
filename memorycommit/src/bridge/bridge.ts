@@ -1,0 +1,408 @@
+import type { ConfirmationActor } from '../core/confirm-queue/confirmation-queue.js';
+import type { EgressContext } from '../core/types/ledger-egress.js';
+import type { MemoryCore, RecordSourceInput } from '../core/memory-core.js';
+import { renderPromptMemoryBlock, type EgressPipelineResult } from '../core/gate-egress/egress-pipeline.js';
+import { listPersona } from '../core/persona/persona-manager.js';
+import { resolveStorageLayout } from '../core/storage/layout-resolver.js';
+import { readLegacyLedger } from '../migrate/legacy-ledger.js';
+import path from 'node:path';
+
+export interface BridgeRequest {
+  readonly id?: string | number | null;
+  readonly op: string;
+  readonly args?: Record<string, unknown>;
+}
+
+export interface BridgeErrorBody {
+  readonly code: string;
+  readonly message: string;
+}
+
+export interface BridgeResponse {
+  readonly id: string | number | null;
+  readonly ok: boolean;
+  readonly result?: unknown;
+  readonly error?: BridgeErrorBody;
+}
+
+class BridgeInputError extends Error {
+  public readonly code = 'BAD_REQUEST';
+  constructor(message: string) {
+    super(message);
+    this.name = 'BridgeInputError';
+  }
+}
+
+function asRecord(value: unknown, label: string): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new BridgeInputError(`${label} must be an object.`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function asString(record: Record<string, unknown>, key: string): string {
+  const value = record[key];
+  if (typeof value !== 'string' || value.length === 0) throw new BridgeInputError(`${key} must be a non-empty string.`);
+  return value;
+}
+
+function asStringArray(record: Record<string, unknown>, key: string): string[] {
+  const value = record[key];
+  if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) {
+    throw new BridgeInputError(`${key} must be an array of strings.`);
+  }
+  return value as string[];
+}
+
+function contextFromArgs(args: Record<string, unknown>): EgressContext {
+  const ctx = asRecord(args.context, 'context');
+  const channel = ctx.channelType;
+  if (channel !== 'owner_dm' && channel !== 'group' && channel !== 'channel' && channel !== 'unknown') {
+    throw new BridgeInputError('context.channelType is invalid.');
+  }
+  return {
+    sessionId: String(ctx.sessionId ?? ''),
+    channelType: channel,
+    presentParticipants: asStringArray(ctx, 'presentParticipants'),
+    allowedAudience: asStringArray(ctx, 'allowedAudience'),
+    leakCheckerHealthy: ctx.leakCheckerHealthy === true,
+  };
+}
+
+/**
+ * JSON-friendly command dispatcher used by the stdio bridge CLI. It only calls
+ * MemoryCore public methods, so all gates stay in the TypeScript Core.
+ */
+export class BridgeDispatcher {
+  constructor(
+    private readonly core: MemoryCore,
+    private readonly statePath: string,
+  ) {}
+
+  private async dispatch(op: string, args: Record<string, unknown>): Promise<unknown> {
+    switch (op) {
+      case 'ping':
+        return { pong: true, nowUtc: this.core.nowUtc() };
+
+      case 'health': {
+        const state = this.core.readState();
+        return {
+          ok: true,
+          statePath: this.statePath,
+          leakCheckerHealthy: await this.core.isLeakCheckerHealthy(),
+          leakCheckerConfigured: this.core.isLeakCheckerConfigured(),
+          itemCount: Object.keys(state.items).length,
+          sourceCount: Object.keys(state.sources).length,
+          pendingConfirmationCount: state.confirmationQueue.filter((q) => q.status === 'pending').length,
+          rejectionCount: state.rejections.length,
+          tombstoneReplayCompleted: state.tombstoneReplayCompleted,
+        };
+      }
+
+      case 'record_source':
+        return this.core.recordSource(asRecord(args.source, 'source') as unknown as RecordSourceInput);
+
+      case 'capture_snapshot': {
+        const runId = typeof args.runId === 'string' && args.runId.length > 0
+          ? args.runId
+          : `bridge-run-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+        const cycle = args.cycle === 'small' || args.cycle === 'large' || args.cycle === 'manual'
+          ? args.cycle
+          : 'manual';
+        const snapshot = await this.core.captureSnapshot({ runId, cycle });
+        return {
+          runId: snapshot.runId,
+          cycle: snapshot.cycle,
+          generatedAtUtc: snapshot.generatedAtUtc,
+          snapshotHash: snapshot.snapshotHash,
+          sourceIds: snapshot.sources.map((s) => s.id),
+          itemIds: snapshot.items.map((i) => i.id),
+        };
+      }
+
+      case 'commit_proposal':
+        return { receipt: await this.core.commitProposal(args.proposal) };
+
+      case 'search': {
+        const query = typeof args.query === 'string' ? args.query : '';
+        const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.floor(args.limit) : 10;
+        const hits = this.core.search(query, limit);
+        if (args.touch !== false && hits.length > 0) {
+          await this.core.recordAccess(hits.map((h) => h.item.id), 'search', this.core.nowUtc());
+        }
+        return { hits };
+      }
+
+      case 'working_set':
+        return this.core.getWorkingSet(typeof args.capacity === 'number' ? args.capacity : undefined);
+
+      case 'working_rebalance':
+        return this.core.rebalanceWorkingSet(
+          args.apply === true,
+          typeof args.capacity === 'number' ? args.capacity : undefined,
+        );
+
+      case 'working_capacity':
+        return { capacity: await this.core.setWorkingCapacity(Number(args.capacity ?? 0)) };
+
+      case 'flush_plan':
+        return { plan: this.core.planFlush() };
+
+      case 'flush':
+        return this.core.applyFlush({
+          ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+          ...(args.apply === true ? { apply: true } : {}),
+        });
+
+      case 'auto_sink':
+        return this.core.autoSink(asString(args, 'sessionId'));
+
+      case 'backup_export':
+        return { text: this.core.exportBackup() };
+
+      case 'backup_import':
+        return this.core.importBackup(asString(args, 'text'));
+
+      case 'get_source': {
+        const sourceId = asString(args, 'sourceId');
+        return { source: this.core.readState().sources[sourceId] ?? null };
+      }
+
+      case 'list_sources': {
+        const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+        const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.floor(args.limit) : 8;
+        const sources = Object.values(this.core.readState().sources)
+          .filter((s) => (query ? s.rawText.toLowerCase().includes(query) : true))
+          .sort((a, b) => b.recordedAtUtc.localeCompare(a.recordedAtUtc))
+          .slice(0, limit);
+        return { sources };
+      }
+
+      case 'persona_list':
+        return { entries: listPersona(this.core.readState().personaEntries) };
+
+      case 'persona_apply': {
+        const request = asRecord(args.request, 'request') as unknown as Parameters<MemoryCore['applyPersonaChange']>[0];
+        return this.core.applyPersonaChange(request);
+      }
+
+      case 'persona_seed': {
+        if (!Array.isArray(args.seed)) throw new BridgeInputError('seed must be an array.');
+        return { entries: await this.core.seedPersonaCore(args.seed as Parameters<MemoryCore['seedPersonaCore']>[0]) };
+      }
+
+      case 'list_items':
+        return { items: Object.values(this.core.readState().items) };
+
+      case 'list_confirmations':
+        return { entries: this.core.listConfirmationQueue() };
+
+      case 'get_confirmation_view': {
+        const queueId = asString(args, 'queueId');
+        return { view: this.core.getConfirmationView(queueId) ?? null };
+      }
+
+      case 'approve_confirmation': {
+        const queueId = asString(args, 'queueId');
+        const actor = asRecord(args.actor, 'actor') as unknown as ConfirmationActor;
+        return this.core.approveConfirmation(queueId, actor);
+      }
+
+      case 'reject_confirmation': {
+        const queueId = asString(args, 'queueId');
+        const actor = asRecord(args.actor, 'actor') as unknown as ConfirmationActor;
+        return this.core.rejectConfirmation(queueId, actor, typeof args.note === 'string' ? args.note : undefined);
+      }
+
+      case 'expire_confirmations':
+        return { expiredQueueIds: await this.core.expirePendingConfirmations(
+          typeof args.nowUtc === 'string' ? args.nowUtc : undefined,
+        ) };
+
+      case 'expire_hypotheses':
+        return { expiredItemIds: await this.core.expireHypotheses(
+          typeof args.nowUtc === 'string' ? args.nowUtc : undefined,
+        ) };
+
+      case 'dreaming_tick':
+        return this.core.dreamingTick({
+          ...(typeof args.intervalMinutes === 'number' ? { intervalMinutes: args.intervalMinutes } : {}),
+          ...(args.force === true ? { force: true } : {}),
+          ...(args.cycle === 'large' ? { cycle: 'large' as const } : {}),
+          ...(typeof args.maxItems === 'number' ? { maxItems: args.maxItems } : {}),
+          ...(typeof args.runId === 'string' ? { runId: args.runId } : {}),
+        });
+
+      case 'get_roleplay':
+        return { active: this.core.isRoleplayActive(asString(args, 'sessionId')) };
+
+      case 'set_roleplay':
+        return this.core.setRoleplayActive(asString(args, 'sessionId'), args.active === true);
+
+      case 'approve_confirmations': {
+        const queueIds = asStringArray(args, 'queueIds');
+        const actor = asRecord(args.actor, 'actor') as unknown as ConfirmationActor;
+        return { results: await this.core.approveConfirmations(queueIds, actor) };
+      }
+
+      case 'request_false_positive_review':
+        return this.core.requestFalsePositiveReview(
+          asString(args, 'passageKey'),
+          typeof args.note === 'string' ? args.note : '',
+        );
+
+      case 'list_leak_blocks': {
+        const state = this.core.readState();
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.min(20, Math.max(1, Math.floor(args.limit)))
+          : 10;
+        return {
+          blocks: state.leakBlockLog.slice(-limit).reverse().map((entry) => ({
+            logId: entry.logId,
+            timestampUtc: entry.timestampUtc,
+            passageKey: entry.passageKey,
+            action: entry.action,
+            rule: entry.rule,
+            reason: entry.reason,
+            itemIds: entry.itemIds,
+            count: state.leakBlockCounts[entry.passageKey] ?? 0,
+          })),
+        };
+      }
+
+      case 'legacy_search': {
+        const query = asString(args, 'query').trim();
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.min(20, Math.max(1, Math.floor(args.limit)))
+          : 5;
+        const layout = resolveStorageLayout();
+        const extract = readLegacyLedger(path.join(layout.legacyArchivePaths.jingjingMemory, 'ledger.db'), { layout });
+        const needle = query.toLowerCase();
+        const matches = extract.records.filter(
+          (r) => r.content.toLowerCase().includes(needle) || r.legacyId.toLowerCase().includes(needle),
+        );
+        return {
+          query,
+          total: matches.length,
+          records: matches.slice(0, limit).map((r) => ({
+            legacyId: r.legacyId,
+            legacyTable: r.legacyTable,
+            content: r.content,
+            ...(r.createdAtUtc !== undefined ? { createdAtUtc: r.createdAtUtc } : {}),
+            ...(r.topicSlot !== undefined ? { topicSlot: r.topicSlot } : {}),
+            ...(r.denial === true ? { denial: true } : {}),
+          })),
+          readOnly: true,
+        };
+      }
+
+      case 'suppress_topic':
+        return this.core.suppressTopic({
+          topicSlot: asString(args, 'topicSlot'),
+          ...(typeof args.subject === 'string' ? { subject: args.subject } : {}),
+        });
+
+      case 'forget_item':
+        return this.core.forgetItem(asString(args, 'itemId'), typeof args.reason === 'string' ? args.reason : '');
+
+      case 'deny_item':
+        return this.core.denyItem(asString(args, 'itemId'), typeof args.why === 'string' ? args.why : '');
+
+      case 'add_tombstone':
+        return this.core.addTombstone({
+          content: asString(args, 'content'),
+          ...(typeof args.subject === 'string' ? { subject: args.subject } : {}),
+          ...(typeof args.topicSlot === 'string' ? { topicSlot: args.topicSlot } : {}),
+        });
+
+      case 'lift_suppression':
+        return { lifted: await this.core.liftSuppression(asString(args, 'suppressionId')) };
+
+      case 'list_suppressions':
+        return { suppressions: this.core.listSuppressionAuditView() };
+
+      case 'get_rejections': {
+        const all = this.core.getRejectionLog();
+        const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.floor(args.limit) : 50;
+        return { entries: all.slice(-limit) };
+      }
+
+      case 'commit_log':
+        return this.core.getCommitLog(typeof args.limit === 'number' ? args.limit : undefined);
+
+      case 'access_summary':
+        return { entries: this.core.getAccessSummary(typeof args.limit === 'number' ? args.limit : undefined) };
+
+      case 'self_check':
+        return this.core.selfCheck();
+
+      case 'egress': {
+        const context = contextFromArgs(args);
+        const state = this.core.readState();
+        let items = Object.values(state.items);
+        if (Array.isArray(args.itemIds)) {
+          // Keep the caller's ranking order: budget/slots must pick the top search hits,
+          // not whatever order the state object happens to have.
+          const byId = new Map(Object.values(state.items).map((item) => [item.id, item]));
+          const seen = new Set<string>();
+          const ordered = [];
+          for (const value of args.itemIds) {
+            if (typeof value !== 'string' || seen.has(value)) continue;
+            const item = byId.get(value);
+            if (item === undefined) continue;
+            seen.add(value);
+            ordered.push(item);
+          }
+          items = ordered;
+        }
+        const candidateOutput = typeof args.candidateOutput === 'string' ? args.candidateOutput : undefined;
+        const result: EgressPipelineResult = await this.core.runEgress({
+          items,
+          context,
+          ...(candidateOutput !== undefined ? { candidateOutput } : {}),
+        });
+        let finalResult = result;
+        let injectionBudget: unknown;
+        if (typeof args.maxChars === 'number' || typeof args.slots === 'number' || typeof args.cooldownMinutes === 'number') {
+          const budgeted = await this.core.applyInjectionBudget(result, {
+            ...(typeof args.slots === 'number' ? { slots: args.slots } : {}),
+            ...(typeof args.maxChars === 'number' ? { maxChars: args.maxChars } : {}),
+            ...(typeof args.cooldownMinutes === 'number' ? { cooldownMinutes: args.cooldownMinutes } : {}),
+          }, args.recordInjection !== false);
+          finalResult = budgeted.result;
+          injectionBudget = budgeted.stats;
+        }
+        return {
+          ...finalResult,
+          promptBlock: renderPromptMemoryBlock(finalResult),
+          ...(injectionBudget !== undefined ? { injectionBudget } : {}),
+        };
+      }
+
+      default:
+        throw new BridgeInputError(`Unknown bridge op: ${op}`);
+    }
+  }
+
+  async handle(request: unknown): Promise<BridgeResponse> {
+    const rawId = typeof request === 'object' && request !== null
+      ? (request as { id?: unknown }).id
+      : undefined;
+    const id = typeof rawId === 'string' || typeof rawId === 'number' ? rawId : null;
+    try {
+      const record = asRecord(request, 'request');
+      const op = asString(record, 'op');
+      const args = record.args === undefined ? {} : asRecord(record.args, 'args');
+      return { id, ok: true, result: await this.dispatch(op, args) };
+    } catch (error) {
+      return {
+        id,
+        ok: false,
+        error: {
+          code: typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : 'BRIDGE_ERROR',
+          message: error instanceof Error ? error.message : String(error),
+        },
+      };
+    }
+  }
+}
