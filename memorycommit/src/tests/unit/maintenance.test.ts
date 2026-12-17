@@ -155,6 +155,18 @@ test('flush: retention index, pressure formula, one step only, pinned and auto-s
   assert.equal(planFlush([sink], 100000).length, 0);
 });
 
+test('flushPressure: missing or non-finite access seq means zero pressure and is not a flush candidate', () => {
+  assert.equal(flushPressure(10, undefined, 1), 0);
+  assert.equal(flushPressure(10, Number.NaN, 1), 0);
+  assert.equal(flushPressure(10, Number.POSITIVE_INFINITY, 1), 0);
+  const neverAccessed = item({ id: 'never-accessed' });
+  const nanCreated = item({ id: 'nan-created', createdSeq: Number.NaN });
+  const atZero = item({ id: 'last-access-zero', lastAccessSeq: 0 });
+  const plan = planFlush([neverAccessed, nanCreated, atZero], 10);
+  assert.deepEqual(plan.map((x) => x.itemId), ['last-access-zero']);
+  assert.equal(Number.isFinite(plan[0]?.pressure), true);
+});
+
 test('auto-sink: builds deterministic summary from new session sources, then updates cursor', async () => {
   const core = makeCore();
   const a = await addSource(core, { rawText: '我最近在学做苹果派。', sessionId: 'sess-a' });

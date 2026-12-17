@@ -99,6 +99,7 @@ export interface PromotionAuditEntry {
   readonly timestampUtc: string;
   readonly actor: string;
   readonly count: number;
+  readonly pinned: number;
   readonly itemIds: readonly string[];
 }
 

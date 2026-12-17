@@ -1163,11 +1163,14 @@ export class MemoryCore {
   async promoteCandidatesToActive(
     itemIds: readonly string[],
     actor = 'owner',
+    options: { readonly pin?: boolean } = {},
   ): Promise<{
     promotedIds: string[];
     skipped: { itemId: string; reason: string }[];
     auditId?: string;
+    pinned: number;
   }> {
+    const pin = options.pin === true;
     return this.store.transact((draft) => {
       const now = this.nowFn();
       const unique = [...new Set(itemIds)];
@@ -1183,14 +1186,20 @@ export class MemoryCore {
           skipped.push({ itemId, reason: `not_candidate:${item.status}` });
           continue;
         }
-        draft.items[itemId] = { ...item, status: 'active', updatedAtUtc: now };
+        draft.items[itemId] = {
+          ...item,
+          status: 'active',
+          updatedAtUtc: now,
+          ...(pin ? { corePinned: true } : {}),
+        };
         promoted.push(itemId);
       }
-      if (promoted.length === 0) return { promotedIds: promoted, skipped };
+      const pinned = pin ? promoted.length : 0;
+      if (promoted.length === 0) return { promotedIds: promoted, skipped, pinned };
       const audits = draft.promotionAudits ?? (draft.promotionAudits = []);
       const auditId = nextStateId(draft, 'promotion');
-      audits.push({ auditId, timestampUtc: now, actor, count: promoted.length, itemIds: [...promoted] });
-      return { promotedIds: promoted, skipped, auditId };
+      audits.push({ auditId, timestampUtc: now, actor, count: promoted.length, pinned, itemIds: [...promoted] });
+      return { promotedIds: promoted, skipped, auditId, pinned };
     });
   }
 

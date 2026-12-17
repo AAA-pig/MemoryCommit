@@ -56,6 +56,16 @@ const INDIRECT_REFERENCE_RULES: readonly { readonly id: string; readonly pattern
   { id: 'indirect.told_you', pattern: /(?:跟|和)你(?:说|提)过(?:的)?(?:那|这)/ },
 ];
 
+const CHINESE_STOPWORDS = ['用户', '我们', '你们', '他们', '这个', '那个', '知道', '因为', '所以', '就是', '自己', '时候', '没有', '一个', '不是'];
+const ENGLISH_STOPWORDS = new Set([
+  'user', 'this', 'that', 'with', 'have', 'has', 'been', 'were', 'they', 'them', 'from',
+  'when', 'what', 'your', 'would', 'could', 'about', 'there', 'their',
+]);
+
+function stripEnglishStopwords(text: string): string {
+  return text.replace(/[A-Za-z][A-Za-z0-9_-]+/g, (word) => (ENGLISH_STOPWORDS.has(word.toLowerCase()) ? ' ' : word));
+}
+
 function denseNormalize(text: string): string {
   return text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
 }
@@ -75,13 +85,13 @@ export function deterministicLeakScan(
   candidateOutput: string,
 ): LeakFinding[] {
   const findings: LeakFinding[] = [];
-  const candidate = denseNormalize(candidateOutput);
+  const candidate = denseNormalize(stripEnglishStopwords(candidateOutput));
   if (!candidate || items.length === 0) return findings;
   let anchored = false;
   const candidateGrams = ngrams(candidate, 4);
 
   for (const item of items) {
-    const normalized = denseNormalize(item.content);
+    const normalized = denseNormalize(stripEnglishStopwords(item.content));
     if (!normalized) continue;
 
     if (normalized.length >= 2 && candidate.includes(normalized)) {
@@ -93,6 +103,24 @@ export function deterministicLeakScan(
       });
       continue;
     }
+
+    const tokens = (item.content.normalize('NFKC').match(/[A-Za-z][A-Za-z0-9_-]{3,}/g) ?? [])
+      .map((t) => t.toLowerCase())
+      .filter((t) => !ENGLISH_STOPWORDS.has(t) && !CHINESE_STOPWORDS.includes(t));
+    let tokenHit = false;
+    for (const token of tokens) {
+      if (token.length >= 4 && candidate.includes(denseNormalize(token))) {
+        anchored = true;
+        tokenHit = true;
+        findings.push({
+          itemId: item.itemId,
+          rule: 'literal.distinctive_token',
+          detail: 'Candidate repeats a distinctive term from the restricted item.',
+        });
+        break;
+      }
+    }
+    if (tokenHit) continue;
 
     let longHit = false;
     for (const n of [10, 8]) {
@@ -128,20 +156,6 @@ export function deterministicLeakScan(
       }
     }
 
-    const tokens = (item.content.normalize('NFKC').match(/[A-Za-z][A-Za-z0-9_-]{3,}/g) ?? [])
-      .map((t) => t.toLowerCase())
-      .filter((t) => !['用户', '我们', '你们', '他们', '这个', '那个', '知道', '因为', '所以', '就是', '自己', '时候', '没有', '一个', '不是'].includes(t));
-    for (const token of tokens) {
-      if (token.length >= 4 && candidate.includes(denseNormalize(token))) {
-        anchored = true;
-        findings.push({
-          itemId: item.itemId,
-          rule: 'literal.distinctive_token',
-          detail: 'Candidate repeats a distinctive term from the restricted item.',
-        });
-        break;
-      }
-    }
   }
 
   // Generic reference phrases are not evidence of a leak by themselves; they

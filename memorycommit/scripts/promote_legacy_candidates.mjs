@@ -34,8 +34,8 @@ async function main() {
     console.log('dry-run: no changes');
     return;
   }
-  const result = await core.promoteCandidatesToActive(selected, 'owner-cli-batch-confirm');
-  console.log('promoted=' + result.promotedIds.length + ' skipped=' + result.skipped.length);
+  const result = await core.promoteCandidatesToActive(selected, 'owner-cli-batch-confirm', { pin: true });
+  console.log('promoted=' + result.promotedIds.length + ' pinned=' + result.pinned + ' skipped=' + result.skipped.length);
 }
 
 const entry = process.argv[1];

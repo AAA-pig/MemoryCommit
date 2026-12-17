@@ -19,8 +19,11 @@ export function retentionIndex(importance: number, clueCount: number, accessCoun
   return imp * clueTerm * accessTerm;
 }
 
-export function flushPressure(eventSeq: number, lastAccessSeq: number, retention: number): number {
-  const delta = Math.max(0, Math.trunc(eventSeq) - Math.trunc(lastAccessSeq));
+export function flushPressure(eventSeq: number, lastAccessSeq: number | undefined, retention: number): number {
+  const last = typeof lastAccessSeq === 'number' && Number.isFinite(lastAccessSeq)
+    ? Math.trunc(lastAccessSeq)
+    : Math.trunc(eventSeq);
+  const delta = Math.max(0, Math.trunc(eventSeq) - last);
   if (delta === 0) return 0;
   return delta / Math.max(1e-6, retention * FLUSH_K);
 }
@@ -37,8 +40,7 @@ export function planFlush(items: readonly MemoryItem[], eventSeq: number): Flush
     if (item.autoSink === true) continue;
     if (item.corePinned) continue;
     if (!(item.status === 'active' || item.status === 'candidate' || item.status === 'contested')) continue;
-    const createdSeq = item.createdSeq ?? 0;
-    const lastAccessSeq = item.lastAccessSeq ?? createdSeq;
+    const lastAccessSeq = item.lastAccessSeq ?? item.createdSeq;
     const importance = item.importanceHint ?? 0.5;
     const clueCount = item.supportingSourceIds.length;
     const accessCount = item.accessCount ?? 0;
@@ -50,7 +52,7 @@ export function planFlush(items: readonly MemoryItem[], eventSeq: number): Flush
       itemId: item.id,
       action: workingTier === 1 ? 'demote' : 'archive',
       workingTier,
-      flushAmount: Math.max(0, eventSeq - lastAccessSeq),
+      flushAmount: Math.max(0, eventSeq - (lastAccessSeq ?? eventSeq)),
       retention: Math.round(retention * 1000) / 1000,
       pressure: Math.round(rawPressure * 1000) / 1000,
       contentPreview: item.content.slice(0, 60),

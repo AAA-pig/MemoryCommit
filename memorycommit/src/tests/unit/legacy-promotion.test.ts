@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { makeTombstoneFromContent, openMemoryCore, selectLegacyImportCandidateIds } from '../../index.js';
 import type { MemoryItem } from '../../index.js';
+import { addSource, commitOnSnapshot, makeCore, seedTwoDayFact, spanOf } from '../helpers.js';
 
 function item(id: string, status: 'candidate' | 'active', sourceIds: string[]): MemoryItem {
   return {
@@ -11,6 +12,7 @@ function item(id: string, status: 'candidate' | 'active', sourceIds: string[]): 
     content: 'legacy candidate ' + id, disclosure: 'D1', evidenceSpans: [],
     supportingSourceIds: sourceIds, distinctDayCount: sourceIds.length ? 1 : 0,
     corePinned: false, createdAtUtc: '2026-12-01T00:00:00.000Z', updatedAtUtc: '2026-12-01T00:00:00.000Z',
+    createdSeq: 1, lastAccessSeq: 1, importanceHint: 0.5,
   };
 }
 
@@ -46,7 +48,12 @@ test('legacy promotion: explicit audited candidate→active skips live-source ca
     assert.equal(Object.values(after.items).filter((i) => i.status === 'active').length, 4);
     assert.equal(Object.values(after.items).filter((i) => i.status === 'candidate').length, 1);
     assert.equal(after.items['live-candidate']?.status, 'candidate');
-    for (const id of selected) assert.equal(after.items[id]?.updatedAtUtc, NOW);
+    for (const id of selected) {
+      assert.equal(after.items[id]?.updatedAtUtc, NOW);
+      assert.equal(after.items[id]?.corePinned, false);
+    }
+    assert.equal(result.pinned, 0);
+    assert.equal(after.promotionAudits?.[0]?.pinned, 0);
     assert.deepEqual(after.tombstones, before.tombstones);
     assert.deepEqual(after.confirmationQueue, before.confirmationQueue);
     assert.deepEqual(after.legacyClueGraph, before.legacyClueGraph);
@@ -59,4 +66,61 @@ test('legacy promotion: explicit audited candidate→active skips live-source ca
     assert.equal(reopened.readState().promotionAudits?.[0]?.count, 3);
     assert.equal(reopened.readState().tombstones.length, 1);
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('legacy promotion: pin true pins promoted candidates, records count, and planFlush excludes them', async () => {
+  const dir = await mkdtemp(join(process.cwd(), '.test-tmp-'));
+  try {
+    const statePath = join(dir, 'state.json');
+    const core = await openMemoryCore(statePath, { nowUtc: () => '2026-12-17T12:00:00.000Z' });
+    await core.recordSource({ id: 'legacy-src', sessionId: 's', speaker: 'user', rawText: 'legacy source', provenance: 'legacy_import' });
+    await core.store.transact((draft) => {
+      for (const id of ['legacy-1', 'legacy-2', 'legacy-3']) draft.items[id] = item(id, 'candidate', ['legacy-src']);
+      draft.items['keep-pinned'] = { ...item('keep-pinned', 'active', ['legacy-src']), corePinned: true };
+      draft.items['flush-control'] = item('flush-control', 'active', ['legacy-src']);
+      draft.eventSeq = 100000;
+    });
+    const selected = selectLegacyImportCandidateIds(core.readState()).sort();
+    assert.deepEqual(selected, ['legacy-1', 'legacy-2', 'legacy-3']);
+    const result = await core.promoteCandidatesToActive([...selected, 'keep-pinned'], 'owner-pin', { pin: true });
+    assert.equal(result.pinned, 3);
+    assert.equal(result.skipped.find((x) => x.itemId === 'keep-pinned')?.reason, 'not_candidate:active');
+    const after = core.readState();
+    for (const id of selected) assert.equal(after.items[id]?.corePinned, true);
+    assert.equal(after.items['keep-pinned']?.corePinned, true);
+    assert.equal(after.items['flush-control']?.corePinned, false);
+    assert.equal(after.promotionAudits?.at(-1)?.pinned, 3);
+    assert.deepEqual(core.planFlush().map((x) => x.itemId), ['flush-control']);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('corePinned does not block a later commitProposal', async () => {
+  const core = makeCore();
+  const seeded = await seedTwoDayFact(core);
+  const pinnedId = seeded.receipt.itemId as string;
+  await core.store.transact((draft) => { draft.items[pinnedId] = { ...draft.items[pinnedId]!, corePinned: true }; });
+  assert.equal(core.readState().items[pinnedId]?.corePinned, true);
+  const extra = await addSource(core, {
+    rawText: 'I also like apple pie.', validTimeUtc: '2026-12-03T10:00:00.000Z', recordedAtUtc: '2026-12-03T10:00:00.000Z',
+  });
+  const snapshot = await core.captureSnapshot({ runId: 'pinned-commit-proposal', cycle: 'manual' });
+  const receipt = await commitOnSnapshot(core, snapshot, [spanOf(extra)], {
+    content: 'user likes apple pie', topicSlot: 'preference.dessert',
+  });
+  assert.equal(receipt.accepted, true);
+  assert.ok(receipt.itemId);
+  assert.notEqual(receipt.itemId, pinnedId);
+  assert.equal(core.readState().items[pinnedId]?.corePinned, true);
+});
+
+test('corePinned does not block forgetItem; the pinned item still produces a tombstone', async () => {
+  const core = makeCore();
+  const seeded = await seedTwoDayFact(core);
+  const pinnedId = seeded.receipt.itemId as string;
+  await core.store.transact((draft) => { draft.items[pinnedId] = { ...draft.items[pinnedId]!, corePinned: true }; });
+  const result = await core.forgetItem(pinnedId, 'forget pinned');
+  const state = core.readState();
+  assert.equal(state.items[pinnedId], undefined);
+  assert.ok(state.tombstones.some((t) => t.tombstoneId === result.tombstoneId));
+  assert.equal(core.selfCheck().ok, true);
 });

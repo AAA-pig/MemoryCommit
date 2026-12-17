@@ -10,10 +10,10 @@
 |---|---|
 | `cd memorycommit; npm run typecheck` | 通过 |
 | `npm run build` | 通过（`dist/bridge/cli.js` 已重建） |
-| `npm test` | **147 passed / 0 failed** |
+| `npm test` | **152 passed / 0 failed** |
 | 全量 Python `pytest -q` | **55 passed** |
 | Python 源码覆盖率（main + bridge + integration） | **96.04% 行** / 92.93% branch / 95.24% combined（1061 stmts, 42 miss） |
-| TS 源码覆盖率（dist JS，排除 tests/scripts） | **91.37% 行** / 74.99% branch / 85.69% funcs |
+| TS 源码覆盖率（dist JS，排除 tests/scripts） | **91.28% 行** / 75.39% branch / 85.57% funcs |
 | main.py 门禁 | **100%**：47 stmts / 0 branch / Miss 0 |
 | `python tools/coverage_check.py` | 全部门禁通过（Python ≥90 行 + main 100% + TS ≥90 行） |
 | `git diff --check` | 通过 |
@@ -104,8 +104,6 @@
 
 ## 本地模型部署接口（不实际部署）
 
-> [已被 2.0.0 验收修正取代]
-
 - [已被 2.0.0 验收修正取代] `health` 新增 `leakCheckerConfigured`：区分未接与接了不健康；`leakCheckerHealthy` 仍是唯一注射开关。
 - 新增 `scripts/check-local-model.mjs`（`npm run local-model:check` / `:smoke`）与 `config/local-model.env.example`；部署步骤在 `docs/local-model-deploy.md`。
 - [已被 2.0.0 验收修正取代] 没设置 `JJ_MEMORY_TS_LOCAL_ENDPOINT` 时不发任何网络请求；当前仍 fail-closed，注入 0。
@@ -160,9 +158,9 @@
 - `addTombstone` 按 content hash 清退现有条目并走 StorageRegistry cascade purge（clue graph、accessLog、injectionRecency、confirmation queue、snapshots 等）；`forgetItem` 复用该路径；旧 pending confirmation 不会复活已遗忘条目（approve 另加 target 必须 pending_confirm 的防御检查）。
 - `importBackup` 合并当前墓碑/suppression 后过滤被 block 的旧条目，返回 `blockedByTombstone`；旧备份不能撤销删除。
 - `JsonFileStore` 加跨进程 `.lock` 文件锁，每次 transact 在锁内重读盘上最新 state；`read()` 按 mtime/size 刷新。双 bridge 不再丢写。
-[已被 2.0.0 验收修正取代] - `on_llm_response` 在写 assistant Source 前用上轮 allowedItems + candidateOutput 调 `bridge.egress`；`candidateAllowed=false` 时把 `resp.completion_text` 改写为 safeResponse 再落链；egress 抛错时 fail-closed 写安全文本。
+- [已被 2.0.0 验收修正取代] - `on_llm_response` 在写 assistant Source 前用上轮 allowedItems + candidateOutput 调 `bridge.egress`；`candidateAllowed=false` 时把 `resp.completion_text` 改写为 safeResponse 再落链；egress 抛错时 fail-closed 写安全文本。
 - `JsonFileStore.open` 无 layout 时也 `assertWritableStoragePath`，CLI 不能写 legacy-archive；`handle_request` 写入 `_event_message_id`，提案时 message_id 或正文不匹配直接拒绝，旧消息不能再借上轮 Source。
-[已被 2.0.0 验收修正取代] - 新增 TS 回归 `src/tests/unit/security-regressions.test.ts`（5 条）与 Python 端到端 `tests/test_review_regressions.py`（9 条），另有 egress 异常 fail-closed 回归 1 条。
+- [已被 2.0.0 验收修正取代] - 新增 TS 回归 `src/tests/unit/security-regressions.test.ts`（5 条）与 Python 端到端 `tests/test_review_regressions.py`（9 条），另有 egress 异常 fail-closed 回归 1 条。
 - 复核后：TS **132 passed**，Python **45 passed**；Python 源 line **99.53%** / branch 96.13% / combined 98.68%（851 stmts, 4 miss）；TS line **91.97%** / branch 74.83% / funcs 85.56%。`tools/coverage_check.py` 通过。
 - 真实 `D:\jingjingMemory\active\state.json` 未修改（sha256 `ded93964…511a940` 未变）。
 
@@ -224,3 +222,14 @@
 - F：spec Egress 规则按现实改写；adapter owner/fail-closed 文本、README 147、verification superseded 前缀、CHANGELOG superseded 后缀。grep 指定旧词已无未标记的错误断言（32 hits 全为正确新语义或已标 superseded 的历史日志）。
 - 最终：TS **147 passed**（+5），Python **55 passed**（+2）；Python line96.04%/branch92.93%/combined95.24%（1061 stmts, 42 miss）；TS line91.37%/branch74.99%/funcs85.69%；coverage gate pass。
 - live copy verification（.temp/promote_verify，删后）：dry-run selected=895；real promoted=895 skipped=0；active=895 candidate=0 eventSeq=1093；graph 1514 clues /4543 memoryClues /17163 links，reopen hydrated；hot 6270453→2090267 B；sidecar state.json.clue-<digest>.json 3047878 B；owner_dm promptBlock 无 [unconfirmed]；原 state hash 仍 ded93964…511a940。
+
+
+## 2026-12-17 Round-3 harness 验收修正（promotion pin / precision / English token / flush guard / hot-scale）
+
+- A：`promoteCandidatesToActive(..., { pin: true })` 给 promoted items 置 `corePinned=true`，`promotionAudits[].pinned` 记录数；CLI 打印 pinned=；默认（pin omitted）corePinned 不变；128 pre-pinned live 项仍 corePinned；commitProposal / forgetItem 不受 corePinned 阻挡。
+- B：50-case 测试改名并改为 10 条真实 single-shingle（严重过敏×5、花生严重×5），每条恰好 1 个 4-gram + 恰好 1 个 indirect.*；stress/English negative 和 must-block 保持。
+- C：ENGLISH_STOPWORDS 19 条（保留中文 entries），literal 匹配前 strip 英文 stopword；distinctive_token 在 long/ngram 前判定，所以英文 positives 归 literal.distinctive_token；`the user interface changed` → []。
+- D：`flushPressure` 把 undefined/non-finite lastAccessSeq 归为 eventSeq → pressure=0；`planFlush` 不再把缺失 createdSeq 默认 0；lastAccessSeq:0 且 eventSeq:10 仍进入 plan。
+- E：live-scale test 加 900 hot items + 60 sources + 300KB migrationReports；before 3212309 B → after 1914299 B，ratio .5959（40–60%，≈2MB）；verification 标记错位和 orphan blockquote 修复；`.temp/promote_verify_report.mjs` 及本轮 live-copy 删除。
+- 最终：TS **152 passed**，Python **55 passed**；Python line96.04%/branch92.93%/combined95.24%；TS line91.28%/branch75.39%/funcs85.57%；coverage gate pass。
+- live-copy（已删）：before active0 / candidate895 / pinned128 / planFlush596 / maxPressure193.212 / eventSeq1093；dry-run selected895；promoted895 pinned895 skipped0；after active895 / candidate0 / pinned895 / planFlush0 / audit.pinned895；128/128 pre-pinned 仍 corePinned；forgetItem 命中 promoted legacy item m9，tomb_000001 新增（tombstones1→2）；原 state hash ded93964…511a940 未变。before planFlush 596 而非题述601：D guard 使 5 个 lastAccessSeq/createdSeq 双缺 candidate（非 pinned）不再进入 plan。

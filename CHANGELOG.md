@@ -10,6 +10,15 @@
 - Dreaming 自动周期调度：MemoryCore.runDreamingCycle 冻结快照→严格 JSON 模型→既有 commitProposal；DreamingCycleGuard 预算、quote 校验、无模型 no-op；state.meta 持久节流；/记忆 做梦 手动入口。
 - 长期检索质量评测 retrieval_eval.py：只读 state copy、self-recall + golden cases、JSONL 趋势；handle_request housekeeping 默认每 24h 后台跑，不阻塞回复。
 
+## 2.0.0 Round-3 验收修正 — 2026-12-17
+
+- Legacy promotion pins: promoteCandidatesToActive(..., {pin:true}) sets corePinned, records promotionAudits[].pinned; CLI passes pin:true; commitProposal/forgetItem remain available on pinned items; live-copy verified 895 promoted+pinned, 128 prior pinned retained, planFlush 0.
+- Precision: 50-case test renamed, 10 realistic single-shingle replies (严重过敏 / 花生严重) with exactly one 4-gram and one indirect.* rule.
+- English distinctive_token: 19-word English stopword list, stopword stripping before literal matching, token rule precedence; three required probes pass.
+- Flush NaN guard: non-finite lastAccessSeq maps to eventSeq (pressure 0); missing createdSeq no longer defaults to 0.
+- Live-scale hot data: 900 items/60 sources/300KB migrationReports; 3212309→1914299 B, ratio .5959; verification list formatting fixed; Round-2 temp report removed.
+- Tests: TS 152 passed, Python 55 passed; coverage gate pass (Python 96.04% line, TS 91.28% line).
+
 ## 2.0.0 Round-2 验收修正 — 2026-12-17
 
 - Owner identity: GroupMessage UMO is never owner (even if listed in owners.json/JJ_MEMORY_OWNERS); owner commands and LLM tools are private-chat only; group egress still runs.

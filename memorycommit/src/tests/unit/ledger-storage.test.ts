@@ -321,16 +321,42 @@ test('Cold clue graph cleanup: old sidecars survive 60s grace, current always re
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('JsonFileStore live scale: 1500 clues / 4000 memoryClues / 15000 links split on addSource and hydrate deepEqual', async () => {
+test('JsonFileStore live scale: 900 hot items + 60 sources + 300KB migrationReports and clue graph split on addSource hydrate deepEqual', async () => {
   const dir = await mkdtemp(join(process.cwd(), '.test-tmp-'));
   try {
     const file = join(dir, 'state.json');
     const state = createEmptyCoreState('scale-salt');
+    const at = '2026-12-01T00:00:00.000Z';
+    state.eventSeq = 123456;
+    for (let i = 0; i < 60; i += 1) {
+      const sid = 'hot-src-' + i;
+      state.sources[sid] = { id: sid, sessionId: 'scale', speaker: 'user', audience: ['owner'],
+        rawText: 'hot source text ' + i + '.', frame: 'literal', isRoleplaySegment: false,
+        validTimeUtc: at, timeQuality: 'exact', recordedAtUtc: at, provenance: 'live' };
+    }
+    for (let i = 0; i < 900; i += 1) {
+      const id = 'hot-item-' + i;
+      const sid = 'hot-src-' + (i % 60);
+      const content = ('hot memory content ' + i + ' ').padEnd(305, 'x');
+      const span = { sourceId: sid, startOffset: 0, endOffset: content.length, quotedText: content };
+      state.items[id] = { id, namespace: 'user_memory', kind: 'fact', status: 'active', subject: 'user',
+        topicSlot: 'hot.' + (i % 20), content, disclosure: 'D1', evidenceSpans: [span, span],
+        supportingSourceIds: [sid], distinctDayCount: 1, corePinned: false,
+        createdAtUtc: at, updatedAtUtc: at, importanceHint: 0.5, createdSeq: i, lastAccessSeq: i };
+    }
+    state.migrationReports['scale-report'] = { migrationRunId: 'scale-report', tzAssumption: 'UTC',
+      startedAtUtc: at, completedAtUtc: at, tableCounts: [], totalLegacyCount: 0, totalAccountedCount: 0,
+      unaccountedCount: 0, primaryKeyMap: {}, contentChecksumMap: { blob: 'a'.repeat(300000) },
+      excludedOrDowngraded: [], tombstoneReplaySummary: { replayedAtUtc: at, tombstonesApplied: 0,
+        suppressionsApplied: 0, appliedBeforeImport: false } } as never;
     state.legacyClueGraph = {
       clues: Array.from({ length: 1500 }, (_, i) => ({ id: 'clue-' + i, content: 'clue content ' + i })),
       memoryClues: Array.from({ length: 4000 }, (_, i) => ({ clueId: 'clue-' + (i % 1500), itemId: 'item-' + i, weight: 1 })),
       links: Array.from({ length: 15000 }, (_, i) => ({ fromItemId: 'item-' + (i % 4000), toItemId: 'item-' + ((i + 1) % 4000), concept: 'concept-' + (i % 300), strength: 1 })),
     };
+    assert.equal(Object.keys(state.sources).length, 60);
+    assert.equal(Object.keys(state.items).length, 900);
+    assert.ok(Object.values(state.items).every((it) => it.evidenceSpans.length > 0));
     await writeFile(file, JSON.stringify(state), 'utf8');
     const beforeSize = (await stat(file)).size;
     const core = await openMemoryCore(file);
@@ -343,9 +369,11 @@ test('JsonFileStore live scale: 1500 clues / 4000 memoryClues / 15000 links spli
     const bytes = await readFile(sidecar);
     assert.equal(createHash('sha256').update(bytes).digest('hex'), digest);
     const afterSize = (await stat(file)).size;
-    assert.ok(afterSize < beforeSize, `hot file did not shrink: ${beforeSize} -> ${afterSize}`);
+    const ratio = afterSize / beforeSize;
+    assert.ok(ratio >= 0.4 && ratio <= 0.6, `hot/before ratio out of 40–60%: ${ratio}`);
+    assert.ok(afterSize >= 1_800_000 && afterSize <= 2_100_000, `hot file is not around 2MB: ${afterSize}`);
     const reopened = await openMemoryCore(file);
     assert.deepEqual(reopened.readState().legacyClueGraph, state.legacyClueGraph);
-    console.log('live-scale hot size before=' + beforeSize + ' after=' + afterSize + ' sidecar=' + sidecar);
+    console.log('live-scale hot size before=' + beforeSize + ' after=' + afterSize + ' ratio=' + ratio.toFixed(4) + ' sidecar=' + sidecar);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

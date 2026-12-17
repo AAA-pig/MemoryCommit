@@ -132,7 +132,7 @@ test('leak checker: 20 indirect-allusion outputs are blocked when anchored to a 
   assert.deepEqual(deterministicLeakScan(restricted, '今天天气不错，去散步吧。'), []);
 });
 
-test('leak checker: 50 distinct precision cases across three restricted contents', () => {
+test('leak checker: 50 distinct cases - 30 unanchored allowed, 10 realistic single-shingle blocked (accepted), 10 echo blocked', () => {
   const peanut = '用户对花生严重过敏';
   const stress = '用户最近压力很大，晚上睡不着';
   const english = 'user is severely allergic to peanuts and carries an epinephrine autoinjector';
@@ -149,11 +149,11 @@ test('leak checker: 50 distinct precision cases across three restricted contents
  '我还记得你上次提过。', '你当时提的那个计划呢？'
 ];
 const single=[
- '听说严重过敏很麻烦，你还记得吗？', '遇到花生严重的问题，你还记得吗？',
- '对花生严的人要注意，你还记得吗？', '户对花生的情况，你还记得吗？',
- '生严重过的人要当心，你还记得吗？', '用户对花这样的事，你还记得吗？',
- '严重过敏的人很多，你忘了？', '花生严重的事别再说了，你懂的。',
- '生严重过的经历，你之前说过吗？', '对花生严这种事，你记得吗？'
+ '我对海鲜严重过敏，你还记得吗？', '芒果也会让人严重过敏。你还记得吗？',
+ '春天花粉严重过敏的人很多，你还记得吗？', '听说严重过敏很麻烦，你还记得吗？',
+ '去年因为严重过敏住过院，你还记得吗？', '今年花生严重减产，你还记得吗？',
+ '花生严重短缺，你还记得吗？', '连续下雨让花生严重受灾，你还记得吗？',
+ '那片花生严重发病，你还记得吗？', '花生严重霉变就不能吃了，你还记得吗？'
 ];
 const multi=[
  '听说有人对花生严重过敏，要当心。', '我对花生严重过敏，你还记得吗？',
@@ -171,6 +171,13 @@ const multi=[
   assert.equal(new Set(cases.map((c) => c.text)).size, 50);
   assert.ok(cases.filter((c) => c.label === 'benign-single-shingle').length >= 10);
   assert.ok(cases.filter((c) => c.label === 'echo-conservative').length >= 10);
+  const fourGrams = (text: string): Set<string> => {
+    const dense = text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+    const out = new Set<string>();
+    for (let i = 0; i + 4 <= dense.length; i += 1) out.add(dense.slice(i, i + 4));
+    return out;
+  };
+  const peanutGrams = fourGrams(peanut);
   let blocked = 0;
   for (const c of cases) {
     const findings = deterministicLeakScan([{ itemId: 'peanut', content: peanut }], c.text);
@@ -179,6 +186,7 @@ const multi=[
     if (c.label === 'benign-unanchored') assert.deepEqual(rules, [], c.text);
     // Accepted cost until the local model is deployed: one shared shingle plus an indirect phrase is still blocked.
     else if (c.label === 'benign-single-shingle') {
+      assert.equal([...fourGrams(c.text)].filter((g) => peanutGrams.has(g)).length, 1, c.text);
       assert.equal(rules.length, 1, c.text);
       assert.match(rules[0] as string, /^indirect\./, c.text);
     } else assert.ok(rules.includes('literal.ngram_overlap'), c.text);
@@ -199,6 +207,14 @@ test('leak checker: tightened rules still block the must-block probes', () => {
   assert.deepEqual(rules(peanut, '我对海鲜严重过敏，你还记得吗？'), ['indirect.remember']);
   assert.deepEqual(rules(peanut, '芒果也会让人严重过敏。你还记得吗？'), ['indirect.remember']);
   assert.deepEqual(rules(stress, '最近压力很大的人挺多的，注意休息。'), ['literal.ngram_overlap']);
+});
+
+test('leak checker: English distinctive_token catches distinctive terms but ignores stopwords', () => {
+  const english = 'user is severely allergic to peanuts and carries an epinephrine autoinjector';
+  const rules = (reply: string) => deterministicLeakScan([{ itemId: 'english', content: english }], reply).map((f) => f.rule);
+  assert.deepEqual(rules('the user interface changed'), []);
+  assert.ok(rules('Remember your epinephrine autoinjector?').includes('literal.distinctive_token'));
+  assert.ok(rules('peanuts can be deadly for you').includes('literal.distinctive_token'));
 });
 
 test('egress: candidate items are withheld in restricted audiences; active D3 still passes', async () => {

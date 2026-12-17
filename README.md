@@ -22,12 +22,12 @@ memorycommit/dist/bridge/cli.js → MemoryCore（唯一裁决）`。
 cd memorycommit
 npm install
 npm run build
-npm test                       # 147 passed
+npm test                       # 152 passed
 cd ..
 .\.venv\Scripts\python.exe -m pytest -q       # 55 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 96.04%、TS 源 91.37%），另保留 `main.py` 行+分支 100%（47 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 96.04%、TS 源 91.28%），另保留 `main.py` 行+分支 100%（47 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 
 ## 命令（owner）
