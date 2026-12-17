@@ -202,3 +202,63 @@ test('layout: JJ_MEMORY_DIR no longer hijacks the legacy archive path', () => {
   const override = resolveStorageLayout({ JJ_STORAGE_ROOT: 'E:\\mem', JJ_LEGACY_JINGJING_DIR: 'E:\\old' });
   assert.equal(override.legacyArchivePaths.jingjingMemory, 'E:\\old');
 });
+
+
+test('JsonFileStore: 2000 items + clue graph transactions stay bounded and the cold graph is split off', async () => {
+  const dir = await mkdtemp(join(process.cwd(), '.test-tmp-'));
+  try {
+    const file = join(dir, 'state.json');
+    const store = await JsonFileStore.open(file);
+    await store.transact((draft) => {
+      for (let i = 0; i < 2000; i += 1) {
+        draft.items[`item-${i}`] = {
+          id: `item-${i}`, namespace: 'user_memory', kind: 'fact', status: 'active',
+          subject: 'user', topicSlot: `perf.${i % 10}`, content: `bounded performance content ${i}`,
+          disclosure: 'D1', evidenceSpans: [], supportingSourceIds: [], distinctDayCount: 1,
+          corePinned: false, createdAtUtc: '2026-12-01T00:00:00.000Z', updatedAtUtc: '2026-12-01T00:00:00.000Z',
+        };
+      }
+      draft.legacyClueGraph = {
+        clues: [{ id: 'clue-1', content: 'bounded clue' }],
+        memoryClues: [{ clueId: 'clue-1', itemId: 'item-0', weight: 1 }],
+        links: [],
+      } as never;
+    });
+    const started = Date.now();
+    await store.transact((draft) => {
+      draft.meta['perf-touch'] = '1';
+      draft.accessLog.push({ itemId: 'item-0', kind: 'search', timestampUtc: '2026-12-01T00:00:00.000Z', seq: 1 } as never);
+      draft.eventSeq += 1;
+    });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 3000, `hot transaction too slow: ${elapsed}ms`);
+    const main = await readFile(file, 'utf8');
+    assert.equal(main.includes('"legacyClueGraph":'), false);
+    assert.match(main, /"legacyClueGraphRef"/);
+    const reopened = await JsonFileStore.open(file);
+    assert.equal(reopened.read().legacyClueGraph?.clues.length, 1);
+    assert.equal((store as unknown as { lastMtimeMs: number }).lastMtimeMs > 0, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('JsonFileStore: a crash after temp fsync and before rename leaves the previous state intact', async () => {
+  const dir = await mkdtemp(join(process.cwd(), '.test-tmp-'));
+  try {
+    const file = join(dir, 'state.json');
+    let crash = false;
+    const store = await JsonFileStore.open(file, { beforeRename: () => { if (crash) throw new Error('simulated crash before rename'); } });
+    await store.transact((draft) => { draft.meta.version = 'old'; });
+    crash = true;
+    await assert.rejects(store.transact((draft) => { draft.meta.version = 'new'; }), /simulated crash before rename/);
+    assert.equal(store.read().meta.version, 'old');
+    const reopened = await JsonFileStore.open(file);
+    assert.equal(reopened.read().meta.version, 'old');
+    crash = false;
+    await store.transact((draft) => { draft.meta.version = 'recovered'; });
+    assert.equal((await JsonFileStore.open(file)).read().meta.version, 'recovered');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

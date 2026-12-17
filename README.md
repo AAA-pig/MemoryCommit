@@ -22,12 +22,12 @@ memorycommit/dist/bridge/cli.js → MemoryCore（唯一裁决）`。
 cd memorycommit
 npm install
 npm run build
-npm test                       # 137 passed
+npm test                       # 142 passed
 cd ..
-.\.venv\Scripts\python.exe -m pytest -q       # 35 passed
+.\.venv\Scripts\python.exe -m pytest -q       # 53 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 96.00%、TS 源 91.48%），另保留 `main.py` 行+分支 100%（47 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 95.98%、TS 源 91.37%），另保留 `main.py` 行+分支 100%（47 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 
 ## 命令（owner）
@@ -78,8 +78,10 @@ LLM 工具（7 个）：`memory_search`、`memory_propose` + 旧五件 `memory_w
 | `JJ_MEMORY_TS_TIMEOUT` | `20` | 单次 bridge 请求超时（秒） |
 | `JJ_MEMORY_TS_LOCAL_ENDPOINT` | 空（当前未部署） | 本地 Qwen endpoint（OpenAI compatible） |
 | `JJ_MEMORY_TS_LOCAL_MODEL` | `qwen2.5-3b-instruct` | 本地模型名 |
-| `JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS` | `24`（默认启用, 0 关） | 后台检索质量评测间隔；按 state 目录写 `evaluation/retrieval-eval.jsonl` |
-| `JJ_MEMORY_RETRIEVAL_EVAL_SAMPLE` | `30` | 每次自动评测抽多少条 self-recall |
+| `JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS` | `24`（需有 golden cases 才自动跑，0 关） | 后台检索质量评测间隔；按 state 目录写 `evaluation/retrieval-eval.jsonl` |
+| `JJ_MEMORY_RETRIEVAL_EVAL_SAMPLE` | `30` | 每次诊断抽多少条 selfEcho（不是质量 Recall） |
+| `JJ_MEMORY_RECORD_GROUP` | `0` | 默认不记录 group 非 owner 消息/回复；=1 显式 opt-in |
+| `JJ_MEMORY_TS_LOCAL_TIMEOUT_MS` | `6000` | 单次本地模型 HTTP 超时；3×6s<20s Python bridge timeout |
 | `JJ_MEMORY_DREAM_INTERVAL_MINUTES` | `360`（有本地模型才生效） | 自动 Dreaming 间隔；0 关闭；由 5 分钟 housekeeping 节流触发（无请求不跑） |
 | `JJ_MEMORY_DREAM_CYCLE` | `small` | 自动 Dreaming 周期 small/large |
 | `JJ_MEMORY_AUTO_SINK_EVERY` | `0`（关） | 每 N 条 assistant 回复后自动截一段 session 原文做摘要索引 |
@@ -93,10 +95,9 @@ owner 名单也可写在 `DATA_DIR/owners.json`（字符串列表或 `{"owners":
 
 ## 当前状态 / 约束
 
-- **千问小模型未部署** → `health.leakCheckerHealthy=false` → 出口 fail-closed：
-  `memoryInjectionActive=false`，system prompt 追加 `no memory injection` 状态 banner，不注入记忆。
-  后期部署接口已留：`memorycommit/docs/local-model-deploy.md`、`config/local-model.env.example`、
-  `npm run local-model:check`；`health.leakCheckerConfigured` 区分“未配置”和“已配置但不健康”。
+- **千问小模型未部署** → `health.leakCheckerHealthy=false`：request-side 注入仍按 audience 生效（owner_dm 注入自己的记忆；candidate 标 `[unconfirmed]`，非 owner_dm 不注入 candidate）。
+  本地模型缺失只让候选回复检查 degraded（deterministic 规则照跑，不因此关闭注入）；fail-closed 只用于受限 audience 且有 withheld items 的候选检查。
+  部署接口：`memorycommit/docs/local-model-deploy.md`、`config/local-model.env.example`、`npm run local-model:check`；`health.leakCheckerConfigured` 区分“未配置”和“已配置但不健康”。
 - 所有记忆逻辑都在 TS Core；Python 只做 AstrBot 必需 I/O。没有旧引擎代码。
 - 旧档案 `D:\jingjingMemory\legacy-archive` 只读；2026-12-17 已把 `jingjing-memory/ledger.db` 受控迁入 active：
   初始 1076 candidate 后，按 L-H 把 181 条旧 auto_sink 改为 non-MemoryItem 的 legacySummaryViews；

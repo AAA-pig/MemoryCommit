@@ -74,7 +74,7 @@ test('bridge: record_source → capture_snapshot → commit_proposal goes throug
   assert.equal((health.result as { itemCount: number }).itemCount, 1);
 });
 
-test('bridge: egress honors leakCheckerHealthy=false and returns the explicit no-memory-injection banner', async () => {
+test('bridge: owner_dm egress injects without a local model and marks candidates unconfirmed', async () => {
   const core = makeCore();
   const dispatcher = new BridgeDispatcher(core, 'state.json');
   const src = await addSource(core, { rawText: 'I like apples.' });
@@ -96,9 +96,10 @@ test('bridge: egress honors leakCheckerHealthy=false and returns the explicit no
   });
   assert.equal(response.ok, true);
   const result = response.result as { memoryInjectionActive: boolean; statusBanner?: string; promptBlock?: string };
-  assert.equal(result.memoryInjectionActive, false);
-  assert.match(result.statusBanner ?? '', /no memory injection/);
-  assert.match(result.promptBlock ?? '', /no memory injection/);
+  assert.equal(result.memoryInjectionActive, true);
+  assert.match(result.promptBlock ?? '', /user likes apples/);
+  assert.match(result.promptBlock ?? '', /\[unconfirmed\]/);
+  assert.doesNotMatch(result.promptBlock ?? '', /no memory injection/);
 });
 
 test('bridge: parseBridgeArgs reads env defaults and CLI overrides', () => {
@@ -111,6 +112,12 @@ test('bridge: parseBridgeArgs reads env defaults and CLI overrides', () => {
   assert.equal(explicit.statePath, 'X:\\state.json');
   assert.equal(explicit.endpoint, 'http://127.0.0.1:8080');
   assert.equal(explicit.model, 'qwen-test');
+  assert.equal(options.localTimeoutMs, 6000);
+  assert.equal(explicit.localTimeoutMs, 6000);
+  const timed = parseBridgeArgs([], { JJ_STORAGE_ROOT: 'E:\\mem', JJ_MEMORY_TS_LOCAL_TIMEOUT_MS: '4500' });
+  assert.equal(timed.localTimeoutMs, 4500);
+  const badTimeout = parseBridgeArgs([], { JJ_STORAGE_ROOT: 'E:\\mem', JJ_MEMORY_TS_LOCAL_TIMEOUT_MS: 'nope' });
+  assert.equal(badTimeout.localTimeoutMs, 6000);
 });
 
 

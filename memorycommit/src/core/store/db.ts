@@ -1,6 +1,7 @@
 import type { LegacyClueGraph } from '../clue-graph.js';
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { readFileSync, statSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { SourceState } from '../types/constitution.js';
 import type {
@@ -123,6 +124,8 @@ export class InMemoryStore implements TransactionalStore {
 export interface OpenJsonFileStoreOptions {
   readonly layout?: StorageLayoutConfig;
   readonly salt?: string;
+  /** Test seam: runs after the temp file is fsynced and before the rename. */
+  readonly beforeRename?: () => void | Promise<void>;
 }
 
 /**
@@ -160,17 +163,77 @@ async function acquireFileLock(lockPath: string): Promise<() => Promise<void>> {
   }
 }
 
+type StateDocument = CoreState & { legacyClueGraphRef?: string };
+
+function sha256Text(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try { await rename(from, to); return; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '') || attempt === 5) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10 * 2 ** attempt));
+    }
+  }
+}
+
+async function fsyncDirectory(dir: string): Promise<void> {
+  try {
+    const handle = await open(dir, 'r');
+    try { await handle.sync(); } finally { await handle.close(); }
+  } catch { /* directory fsync is not supported on every platform */ }
+}
+
 export class JsonFileStore implements TransactionalStore {
   private state: CoreState;
   private queue: Promise<unknown> = Promise.resolve();
   private lastMtimeMs = -1;
   private lastSize = -1;
+  private graphDigest: string | undefined;
 
   private constructor(
     private readonly filePath: string,
     state: CoreState,
+    graphDigest: string | undefined,
+    private readonly beforeRename?: () => void | Promise<void>,
   ) {
     this.state = state;
+    this.graphDigest = graphDigest;
+  }
+
+  private graphFilePath(digest: string): string {
+    return `${this.filePath}.clue-${digest}.json`;
+  }
+
+  private async hydrateDocument(raw: string): Promise<{ state: CoreState; digest: string | undefined }> {
+    const doc = JSON.parse(raw) as StateDocument;
+    if (doc.schemaVersion !== 1) {
+      throw new Error(`Unsupported core state schemaVersion: ${String(doc.schemaVersion)}`);
+    }
+    const digest = typeof doc.legacyClueGraphRef === 'string' ? doc.legacyClueGraphRef : undefined;
+    delete doc.legacyClueGraphRef;
+    if (digest !== undefined) {
+      const graphText = await readFile(this.graphFilePath(digest), 'utf8');
+      if (sha256Text(graphText) !== digest) throw new Error('Cold clue graph digest mismatch.');
+      doc.legacyClueGraph = JSON.parse(graphText) as LegacyClueGraph;
+    }
+    return { state: doc, digest };
+  }
+
+  private hydrateDocumentSync(raw: string): { state: CoreState; digest: string | undefined } {
+    const doc = JSON.parse(raw) as StateDocument;
+    if (doc.schemaVersion !== 1) throw new Error(`Unsupported core state schemaVersion: ${String(doc.schemaVersion)}`);
+    const digest = typeof doc.legacyClueGraphRef === 'string' ? doc.legacyClueGraphRef : undefined;
+    delete doc.legacyClueGraphRef;
+    if (digest !== undefined) {
+      const graphText = readFileSync(this.graphFilePath(digest), 'utf8');
+      if (sha256Text(graphText) !== digest) throw new Error('Cold clue graph digest mismatch.');
+      doc.legacyClueGraph = JSON.parse(graphText) as LegacyClueGraph;
+    }
+    return { state: doc, digest };
   }
 
   static async open(filePath: string, options: OpenJsonFileStoreOptions = {}): Promise<JsonFileStore> {
@@ -183,15 +246,20 @@ export class JsonFileStore implements TransactionalStore {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       const fresh = createEmptyCoreState(options.salt);
-      const store = new JsonFileStore(filePath, fresh);
-      await store.writeState(fresh);
+      const store = new JsonFileStore(filePath, fresh, undefined, options.beforeRename);
+      await store.writeState(fresh, undefined);
+      const info = await stat(filePath);
+      store.lastMtimeMs = info.mtimeMs;
+      store.lastSize = info.size;
       return store;
     }
-    const parsed = JSON.parse(raw) as CoreState;
-    if (parsed.schemaVersion !== 1) {
-      throw new Error(`Unsupported core state schemaVersion: ${String(parsed.schemaVersion)}`);
-    }
-    return new JsonFileStore(filePath, parsed);
+    const dummy = new JsonFileStore(filePath, createEmptyCoreState(options.salt), undefined, options.beforeRename);
+    const loaded = await dummy.hydrateDocument(raw);
+    const store = new JsonFileStore(filePath, loaded.state, loaded.digest, options.beforeRename);
+    const info = await stat(filePath);
+    store.lastMtimeMs = info.mtimeMs;
+    store.lastSize = info.size;
+    return store;
   }
 
   read(): CoreState {
@@ -200,12 +268,11 @@ export class JsonFileStore implements TransactionalStore {
     try {
       const info = statSync(this.filePath);
       if (info.mtimeMs !== this.lastMtimeMs || info.size !== this.lastSize) {
-        const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as CoreState;
-        if (parsed.schemaVersion === 1) {
-          this.state = parsed;
-          this.lastMtimeMs = info.mtimeMs;
-          this.lastSize = info.size;
-        }
+        const loaded = this.hydrateDocumentSync(readFileSync(this.filePath, 'utf8'));
+        this.state = loaded.state;
+        this.graphDigest = loaded.digest;
+        this.lastMtimeMs = info.mtimeMs;
+        this.lastSize = info.size;
       }
     } catch { /* keep the last known state if the file is momentarily unavailable */ }
     return this.state;
@@ -215,18 +282,30 @@ export class JsonFileStore implements TransactionalStore {
     const task = this.queue.then(async () => {
       const release = await acquireFileLock(`${this.filePath}.lock`);
       try {
-        // Reload inside the lock so two bridges never apply transactions to a
-        // stale snapshot and overwrite each other's writes.
-        const raw = await readFile(this.filePath, 'utf8');
-        const latest = JSON.parse(raw) as CoreState;
-        if (latest.schemaVersion !== 1) throw new Error(`Unsupported core state schemaVersion: ${String(latest.schemaVersion)}`);
-        this.state = latest;
-        const draft = structuredClone(latest);
+        // Reload inside the lock only when another process replaced the file.
+        const info = await stat(this.filePath);
+        if (info.mtimeMs !== this.lastMtimeMs || info.size !== this.lastSize) {
+          const latest = await this.hydrateDocument(await readFile(this.filePath, 'utf8'));
+          this.state = latest.state;
+          this.graphDigest = latest.digest;
+          this.lastMtimeMs = info.mtimeMs;
+          this.lastSize = info.size;
+        }
+        const latest = this.state;
+        const draft = this.cloneForDraft(latest);
         const result = await work(draft);
-        await this.writeState(draft);
+        let digest = this.graphDigest;
+        if (draft.legacyClueGraph === undefined) {
+          digest = undefined;
+        } else if (draft.legacyClueGraph !== latest.legacyClueGraph || digest === undefined) {
+          digest = await this.writeGraphFile(draft.legacyClueGraph);
+        }
+        await this.writeState(draft, digest);
         this.state = draft;
-        this.lastMtimeMs = -1;
-        this.lastSize = -1;
+        this.graphDigest = digest;
+        const after = await stat(this.filePath);
+        this.lastMtimeMs = after.mtimeMs;
+        this.lastSize = after.size;
         return result;
       } finally {
         await release();
@@ -236,10 +315,44 @@ export class JsonFileStore implements TransactionalStore {
     return task;
   }
 
-  private async writeState(state: CoreState): Promise<void> {
+  private cloneForDraft(state: CoreState): CoreState {
+    const { legacyClueGraph, ...hot } = state;
+    const draft = structuredClone(hot) as unknown as CoreState;
+    // The clue graph is immutable for normal hot transactions. Reusing the
+    // reference lets us detect rare graph changes in O(1) and avoid serializing 3MB.
+    if (legacyClueGraph !== undefined) draft.legacyClueGraph = legacyClueGraph;
+    return draft;
+  }
+
+  private async writeGraphFile(graph: LegacyClueGraph): Promise<string> {
+    const text = JSON.stringify(graph);
+    const digest = sha256Text(text);
+    const target = this.graphFilePath(digest);
+    try { await stat(target); } catch { await this.writeFileDurable(target, text); }
+    return digest;
+  }
+
+  private async writeFileDurable(target: string, text: string): Promise<void> {
+    await mkdir(path.dirname(target), { recursive: true });
+    const tmp = `${target}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
+    await writeFile(tmp, text, 'utf8');
+    const handle = await open(tmp, 'r+');
+    try { await handle.sync(); } finally { await handle.close(); }
+    await renameWithRetry(tmp, target);
+    await fsyncDirectory(path.dirname(target));
+  }
+
+  private async writeState(state: CoreState, digest: string | undefined): Promise<void> {
+    const { legacyClueGraph: _graph, ...hot } = state;
+    const doc: StateDocument = digest === undefined ? hot : { ...hot, legacyClueGraphRef: digest };
+    const text = `${JSON.stringify(doc, null, 2)}\n`;
     await mkdir(path.dirname(this.filePath), { recursive: true });
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-    await rename(tmp, this.filePath);
+    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
+    await writeFile(tmp, text, 'utf8');
+    const handle = await open(tmp, 'r+');
+    try { await handle.sync(); } finally { await handle.close(); }
+    if (this.beforeRename !== undefined) await this.beforeRename();
+    await renameWithRetry(tmp, this.filePath);
+    await fsyncDirectory(path.dirname(this.filePath));
   }
 }

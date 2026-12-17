@@ -7,12 +7,13 @@ import { MemoryCore } from '../core/memory-core.js';
 import { JsonFileStore } from '../core/store/db.js';
 import { resolveStorageLayout } from '../core/storage/layout-resolver.js';
 import { DEFAULT_POLICY } from '../core/policy.js';
-import { QwenLocalModelClient } from '../adapters/local-model-client.js';
+import { DEFAULT_LOCAL_MODEL_TIMEOUT_MS, QwenLocalModelClient } from '../adapters/local-model-client.js';
 
 export interface BridgeCliOptions {
   readonly statePath: string;
   readonly endpoint?: string;
   readonly model?: string;
+  readonly localTimeoutMs?: number;
 }
 
 export function parseBridgeArgs(
@@ -25,6 +26,11 @@ export function parseBridgeArgs(
       : path.join(resolveStorageLayout(env).activeDir, DEFAULT_POLICY.storage.stateFileName);
   let endpoint = env.JJ_MEMORY_TS_LOCAL_ENDPOINT?.trim() || undefined;
   let model = env.JJ_MEMORY_TS_LOCAL_MODEL?.trim() || undefined;
+  const rawLocalTimeout = env.JJ_MEMORY_TS_LOCAL_TIMEOUT_MS?.trim();
+  const parsedTimeout = rawLocalTimeout === undefined || rawLocalTimeout === '' ? NaN : Number(rawLocalTimeout);
+  const localTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0
+    ? Math.floor(parsedTimeout)
+    : DEFAULT_LOCAL_MODEL_TIMEOUT_MS;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -51,6 +57,7 @@ export function parseBridgeArgs(
     statePath,
     ...(endpoint !== undefined ? { endpoint } : {}),
     ...(model !== undefined ? { model } : {}),
+    localTimeoutMs,
   };
 }
 
@@ -61,6 +68,7 @@ async function main(): Promise<void> {
     ? new QwenLocalModelClient({
         endpoint: options.endpoint,
         ...(options.model !== undefined ? { model: options.model } : {}),
+        ...(options.localTimeoutMs !== undefined ? { timeoutMs: options.localTimeoutMs } : {}),
       })
     : undefined;
   const core = new MemoryCore({

@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import type { AdmissionPolicyConfig } from './gate-write/admission-engine.js';
 import type { ConfirmationPolicy } from './confirm-queue/confirmation-queue.js';
 import type { DreamingBudget } from './dreaming/dreaming-guard.js';
@@ -34,10 +33,6 @@ export const DEFAULT_POLICY: PolicyConfig = {
   storage: { stateFileName: 'state.json' },
 };
 
-export function loadPolicyDefaults(): PolicyConfig {
-  const url = new URL('../../config/policy.defaults.json', import.meta.url);
-  return JSON.parse(readFileSync(url, 'utf8')) as PolicyConfig;
-}
 
 export function admissionConfigFromPolicy(policy: PolicyConfig): AdmissionPolicyConfig {
   return { ...policy.admission, hypothesisTtlDays: policy.hypothesis.ttlDays };

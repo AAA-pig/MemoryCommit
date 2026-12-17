@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { estimateDreamingTokens } from '../../index.js';
 import { makeCore, seedTwoDayFact } from '../helpers.js';
 
 function fakeModel(proposals: unknown[]) {
@@ -73,4 +74,11 @@ test('dreaming scheduler: no model is a pure no-op; completed cycle throttles un
   assert.equal(due.status, 'not_due');
   const forced = await core.dreamingTick({ force: true, runId: 'tick-2' });
   assert.equal(forced.status, 'completed');
+});
+
+
+test('dreaming token estimate: CJK code points count ~1 token, not length/4', () => {
+  assert.equal(estimateDreamingTokens('你好世界'), 4);
+  assert.equal(estimateDreamingTokens('abcd'), 1);
+  assert.ok(estimateDreamingTokens('你好世界你好世界') > '你好世界你好世界'.length / 4);
 });

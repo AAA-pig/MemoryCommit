@@ -72,7 +72,7 @@ def test_unicode_evidence_span_uses_utf16_offsets(tmp_path):
         plugin = _plugin(bridge)
         event = Event("I love apples 🍎.", "unicode1")
         asyncio.run(_observe(plugin, event))
-        out = asyncio.run(ti.run_memory_propose(plugin, event, "User loves apples", "fact", "food"))
+        out = asyncio.run(ti.run_memory_propose(plugin, event, "User loves apples", "fact", "food", quote="I love apples 🍎."))
         assert "已提交提案" in out
         assert ti._utf16_len(event.text) == len(event.text) + 1
 
@@ -83,7 +83,7 @@ def test_bridge_forget_deny_methods_exist_and_work_end_to_end(tmp_path):
         plugin = _plugin(bridge)
         event = Event("I prefer tea.", "d1")
         asyncio.run(_observe(plugin, event))
-        assert "已提交提案" in asyncio.run(ti.run_memory_propose(plugin, event, "User prefers tea", "fact", "drink"))
+        assert "已提交提案" in asyncio.run(ti.run_memory_propose(plugin, event, "User prefers tea", "fact", "drink", quote="I prefer tea."))
         item = bridge.list_items()[0]
         denied = asyncio.run(ti.run_memory_deny(plugin, event, item["id"], "用户说记错了"))
         assert "contested" in denied
@@ -100,7 +100,7 @@ def test_add_tombstone_retroactively_removes_current_item(tmp_path):
         plugin = _plugin(bridge)
         event = Event("I prefer tea.", "d2")
         asyncio.run(_observe(plugin, event))
-        asyncio.run(ti.run_memory_propose(plugin, event, "User prefers tea", "fact", "drink"))
+        asyncio.run(ti.run_memory_propose(plugin, event, "User prefers tea", "fact", "drink", quote="I prefer tea."))
         item = bridge.list_items()[0]
         bridge.add_tombstone(item["content"])
         assert bridge.list_items() == []
@@ -113,7 +113,7 @@ def test_old_backup_cannot_restore_deleted_item(tmp_path):
         plugin = _plugin(bridge)
         event = Event("I prefer tea.", "b1")
         asyncio.run(_observe(plugin, event))
-        asyncio.run(ti.run_memory_propose(plugin, event, "User prefers tea", "fact", "drink"))
+        asyncio.run(ti.run_memory_propose(plugin, event, "User prefers tea", "fact", "drink", quote="I prefer tea."))
         old_backup = bridge.export_backup()
         bridge.add_tombstone(bridge.list_items()[0]["content"])
         result = bridge.import_backup(old_backup)
@@ -162,7 +162,7 @@ def test_unobserved_new_message_cannot_reuse_previous_evidence(tmp_path):
         plugin = _plugin(bridge)
         old = Event("I prefer tea.", "old-mid")
         asyncio.run(_observe(plugin, old))
-        assert "已提交提案" in asyncio.run(ti.run_memory_propose(plugin, old, "User prefers tea", "fact", "drink"))
+        assert "已提交提案" in asyncio.run(ti.run_memory_propose(plugin, old, "User prefers tea", "fact", "drink", quote="I prefer tea."))
         fresh = Event("Something else.", "not-observed")
         out = asyncio.run(ti.run_memory_propose(plugin, fresh, "User prefers coffee", "fact", "drink"))
         assert "不一致" in out
@@ -174,23 +174,35 @@ def test_unobserved_new_message_cannot_reuse_previous_evidence(tmp_path):
 
 
 @requires_node
-def test_response_leak_gate_blocks_literal_echo_before_recording(tmp_path, monkeypatch):
+def test_owner_dm_response_is_not_rewritten_by_own_injected_items(tmp_path, monkeypatch):
     with _bridge(tmp_path) as bridge:
         plugin = _plugin(bridge)
         event = Event("I enjoy reading books.", "c1")
         asyncio.run(_observe(plugin, event))
-        asyncio.run(ti.run_memory_propose(plugin, event, "User enjoys reading books", "fact", "reading"))
-
-        async def healthy(_bridge):
-            return {"leakCheckerHealthy": True}
-
-        monkeypatch.setattr(ti, "_health", healthy)
+        asyncio.run(ti.run_memory_propose(plugin, event, "User enjoys reading books", "fact", "reading", quote="I enjoy reading books."))
         ask = Event("reading", "c2")
         asyncio.run(_observe(plugin, ask))
-        assert plugin._last_egress[UMO]["itemIds"]
+        assert UMO not in (getattr(plugin, "_last_egress", {}) or {})
         resp = SimpleNamespace(completion_text="User enjoys reading books")
         asyncio.run(ti.handle_response_safe(plugin, ask, resp))
-        assert resp.completion_text == "I cannot go into that."
+        assert resp.completion_text == "User enjoys reading books"
+
+
+@requires_node
+def test_restricted_audience_response_checks_withheld_items_and_rewrites_in_chinese(tmp_path):
+    with _bridge(tmp_path) as bridge:
+        plugin = _plugin(bridge)
+        event = Event("I enjoy reading books.", "c1")
+        asyncio.run(_observe(plugin, event))
+        asyncio.run(ti.run_memory_propose(plugin, event, "User enjoys reading books", "fact", "reading", quote="I enjoy reading books."))
+        item_id = bridge.list_items()[0]["id"]
+        group_event = Event("reading", "g1")
+        group_event.unified_msg_origin = "audit:GroupMessage:group1"
+        asyncio.run(_observe(plugin, group_event))
+        assert plugin._last_egress[group_event.unified_msg_origin]["itemIds"] == [item_id]
+        resp = SimpleNamespace(completion_text="User enjoys reading books")
+        asyncio.run(ti.handle_response_safe(plugin, group_event, resp))
+        assert resp.completion_text == "这个我就不展开了。"
         assert plugin._last_egress == {}
 
 
@@ -214,3 +226,42 @@ def test_roleplay_state_is_persisted_and_marks_new_sources(tmp_path):
         asyncio.run(_observe(plugin, ev2))
         source2 = next(s for s in bridge.list_sources("", 20) if s.get("rawText") == "I am a person.")
         assert source2["frame"] == "literal" and source2["isRoleplaySegment"] is False
+
+
+@requires_node
+def test_quote_is_required_verbatim_and_sets_the_span(tmp_path):
+    with _bridge(tmp_path) as bridge:
+        plugin = _plugin(bridge)
+        event = Event("I like apples and pears.", "quote1")
+        asyncio.run(_observe(plugin, event))
+        missing = asyncio.run(ti.run_memory_propose(plugin, event, "User likes apples", "fact", "food"))
+        assert "需要 quote" in missing
+        wrong = asyncio.run(ti.run_memory_propose(plugin, event, "User likes apples", "fact", "food", quote="not in source"))
+        assert "逐字子串" in wrong
+        out = asyncio.run(ti.run_memory_propose(plugin, event, "User likes apples", "fact", "food", quote="like apples"))
+        assert "已提交提案" in out
+        item = bridge.list_items()[0]
+        span = item["evidenceSpans"][0]
+        assert span["quotedText"] == "like apples"
+        assert span["startOffset"] == 2 and span["endOffset"] == 13
+
+
+@requires_node
+def test_group_nonowner_sources_are_not_recorded_unless_opted_in(tmp_path, monkeypatch):
+    monkeypatch.delenv("JJ_MEMORY_RECORD_GROUP", raising=False)
+    with _bridge(tmp_path) as bridge:
+        plugin = _plugin(bridge)
+        ev = Event("group chat message", "group-m1")
+        ev.unified_msg_origin = "audit:GroupMessage:group1"
+        asyncio.run(_observe(plugin, ev))
+        assert bridge.health()["sourceCount"] == 0
+        asyncio.run(ti.handle_response_safe(plugin, ev, SimpleNamespace(completion_text="group reply")))
+        assert bridge.health()["sourceCount"] == 0
+
+        monkeypatch.setenv("JJ_MEMORY_RECORD_GROUP", "1")
+        ev2 = Event("group chat message opt in", "group-m2")
+        ev2.unified_msg_origin = ev.unified_msg_origin
+        asyncio.run(_observe(plugin, ev2))
+        assert bridge.health()["sourceCount"] == 1
+        asyncio.run(ti.handle_response_safe(plugin, ev2, SimpleNamespace(completion_text="group reply opted")))
+        assert bridge.health()["sourceCount"] == 2

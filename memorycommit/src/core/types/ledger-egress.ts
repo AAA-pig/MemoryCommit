@@ -92,6 +92,8 @@ export interface EgressResult {
   readonly leakFindings?: readonly LeakFinding[];
   readonly leakLogEntry?: LeakBlockLogEntry;
   readonly passageKey?: string;
+  readonly withheldItemIds?: readonly string[];
+  readonly degraded?: boolean;
 }
 
 export interface LeakBlockLogEntry {

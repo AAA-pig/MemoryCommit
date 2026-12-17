@@ -156,8 +156,9 @@ def test_ts_core_bridge_end_to_end_health_source_snapshot_commit_egress_restart(
             leak_checker_healthy=False,
         )
         egress = bridge.egress(context)
-        assert egress["memoryInjectionActive"] is False
-        assert "no memory injection" in (egress.get("statusBanner") or "")
+        assert egress["memoryInjectionActive"] is True
+        assert "user likes apples" in (egress.get("promptBlock") or "")
+        assert "no memory injection" not in (egress.get("promptBlock") or "")
 
         with pytest.raises(TsCoreBridgeError) as exc:
             bridge.request("not-an-op")

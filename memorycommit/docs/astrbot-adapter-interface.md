@@ -126,13 +126,11 @@ persona_list / persona_apply / persona_seed`。
 
 宿主命令（owner）：`/记忆` 子命令（状态 / 搜索 / 待确认 / 看 / 确认 / 拒绝 / 压制 / 删除 /
 原话 / 人格 / 容量 / 冲刷 / 沉淀 / 备份 / 导入 / 链 / 访问 / 自检）。
-环境变量 `JJ_MEMORY_AUTO_SINK_EVERY=N` 开启每 N 条回复自动沉淀摘要索引。LLM 工具：`memory_search`、`memory_propose`（proposal 的 evidence 取
-当前用户消息逐字 span，Core 决定 candidate/active/pending_confirm）。
+环境变量 `JJ_MEMORY_AUTO_SINK_EVERY=N` 开启每 N 条回复自动沉淀摘要索引。LLM 工具：`memory_search`、`memory_propose`（必填 quote，取当前用户消息逐字子串的 UTF-16 span，Core 决定 candidate/active/pending_confirm）；`memory_write` / `memory_profile` 同样必填 quote。
 
 限制与诚实状态：
 
-- 千问未部署 → `health.leakCheckerHealthy=false` → egress fail-closed：不注入任何记忆，
-  `promptBlock` 是 `no memory injection` banner。
+- 千问未部署 → `health.leakCheckerHealthy=false`；request-side owner_dm 仍按 audience 注入（candidate 标 `[unconfirmed]`），candidate-output 只跑 deterministic 规则并标 degraded。
 - `D:\jingjingMemory\legacy-archive` 只读，旧数据未被删除；ledger 已受控迁入 active（L-H 后 895 candidate + 181 summary views）。
 - 旧 Python 的 BM25 / 工作记忆 / 冲刷 / 自动沉淀 / JSONL 备份不在 Lean 范围里。
-- `leakCheckerHealthy` 来自 `core.isLeakCheckerHealthy()` 的真实探活，不要硬编码 true。
+- `leakCheckerHealthy` 来自 `core.isLeakCheckerHealthy()` 的真实探活，不要硬编码 true；它不再关闭 request-side 注入。

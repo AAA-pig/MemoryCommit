@@ -54,13 +54,15 @@ def test_retrieval_eval_self_recall_golden_trend_and_state_unchanged(tmp_path):
     assert report["stateUnchanged"] is True
     assert report["stateSha256"] == before
     assert hashlib.sha256(state.read_bytes()).hexdigest() == before
-    assert report["auto"]["cases"] == 1
-    assert report["auto"]["recallAt5Pct"] == 100.0
+    assert report["selfEcho"]["cases"] == 1
+    assert report["selfEcho"]["top1Pct"] == 100.0
+    assert "recallAt5Pct" not in report["selfEcho"]
     assert report["golden"]["cases"] == 1
     assert report["golden"]["recallAt10Pct"] == 0.0
-    assert report["all"]["mrr"] == 0.5
+    assert report["golden"]["mrr"] == 0.0
+    assert "all" not in report
     assert (evdir / "retrieval-eval.jsonl").read_text(encoding="utf-8").count("\n") == 1
-    assert json.loads((evdir / "retrieval-eval-latest.json").read_text(encoding="utf-8"))["auto"]["top1Pct"] == 100.0
+    assert json.loads((evdir / "retrieval-eval-latest.json").read_text(encoding="utf-8"))["selfEcho"]["top1Pct"] == 100.0
     assert retrieval_eval.last_run_epoch(state, evdir) is not None
 
 
@@ -74,6 +76,15 @@ def test_housekeeping_schedules_retrieval_eval_in_background_and_throttles(tmp_p
     monkeypatch.setattr(ti, "_retrieval_eval_attempts", {})
     monkeypatch.setattr(retrieval_eval, "run_retrieval_eval", lambda path, sample=30: calls.append((path, sample)) or {})
     async def go():
+        await ti._housekeeping(bridge)
+        await asyncio.sleep(0)
+        for task in list(ti._RETRIEVAL_EVAL_TASKS):
+            await task
+        assert not calls  # no golden set => selfEcho is not scheduled
+        evdir = retrieval_eval.default_eval_dir(state)
+        evdir.mkdir(exist_ok=True)
+        (evdir / "golden_cases.jsonl").write_text('{"query":"apples","expectedItemIds":["i"]}\n', encoding="utf-8")
+        ti._last_housekeeping.clear()
         await ti._housekeeping(bridge)
         await asyncio.sleep(0)
         for task in list(ti._RETRIEVAL_EVAL_TASKS):

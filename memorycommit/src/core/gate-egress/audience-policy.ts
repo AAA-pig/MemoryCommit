@@ -8,7 +8,7 @@ export const D3_EGRESS_BOUNDARY_BANNER =
 export const NO_MEMORY_INJECTION_BANNER =
   'no memory injection — the leak checker is unavailable, so memory egress is fail-closed.';
 
-export type AudienceBlockReason = 'RESTRICTED_AUDIENCE' | 'THIRD_PARTY_PRESENT';
+export type AudienceBlockReason = 'RESTRICTED_AUDIENCE' | 'THIRD_PARTY_PRESENT' | 'UNCONFIRMED_CANDIDATE';
 
 export interface AudienceDecision {
   readonly itemId: string;
@@ -61,6 +61,16 @@ export function evaluateAudienceForItem(item: MemoryItem, ctx: EgressContext): A
   const eff = effectiveDisclosure(item);
   const present = new Set(ctx.presentParticipants.map(norm));
   const allowed = new Set(ctx.allowedAudience.map(norm));
+
+  if (item.status === 'candidate' && isRestrictedAudience(ctx)) {
+    return {
+      itemId: item.id,
+      allowed: false,
+      effectiveDisclosure: eff,
+      reasonCode: 'UNCONFIRMED_CANDIDATE',
+      reasonSummary: 'A candidate needs owner confirmation and may only be surfaced in owner_dm.',
+    };
+  }
 
   if (present.has(norm(item.subject)) && !allowed.has(norm(item.subject))) {
     return {

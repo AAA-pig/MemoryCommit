@@ -92,7 +92,7 @@ Hooks：`on_llm_request` → observe user Source → 搜索 → 出口闸 → `r
 | L-A..L-H 分类 / UTC 时间 / 导入 / 审计 | `src/migrate/*` |
 | 平台适配器 / Qwen JSON client | `src/adapters/*` |
 | JSON-lines bridge | `src/bridge/bridge.ts`、`cli.ts` |
-| 默认策略 | `config/policy.defaults.json`、`src/core/policy.ts` |
+| 默认策略 | `src/core/policy.ts`（`DEFAULT_POLICY` 唯一来源） |
 | 红队 R01–R22 / 存储 CI guard | `src/tests/redteam/`、`src/tests/ci/` |
 
 ### 关键不变量（摘要）
@@ -105,8 +105,8 @@ Hooks：`on_llm_request` → observe user Source → 搜索 → 出口闸 → `r
   `importanceHint` 永不进硬规则；hypothesis 有 expiresAtUtc 且不能 supports/cluster。
 - 超时默认拒绝；每日配额 8 / 高影响 3；高影响整批批准直接抛错。
 - 群聊 / unknown / 含未验证参与者 → 只 D3（banner 说明是出口披露边界，不是失忆）。
-- `leakCheckerHealthy=false` → `memoryInjectionActive:false`，`statusBanner` 明写
-  `no memory injection`（fail-closed），prompt 里追加的 block 也是这句。
+- request-side 注入只看 audience（owner_dm 无本地模型也可注入）；candidate 仅 owner_dm 可见并带 `[unconfirmed]`。
+- 本地模型缺失只把 candidate-output 检查标为 degraded；fail-closed 仅用于受限 audience 且有 withheld items 的候选检查。
 - 迁移：`openLegacyArchiveReadOnly` 只读 legacy 档；`prepareLegacyImport` 先回放墓碑、
   L-A..L-H、审计 unaccountedCount===0；同 migrationRunId 幂等。
 
@@ -120,7 +120,7 @@ Hooks：`on_llm_request` → observe user Source → 搜索 → 出口闸 → `r
 `health.leakCheckerHealthy=false`（没有 `JJ_MEMORY_TS_LOCAL_ENDPOINT` 时）。
 本地 Qwen 部署后设 endpoint/model：`QwenLocalModelClient` 走 `/health` 和
 `/v1/chat/completions`，围栏 prompt + 严格 JSON schema，失败最多重试 1 次。
-没有健康模型之前不会向 system prompt 注入任何记忆（只追加 no memory injection 状态 banner）。
+没有健康模型时 request-side 仍按 audience 注入（不再被 leak health 闸挡住）；candidate-output 只跑 deterministic 规则并标 degraded。
 
 ## 历史与回滚
 
@@ -129,7 +129,7 @@ Hooks：`on_llm_request` → observe user Source → 搜索 → 出口闸 → `r
 - 旧系统已从工作树删除：没有旧引擎 import，没有 dual-write；git 历史可看 diff。
 - 旧 legacy archive `D:\jingjingMemory\legacy-archive` 仍原样只读；2026-12-17 已把 jingjing-memory/ledger.db 受控迁入 active
   （L-H 后 895 candidate + 181 summary views、61 source、1 tombstone、5 persona、clue 1514 / memory_clue 4543 / memory_link 17163；audit unaccounted=0）。其他旧档仍未迁。
-- 变更证据：`docs/verification.md`、`docs/sha256sums.txt`、`docs/plugin-bridge-hashes.txt`。
+- 变更证据：`docs/verification.md`（手维护哈希清单已移除，避免随内容漂移）。
 
 ## Lean 范围说明
 

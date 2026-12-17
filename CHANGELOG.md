@@ -10,6 +10,11 @@
 - Dreaming 自动周期调度：MemoryCore.runDreamingCycle 冻结快照→严格 JSON 模型→既有 commitProposal；DreamingCycleGuard 预算、quote 校验、无模型 no-op；state.meta 持久节流；/记忆 做梦 手动入口。
 - 长期检索质量评测 retrieval_eval.py：只读 state copy、self-recall + golden cases、JSONL 趋势；handle_request housekeeping 默认每 24h 后台跑，不阻塞回复。
 
+## 2.0.0 验收修正 — 2026-12-17
+
+- A–J：去掉 request-side 无模型全关闸（owner_dm 有/无模型均可注入）；candidate-output 只扫描受限 audience 的 withheld items；泄漏 indirect 规则需 literal anchor；quote 必填为 verbatim substring 并构建 UTF-16 span；candidate 仅 owner_dm 注入并标 [unconfirmed]；JsonFileStore cold clue graph sidecar、fsync、stat cache；selfEcho/ golden-only Recall / golden-gated auto eval；group 非 owner 默认不记录（JJ_MEMORY_RECORD_GROUP=1 opt-in）；timeout env 6000ms、CJK token 估算；清理 policy dead defaults / hash manifest / BOM。
+- 测试: TS 142 passed, Python 53 passed; coverage gate pass (Python line 95.98%, TS line 91.37%).
+
 ## 2.0.0 — 2026-12-17 — TS Core 单引擎
 
 - 新增 TS MemoryCore（工程方案全套）：写闸、CAS、墓碑、指纹、确认队列、audience/egress、

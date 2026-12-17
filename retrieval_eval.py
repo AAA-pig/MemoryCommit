@@ -124,6 +124,18 @@ def _summarize(rows: list[dict]) -> dict:
     }
 
 
+def _echo_summary(rows: list[dict]) -> dict:
+    base = _summarize(rows)
+    return {
+        "cases": base["cases"],
+        "hitsAt10": base["hitsAt10"],
+        "top1Pct": base["top1Pct"],
+        "mrr": base["mrr"],
+        "meanLatencyMs": base["meanLatencyMs"],
+        "p95LatencyMs": base["p95LatencyMs"],
+    }
+
+
 def _evaluate_case(bridge: TsCoreBridge, case: dict, limit: int) -> dict:
     started = time.perf_counter()
     data = bridge.request("search", {"query": case["query"], "limit": int(limit), "touch": False})
@@ -171,16 +183,15 @@ def run_retrieval_eval(
             bridge.close()
     state_after = _sha256(state_path)
     report = {
-        "schema": "retrieval-eval/v1",
+        "schema": "retrieval-eval/v2",
         "timestampUtc": now_utc or _utc_now(),
         "statePath": str(state_path),
         "stateSha256": state_before,
         "stateUnchanged": state_after == state_before,
         "sample": int(sample),
         "limit": int(limit),
-        "auto": _summarize([r for r in rows if r["kind"] == "self"]),
-        "golden": _summarize([r for r in rows if r["kind"] == "golden"]),
-        "all": _summarize(rows),
+        "selfEcho": _echo_summary([r for r in rows if r["kind"] == "self"]),
+        "golden": _summarize([r for r in rows if r["kind"] == "golden"]) if golden_cases else None,
         "elapsedSec": round(time.perf_counter() - started, 2),
         "cases": rows,
     }

@@ -1,7 +1,7 @@
 # 本地 Qwen 部署接口（不实际部署）
 
-当前 `JJ_MEMORY_TS_LOCAL_ENDPOINT` 未配置：`health.leakCheckerHealthy=false`，出口闸 fail-closed，
-只会追加 `no memory injection` banner，不注入任何记忆。此接口只负责“以后部署时无需改代码”。
+当前 `JJ_MEMORY_TS_LOCAL_ENDPOINT` 未配置：`health.leakCheckerHealthy=false`。验收修正后 request-side 注入不再被它关闭：owner_dm 仍按 audience 注入（candidate 标 `[unconfirmed]`）；candidate-output 只跑 deterministic 规则并标 degraded。
+本地模型只负责可选的候选回复/ Dreaming 检查。`JJ_MEMORY_TS_LOCAL_TIMEOUT_MS` 默认 6000ms。
 
 ## 需要的本地 HTTP 约定
 
@@ -11,7 +11,7 @@
 - `POST {endpoint}/v1/chat/completions`，请求包含 `model`、`temperature:0`、`messages`；
   返回标准 `choices[0].message.content` 字符串。
 - leak prompt 要求 content 是 `{"leak": boolean, "reason"?: string}` 的 JSON；
-  非法输出最多重试 1 次后该次 egress fail-closed。
+  非法输出最多重试 1 次后该次候选检查标 checkerFailed；仅 restricted audience 且 withheld 时 fail-closed。
 - endpoint 末尾斜杠会去掉；单个请求超时默认 10s（`LocalModelEndpointOptions.timeoutMs`）。
 
 仓库不下载模型、不启动服务、不依赖任何特定 runner。llama.cpp / vLLM / 其他 OpenAI-compatible 服务
@@ -42,5 +42,5 @@
 ## 回滚 / 故障
 
 - 去掉 `JJ_MEMORY_TS_LOCAL_ENDPOINT` 并重启：立即恢复无本地模型状态；state 不变。
-- endpoint 不可达或输出 schema 非法 → healthy=false → fail-closed，不会悄悄降级成无校验注入。
+- endpoint 不可达或输出 schema 非法 → healthy=false → 候选检查 degraded；request-side 注入仍按 audience 运行。仅 restricted audience + withheld 才 fail-closed。
 - `leakCheckerConfigured=true` + `leakCheckerHealthy=false` 表示已接接口但服务/模型不健康。

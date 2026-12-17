@@ -153,6 +153,11 @@ export interface CaptureSnapshotInput {
   readonly maxItems?: number;
 }
 
+export function estimateDreamingTokens(text: string): number {
+  const cjk = (text.match(/[\u3400-\u9fff\uf900-\ufaff]/g) ?? []).length;
+  return cjk + Math.ceil((text.length - cjk) / 4);
+}
+
 export interface DreamingProposalDraft {
   readonly candidateKind: string;
   readonly subject: string;
@@ -355,7 +360,7 @@ export class MemoryCore {
       return { status: 'model_failed', cycle, runId, snapshotHash: snapshot.snapshotHash, reason: result.reason };
     }
     const drafts = Array.isArray(result.value.proposals) ? result.value.proposals : [];
-    const tokensEstimate = Math.ceil(JSON.stringify(result.value).length / 4);
+    const tokensEstimate = estimateDreamingTokens(JSON.stringify(result.value));
     try {
       guard.record(runId, { proposals: drafts.length, tokens: tokensEstimate }, Date.now());
     } catch (error) {

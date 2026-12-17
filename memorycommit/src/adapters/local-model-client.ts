@@ -155,6 +155,8 @@ function extractJson(text: string): unknown {
   }
 }
 
+export const DEFAULT_LOCAL_MODEL_TIMEOUT_MS = 6_000;
+
 export interface LocalModelEndpointOptions {
   readonly endpoint?: string;
   readonly model?: string;
@@ -176,7 +178,7 @@ export class QwenLocalModelClient implements LocalModelLeakDetector {
   constructor(options: LocalModelEndpointOptions = {}) {
     this.endpoint = options.endpoint?.replace(/\/$/, '');
     this.model = options.model ?? 'qwen2.5-3b-instruct';
-    this.timeoutMs = options.timeoutMs ?? 10_000;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_LOCAL_MODEL_TIMEOUT_MS;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 

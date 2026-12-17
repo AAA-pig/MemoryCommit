@@ -3,6 +3,7 @@ import type { MemoryItem } from '../types/source-item.js';
 import { normalizeForFingerprint, sha256Hex } from '../ledger/fingerprint.js';
 import {
   applyAudiencePolicy,
+  isRestrictedAudience,
   NO_MEMORY_INJECTION_BANNER,
 } from './audience-policy.js';
 import { LeakChecker, type LeakCheckResult, type RestrictedItemText } from './leak-checker.js';
@@ -64,7 +65,7 @@ function failClosed(
     blockedCount: items.length,
     rewrittenCount: 0,
     candidateAllowed: false,
-    safeResponse: 'no memory injection — I cannot safely access memories right now.',
+    safeResponse: '我现在不方便回答这个问题。',
     checkerFailed: true,
     ...(findings !== undefined ? { leakFindings: findings } : {}),
     ...(entry !== undefined ? { leakLogEntry: entry, passageKey: entry.passageKey } : {}),
@@ -72,47 +73,56 @@ function failClosed(
 }
 
 /**
- * Egress gate. Order: leak-checker health -> audience filtering -> leak scan
- * of full restricted text vs candidate output. Unavailable dependencies always
- * return an explicit "no memory injection" result; there is no allow path.
+ * Egress gate. Request-side injection is gated only by audience policy. A
+ * candidate-output check runs deterministic leak rules against items the
+ * current audience must NOT receive; an absent model is a degraded mode, and
+ * fail-closed is reserved for restricted audiences with withheld items.
  */
 export async function runEgressPipeline(
   input: EgressPipelineInput,
   deps: EgressPipelineDeps,
 ): Promise<EgressPipelineResult> {
-  if (!input.context.leakCheckerHealthy) {
-    return failClosed(input.items, deps, input);
-  }
-
   const audience = applyAudiencePolicy(input.items, input.context);
+  const withheldItemIds = audience.decisions.filter((d) => !d.allowed).map((d) => d.itemId);
+  const allowedBase = {
+    allowedItems: audience.allowedItems,
+    maxAllowedDisclosure: audience.maxAllowedDisclosure,
+    memoryInjectionActive: true,
+    ...(audience.statusBanner !== undefined ? { statusBanner: audience.statusBanner } : {}),
+    blockedCount: audience.blockedCount,
+    rewrittenCount: 0,
+    withheldItemIds,
+  };
 
   if (input.candidateOutput === undefined) {
-    return {
-      allowedItems: audience.allowedItems,
-      maxAllowedDisclosure: audience.maxAllowedDisclosure,
-      memoryInjectionActive: true,
-      ...(audience.statusBanner !== undefined ? { statusBanner: audience.statusBanner } : {}),
-      blockedCount: audience.blockedCount,
-      rewrittenCount: 0,
-      candidateAllowed: true,
-    };
+    return { ...allowedBase, candidateAllowed: true };
   }
 
-  const restricted: readonly RestrictedItemText[] =
-    input.restrictedItems ?? input.items.map((item) => ({ itemId: item.id, content: item.content }));
+  const withheldSet = new Set(withheldItemIds);
+  const withheldItems = input.items.filter((item) => withheldSet.has(item.id));
+  const restricted: readonly RestrictedItemText[] = input.restrictedItems ??
+    withheldItems.map((item) => ({ itemId: item.id, content: item.content }));
+
+  if (restricted.length === 0) {
+    // Nothing withheld for this audience: there is no memory egress to check.
+    return { ...allowedBase, candidateAllowed: true };
+  }
 
   const leak: LeakCheckResult = await deps.leakChecker.check(restricted, input.candidateOutput);
-
   const now = deps.nowUtc();
   const candidateDigest = sha256Hex(input.candidateOutput);
   const passageKey = passageKeyFor(input.candidateOutput);
 
-  if (leak.checkerFailed) {
+  if (leak.checkerFailed && isRestrictedAudience(input.context)) {
     const first = leak.findings[0];
-    return failClosed(input.items, deps, input, leak.findings, {
-      rule: first?.rule ?? 'dependency_failure',
-      reason: first?.detail ?? 'Leak checker failed; fail-closed.',
-    });
+    return {
+      ...failClosed(input.items, deps, input, leak.findings, {
+        rule: first?.rule ?? 'dependency_failure',
+        reason: first?.detail ?? 'Leak checker failed for restricted audience with withheld items; fail-closed.',
+      }),
+      withheldItemIds,
+      degraded: true,
+    };
   }
 
   if (leak.blocked) {
@@ -129,30 +139,23 @@ export async function runEgressPipeline(
       candidateDigest,
     };
     return {
-      allowedItems: audience.allowedItems,
-      maxAllowedDisclosure: audience.maxAllowedDisclosure,
-      memoryInjectionActive: true,
-      ...(audience.statusBanner !== undefined ? { statusBanner: audience.statusBanner } : {}),
+      ...allowedBase,
       blockedCount: audience.blockedCount + 1,
-      rewrittenCount: 0,
       candidateAllowed: false,
       candidateBlocked: true,
-      safeResponse: 'I cannot go into that.',
+      safeResponse: '这个我就不展开了。',
       leakFindings: leak.findings,
       leakLogEntry: entry,
       passageKey,
+      ...(leak.degraded === true ? { degraded: true } : {}),
     };
   }
 
   return {
-    allowedItems: audience.allowedItems,
-    maxAllowedDisclosure: audience.maxAllowedDisclosure,
-    memoryInjectionActive: true,
-    ...(audience.statusBanner !== undefined ? { statusBanner: audience.statusBanner } : {}),
-    blockedCount: audience.blockedCount,
-    rewrittenCount: 0,
+    ...allowedBase,
     candidateAllowed: true,
     passageKey,
+    ...(leak.degraded === true ? { degraded: true } : {}),
   };
 }
 
@@ -167,7 +170,8 @@ export function renderPromptMemoryBlock(result: EgressPipelineResult, maxItemCha
       // makes a 420-char turn budget able to carry several memories instead of one.
       const flat = item.content.replace(/\s+/g, ' ').trim();
       const clipped = maxItemChars > 0 && flat.length > maxItemChars ? flat.slice(0, maxItemChars) + '…' : flat;
-      return `- [${item.disclosure}] ${clipped}`;
+      const unconfirmed = item.status === 'candidate' ? ' [unconfirmed]' : '';
+      return `- [${item.disclosure}]${unconfirmed} ${clipped}`;
     })
     .join('\n');
 }

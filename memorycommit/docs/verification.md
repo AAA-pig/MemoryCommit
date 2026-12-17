@@ -10,10 +10,10 @@
 |---|---|
 | `cd memorycommit; npm run typecheck` | 通过 |
 | `npm run build` | 通过（`dist/bridge/cli.js` 已重建） |
-| `npm test` | **137 passed / 0 failed** |
-| 全量 Python `pytest -q` | **50 passed** |
-| Python 源码覆盖率（main + bridge + integration） | **96.00% 行** / 92.49% branch / 95.11% combined（1024 stmts, 41 miss） |
-| TS 源码覆盖率（dist JS，排除 tests/scripts） | **91.48% 行** / 74.49% branch / 85.27% funcs |
+| `npm test` | **142 passed / 0 failed** |
+| 全量 Python `pytest -q` | **53 passed** |
+| Python 源码覆盖率（main + bridge + integration） | **95.98% 行** / 92.50% branch / 95.09% combined（1046 stmts, 42 miss） |
+| TS 源码覆盖率（dist JS，排除 tests/scripts） | **91.37% 行** / 74.47% branch / 85.59% funcs |
 | main.py 门禁 | **100%**：47 stmts / 0 branch / Miss 0 |
 | `python tools/coverage_check.py` | 全部门禁通过（Python ≥90 行 + main 100% + TS ≥90 行） |
 | `git diff --check` | 通过 |
@@ -59,12 +59,11 @@
 
 ## 当前诚实状态
 
-- 千问小模型未部署：`health.leakCheckerHealthy=false` → egress fail-closed；system prompt 追加
-  `no memory injection` banner，没有任何记忆注入。
+- 千问小模型未部署：`health.leakCheckerHealthy=false`。**验收修正后** request-side owner_dm 仍按 audience 注入；candidate-output 只跑 deterministic 并标 degraded，不再是“无模型就绝对不注入”。
 - 旧 Python 的 BM25 / 工作记忆 / 信息冲刷 / 自动沉淀 / 备份 JSONL 已在 TS 重做（见下节）。
 - L-A..L-H 迁移模块已就绪；2026-12-17 已真实导入 `jingjing-memory/ledger.db`，见文末。
 - R13 独立蕴含复核 / R17 微调 taint 未做流水线（Lean 范围注明）。
-- 逐文件哈希：`docs/sha256sums.txt`（memorycommit 树）与 `docs/plugin-bridge-hashes.txt`（Python 宿主文件）。
+- 手维护逐文件哈希清单已移除（容易随内容漂移）；如需校验，CI 重新生成，不在仓内手改。
 
 
 ## 维护功能（旧 BM25 等 TS 重做）
@@ -121,7 +120,7 @@
 ## 补回 /记忆 导出 与 /记忆 唤起 预览（2026-12-18 前）
 
 - `/记忆 导出 [文件名]` 把 `bridge.list_items` 导出为 Markdown 到 `DATA_DIR/exports`，同名不覆盖、拒绝路径分隔符。
-- `/记忆 唤起 <query>` 只读搜索预览（明确注明 leakCheckerHealthy=false 不会注入）；search hit 现在显示 `match`（direct / direct+clue / clue / graph）与 clue。
+- `/记忆 唤起 <query>` 只读搜索预览；search hit 显示 `match`（direct / direct+clue / clue / graph）与 clue。（2026-12-17 验收修正后 owner_dm 无模型仍可注入。）
 - Python host 测试增至 35 passed（新增 export/awaken 测试）；TS 仍 127 passed。
 
 ## 路径统一到 D:\jingjingMemory（2026-12-17）
@@ -197,3 +196,17 @@
 - 自动调度：`handle_request` 的 5 分钟 housekeeping 检查 `JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS`（默认 24；0 关闭）；到期用 `asyncio.create_task(asyncio.to_thread(...))` 后台跑，不阻塞回复；按 jsonl mtime 节流并进程内防重入。无请求不会跑。
 - 测试：`tests/test_retrieval_eval.py` 2 条（状态不变+golden+趋势、housekeeping 调度节流）；TS 137 passed、Python 50 passed；Python line 96.00%/branch 92.49%/combined95.11%；TS line91.48%/branch74.49%/funcs85.27%；coverage gate 通过。
 - 真实 state 副本 smoke：30 条 self-recall top1=100%、MRR=1.0、mean=151.17ms、p95=179.65ms；state hash 不变。注意 self-recall 是回归基线，不代表真实满意度。
+
+
+## 2026-12-17 验收修正 A–J（真正召回、去掉反向闸与 tautology）
+
+- A/B `egress-pipeline.ts` + `ts_core_integration.py`：request-side 只看 audience，不再被 leakCheckerHealthy 全关；owner_dm 无模型可注入。candidateOutput 只检查 audience 判为 withheld 的 restricted item（只存 withheld ids 在 `_last_egress`）；owner_dm 不再改写自己的注入记忆；group 等受限 audience 的 withheld echo 才阻塞，safeResponse 改中文。
+- C `leak-checker.ts`：indirect 正则必须与 restricted item 有 literal anchor（共享 4-gram / token）才生效；无 item/无内容重叠不误拦。新增 50 条良性中文回复 precision 回归；20 条间接 hints 仍需 anchored 才命中。
+- D `main.py` + `ts_core_integration.py`：memory_propose / memory_write / memory_profile 必须带 quote；quote 必须为当前 source rawText 的 verbatim substring，用 UTF-16 offset 生成 span，禁止 implicit full-message span。
+- E `audience-policy.ts` + `egress-pipeline.ts`：candidate 只准 owner_dm 注入并渲染 `[unconfirmed]`；受限 audience 的 candidate 一律 withheld，active D3 仍可过。
+- F `store/db.ts`：`legacyClueGraph` 改内容寻址 cold sidecar + digest 引用（主 state 不再每 turn 序列化 3MB graph；单文件旧 state 兼容读取并自动外置）；`writeFile→fsync→rename→dir fsync`；写后 stat cache 同步不再 reset；新增 2000-item bounded test + beforeRename crash 测试。
+- G `retrieval_eval.py` + housekeeping：self-case 改名为 `selfEcho`（只报 top1/MRR/latency，不称 Recall）；golden 才报 Recall/MRR；自动 24h 调度仅在 golden_cases.jsonl 有有效 case 时才排程。
+- H `ts_core_integration.py`：group 非 owner 参与者消息/assistant 回复默认不记录；`JJ_MEMORY_RECORD_GROUP=1` 显式 opt-in。
+- I：删除 dead `loadPolicyDefaults` + `config/policy.defaults.json`（DEFAULT_POLICY 为唯一源）；删除手维护 sha256 manifest 引用；strip `pytest.ini` / `memorycommit/.gitignore` 的 BOM；修 README 旧 35→实际 53 测试数。
+- J `local-model-client.ts`/`cli.ts`：`JJ_MEMORY_TS_LOCAL_TIMEOUT_MS`，默认 6000ms（3×6s<20s bridge timeout）；Dreaming token estimate 改 CJK 逐字≈1 + 非CJK ceil(len/4)，测试覆盖。
+- 最终测试：TS **142 passed**、Python **53 passed**；Python 源 line 95.98%/branch92.50%/combined95.09%（1046 stmts, 42 miss）；TS line91.37%/branch74.47%/funcs85.59%；`tools/coverage_check.py` 通过。

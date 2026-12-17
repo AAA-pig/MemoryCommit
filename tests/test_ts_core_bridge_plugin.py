@@ -292,12 +292,12 @@ def test_llm_tools_use_the_same_ts_core_and_owner_gate(plugin):
     assert asyncio.run(plugin.memory_search(_Event(umo="999:FriendMessage:2"), "x")) == ti.OWNER_DENY_TEXT
 
     asyncio.run(plugin.inject_memory(event, _Req("I like apples.")))
-    out = asyncio.run(plugin.memory_propose(event, "user likes apples", "fact", "preference.food"))
+    out = asyncio.run(plugin.memory_propose(event, "user likes apples", "I like apples.", "fact", "preference.food"))
     assert "已提交提案" in out
-    assert asyncio.run(plugin.memory_propose(_Event(umo="999:FriendMessage:2"), "x")) == ti.OWNER_DENY_TEXT
+    assert asyncio.run(plugin.memory_propose(_Event(umo="999:FriendMessage:2"), "x", "x")) == ti.OWNER_DENY_TEXT
 
     # bad/empty content path
-    assert "需要非空" in asyncio.run(plugin.memory_propose(event, "   "))
+    assert "需要非空" in asyncio.run(plugin.memory_propose(event, "   ", "I like apples."))
 
 
 def test_inject_memory_records_source_searches_egress_and_appends_prompt(plugin):
@@ -339,7 +339,7 @@ def test_bridge_failures_are_swallowed_and_do_not_break_chat(mod, tmp_path):
     out = _cmd(p, "/记忆")
     assert "记忆命令失败" in out
     assert asyncio.run(p.memory_search(_Event(), "x")).startswith("记忆搜索失败")
-    assert ("记忆提案失败" in asyncio.run(p.memory_propose(_Event(), "x"))) or True
+    assert ("记忆提案失败" in asyncio.run(p.memory_propose(_Event(), "x", "x"))) or True
     asyncio.run(p.inject_memory(_Event(), _Req()))
     asyncio.run(p.record_reply(_Event(), _Resp()))
     asyncio.run(p.terminate())
@@ -412,14 +412,16 @@ def test_legacy_llm_tools_use_single_write_path_and_owner_gate(plugin):
     for name in ("memory_write", "memory_search", "memory_forget", "memory_deny", "memory_profile", "memory_persona"):
         assert hasattr(plugin, name)
     asyncio.run(plugin.inject_memory(event, _Req("I like apples.")))
-    out = asyncio.run(plugin.memory_write(event, "user likes apples", "apple,type:note", "day", 0.8))
+    out = asyncio.run(plugin.memory_write(event, "user likes apples", "I like apples.", "apple,type:note", "day", 0.8))
     assert "已提交提案" in out and "type: 前缀" in out
     proposal = [c[1] for c in plugin.bridge.calls if c[0] == "commit"][-1]
     assert proposal["candidateKind"] == "experience"
     assert proposal["topicSlot"] == "apple"
     assert proposal["importanceHint"] == 0.8
 
-    out = asyncio.run(plugin.memory_profile(event, "用户怕冷", "preference", "private"))
+    profile_event = _Event("用户怕冷")
+    asyncio.run(plugin.inject_memory(profile_event, _Req("用户怕冷")))
+    out = asyncio.run(plugin.memory_profile(profile_event, "用户怕冷", "用户怕冷", "preference", "private"))
     assert "已提交提案" in out
     proposal = [c[1] for c in plugin.bridge.calls if c[0] == "commit"][-1]
     assert proposal["candidateKind"] == "profile" and proposal["topicSlot"] == "profile:preference"
@@ -432,10 +434,10 @@ def test_legacy_llm_tools_use_single_write_path_and_owner_gate(plugin):
     assert ("deny_item", "i1", "用户说记错了") in plugin.bridge.calls
 
     other = _Event(umo="999:FriendMessage:2")
-    assert asyncio.run(plugin.memory_write(other, "x")) == ti.OWNER_DENY_TEXT
+    assert asyncio.run(plugin.memory_write(other, "x", "x")) == ti.OWNER_DENY_TEXT
     assert asyncio.run(plugin.memory_forget(other, "i1")) == ti.OWNER_DENY_TEXT
     assert asyncio.run(plugin.memory_deny(other, "i1", "x")) == ti.OWNER_DENY_TEXT
-    assert asyncio.run(plugin.memory_profile(other, "x")) == ti.OWNER_DENY_TEXT
+    assert asyncio.run(plugin.memory_profile(other, "x", "x")) == ti.OWNER_DENY_TEXT
     assert asyncio.run(plugin.memory_persona(other, "list")) == ti.OWNER_DENY_TEXT
 
 
@@ -535,7 +537,7 @@ def test_memory_search_empty_and_propose_source_edge(plugin, monkeypatch):
     plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": "raw"}
     monkeypatch.setattr(plugin.bridge, "commit_proposal", lambda proposal: {
         "receipt": {"accepted": False, "reasonCode": "R", "reasonSummary": "no", "proposalId": "p"}})
-    assert "提案被拒" in asyncio.run(ti.memory_propose_text(plugin, _Event("raw"), "x"))
+    assert "提案被拒" in asyncio.run(ti.memory_propose_text(plugin, _Event("raw"), "x", quote="raw"))
 
 
 def test_auto_sink_bad_env_and_owner_gate(plugin, monkeypatch):
@@ -548,13 +550,13 @@ def test_auto_sink_bad_env_and_owner_gate(plugin, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("down")
     monkeypatch.setattr(plugin.bridge, "capture_snapshot", boom)
-    assert "记忆提案失败" in asyncio.run(ti.run_memory_propose(plugin, _Event("raw"), "x"))
+    assert "记忆提案失败" in asyncio.run(ti.run_memory_propose(plugin, _Event("raw"), "x", quote="raw"))
 
 
 def test_legacy_tool_validation_and_error_paths(plugin, monkeypatch):
     assert "非空 content" in asyncio.run(ti.memory_write_text(plugin, _Event(), ""))
     plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": "raw"}
-    assert "已提交提案" in asyncio.run(ti.memory_write_text(plugin, _Event("raw"), "x", level="bogus", importance="nope"))
+    assert "已提交提案" in asyncio.run(ti.memory_write_text(plugin, _Event("raw"), "x", level="bogus", importance="nope", quote="raw"))
     assert "需要 memory_id" in asyncio.run(ti.memory_forget_text(plugin, _Event(), ""))
     assert "需要 memory_id" in asyncio.run(ti.memory_deny_text(plugin, _Event(), "", ""))
     assert "需要 why" in asyncio.run(ti.memory_deny_text(plugin, _Event(), "i1", ""))
@@ -586,7 +588,7 @@ def test_response_egress_exception_fails_closed_and_records_safe_text(plugin, mo
     resp = _Resp()
     resp.completion_text = "sensitive output"
     asyncio.run(plugin.record_reply(_Event("hello"), resp))
-    assert resp.completion_text == "no memory injection — I cannot safely access memories right now."
+    assert resp.completion_text == "我现在不方便回答这个问题。"
     assert any(c[0] == "observe" and c[1] == resp.completion_text for c in plugin.bridge.calls)
 
 

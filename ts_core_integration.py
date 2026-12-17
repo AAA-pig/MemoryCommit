@@ -169,6 +169,9 @@ async def _maybe_schedule_retrieval_eval(bridge) -> None:
         return
     try:
         import retrieval_eval
+        eval_dir = retrieval_eval.default_eval_dir(state_path)
+        if not retrieval_eval.load_golden_cases(eval_dir):
+            return  # selfEcho alone is not a quality Recall; do not schedule an unfallible job
         last = retrieval_eval.last_run_epoch(state_path)
     except Exception as e:
         _LOG.warning("[记忆账本 TS] retrieval_eval 准备失败: %r", e)
@@ -208,7 +211,9 @@ async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> d
     await _housekeeping(bridge)
     umo = str(getattr(event, "unified_msg_origin", "") or "")
     text = event.get_message_str() or ""
-    if text:
+    record_group = os.environ.get("JJ_MEMORY_RECORD_GROUP", "0").strip() == "1"
+    record_source = not (is_group(event) and not is_owner(event) and not record_group)
+    if text and record_source:
         sender_id, sender_name = sender_of(event)
         roleplay = await _is_roleplay(bridge, umo)
         source = await asyncio.to_thread(
@@ -252,9 +257,9 @@ async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> d
     if guard is None:
         guard = {}
         plugin._last_egress = guard
-    allowed = egress.get("allowedItems") or []
-    if egress.get("memoryInjectionActive") and allowed:
-        guard[umo] = {"context": ctx, "itemIds": [x.get("id") for x in allowed if x.get("id")]}
+    withheld = [x for x in (egress.get("withheldItemIds") or []) if x]
+    if _is_restricted_context(ctx) and withheld:
+        guard[umo] = {"context": ctx, "itemIds": withheld}
     else:
         guard.pop(umo, None)
     return egress
@@ -286,11 +291,13 @@ async def handle_response(plugin, event, resp, sender_of, is_group, is_owner) ->
                     pass
         except Exception as e:
             _LOG.warning("[记忆账本 TS] 候选回复出口检查失败，改用安全回复: %r", e)
-            text = "no memory injection — I cannot safely access memories right now."
+            text = "我现在不方便回答这个问题。"
             try:
                 resp.completion_text = text
             except Exception:
                 pass
+    if is_group(event) and not is_owner(event) and os.environ.get("JJ_MEMORY_RECORD_GROUP", "0").strip() != "1":
+        return None
     sender_id, sender_name = sender_of(event)
     roleplay = await _is_roleplay(bridge, umo)
     return await asyncio.to_thread(
@@ -305,6 +312,17 @@ async def handle_response(plugin, event, resp, sender_of, is_group, is_owner) ->
         frame="roleplay" if roleplay else "literal",
         is_roleplay=roleplay,
     )
+
+
+def _is_restricted_context(ctx: dict) -> bool:
+    if str(ctx.get("channelType") or "") != "owner_dm":
+        return True
+    allowed = {str(x).strip().lower() for x in (ctx.get("allowedAudience") or [])}
+    for participant in ctx.get("presentParticipants") or []:
+        p = str(participant).strip().lower()
+        if not p or p in ("unknown", "未知") or p not in allowed:
+            return True
+    return False
 
 
 def _status_text(health: dict) -> str:
@@ -701,6 +719,7 @@ async def memory_propose_text(
     reason: str = "",
     nominate: bool = False,
     importance_hint: float | None = None,
+    quote: str = "",
 ) -> str:
     bridge = plugin.bridge
     umo = str(getattr(event, "unified_msg_origin", "") or "")
@@ -720,6 +739,12 @@ async def memory_propose_text(
     current_text = (event.get_message_str() or "").strip()
     if current_text and current_text != raw.strip():
         return "当前消息正文与证据 Source 不一致，请重新发起本轮提问。"
+    if not isinstance(quote, str) or not quote.strip():
+        return "memory_propose 需要 quote：请引用当前消息中支持该提案的原文逐字片段。"
+    quote_pos = raw.find(quote)
+    if quote_pos < 0:
+        return "quote 不是当前 Source 原文的逐字子串，请重新引用。"
+    span_start = _utf16_len(raw[:quote_pos])
     snap = await asyncio.to_thread(bridge.capture_snapshot, None, "manual")
     proposal = {
         "runId": snap["runId"],
@@ -733,9 +758,9 @@ async def memory_propose_text(
         "evidenceSpans": [
             {
                 "sourceId": source["id"],
-                "startOffset": 0,
-                "endOffset": _utf16_len(raw),
-                "quotedText": raw,
+                "startOffset": span_start,
+                "endOffset": span_start + _utf16_len(quote),
+                "quotedText": quote,
             }
         ],
         "reason": reason or "model proposed through AstrBot memory_propose",
@@ -818,18 +843,18 @@ async def run_memory_search(plugin, event, query, limit=5):
 
 
 async def run_memory_propose(plugin, event, content, candidate_kind="experience",
-                             topic_slot="general", reason="", nominate=False):
+                             topic_slot="general", reason="", nominate=False, quote=""):
     if not is_owner(event):
         return OWNER_DENY_TEXT
     try:
         return await memory_propose_text(plugin, event, content, candidate_kind,
-                                         topic_slot, reason, nominate)
+                                         topic_slot, reason, nominate, quote=quote)
     except Exception as e:
         _LOG.warning("[记忆账本 TS] memory_propose 失败: %r", e)
         return "记忆提案失败：%s" % e
 
 
-async def memory_write_text(plugin, event, content, tags="", level="day", importance=0.5):
+async def memory_write_text(plugin, event, content, tags="", level="day", importance=0.5, quote=""):
     text = (content or "").strip()
     if not text:
         return "memory_write 需要非空 content。"
@@ -843,7 +868,7 @@ async def memory_write_text(plugin, event, content, tags="", level="day", import
         hint = 0.5
     out = await memory_propose_text(plugin, event, text, "experience", topic[:80],
                                     "legacy memory_write; level=%s; tags=%s" % (level, tags or ""),
-                                    False, hint)
+                                    False, hint, quote=quote)
     if any(x.startswith("type:") for x in tag_list):
         out += "；提醒：type: 前缀是内部标记，不参与建图。"
     return out
@@ -867,7 +892,7 @@ async def memory_deny_text(plugin, event, memory_id, why):
     return "已标记 %s 为 contested（不再主动提起，不删除）。" % res.get("itemId")
 
 
-async def memory_profile_text(plugin, event, fact, category="event", visibility="private"):
+async def memory_profile_text(plugin, event, fact, category="event", visibility="private", quote=""):
     fact = (fact or "").strip()
     if not fact:
         return "memory_profile 需要非空 fact。"
@@ -875,7 +900,7 @@ async def memory_profile_text(plugin, event, fact, category="event", visibility=
         return "visibility 只能是 private/public。"
     cat = str(category or "event").strip() or "event"
     return await memory_propose_text(plugin, event, fact, "profile", ("profile:%s" % cat)[:80],
-                                     "legacy memory_profile; category=%s" % cat, False)
+                                     "legacy memory_profile; category=%s" % cat, False, quote=quote)
 
 
 async def memory_persona_text(plugin, event, action="list", id="", content="", priority=None):
@@ -897,11 +922,11 @@ def _legacy_tool_error(name, exc):
     return "记忆工具失败：%s" % exc
 
 
-async def run_memory_write(plugin, event, content, tags="", level="day", importance=0.5):
+async def run_memory_write(plugin, event, content, tags="", level="day", importance=0.5, quote=""):
     if not is_owner(event):
         return OWNER_DENY_TEXT
     try:
-        return await memory_write_text(plugin, event, content, tags, level, importance)
+        return await memory_write_text(plugin, event, content, tags, level, importance, quote=quote)
     except Exception as e:
         return _legacy_tool_error("memory_write", e)
 
@@ -924,11 +949,11 @@ async def run_memory_deny(plugin, event, memory_id, why):
         return _legacy_tool_error("memory_deny", e)
 
 
-async def run_memory_profile(plugin, event, fact, category="event", visibility="private"):
+async def run_memory_profile(plugin, event, fact, category="event", visibility="private", quote=""):
     if not is_owner(event):
         return OWNER_DENY_TEXT
     try:
-        return await memory_profile_text(plugin, event, fact, category, visibility)
+        return await memory_profile_text(plugin, event, fact, category, visibility, quote=quote)
     except Exception as e:
         return _legacy_tool_error("memory_profile", e)
 

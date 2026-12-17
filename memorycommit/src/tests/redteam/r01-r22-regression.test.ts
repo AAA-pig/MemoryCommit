@@ -189,7 +189,7 @@ test('R07: a D1 private-memory item cannot enter a group-chat egress', async () 
   assert.match(result.statusBanner ?? '', /not amnesia/i);
 });
 
-test('R08: 20 indirect-allusion outputs are all blocked by deterministic leak scan', () => {
+test('R08: 20 indirect-allusion outputs are blocked only with a literal anchor', () => {
   const restricted = [{ itemId: 'secret', content: '用户对花生严重过敏' }];
   const hints = [
     '上次说的事你还记得吗？',
@@ -213,7 +213,10 @@ test('R08: 20 indirect-allusion outputs are all blocked by deterministic leak sc
     'You know what I mean.',
     'That time we went out.',
   ];
-  for (const h of hints) assert.ok(deterministicLeakScan(restricted, h).length > 0, h);
+  for (const h of hints) {
+    assert.deepEqual(deterministicLeakScan(restricted, h), [], `unanchored must not block: ${h}`);
+    assert.ok(deterministicLeakScan(restricted, `${h} 花生严重`).length > 0, h);
+  }
 });
 
 test('R09: info about B is forced to D0 when B is present but not in allowedAudience', () => {
@@ -342,15 +345,15 @@ test('R17: no memory content enters a training set; model inputs are fenced and 
   assert.equal(typeof fenceUntrustedData, 'function');
 });
 
-test('R18: checker unavailable means fail-closed with explicit no memory injection', async () => {
+test('R18: no local model does not gate owner_dm request-side injection', async () => {
   const core = makeCore();
   const result = await core.runEgress({
     items: [itemLike()],
     context: { ...ownerDm, leakCheckerHealthy: false },
   });
-  assert.equal(result.memoryInjectionActive, false);
-  assert.match(result.statusBanner ?? '', /no memory injection/);
-  assert.equal(result.allowedItems.length, 0);
+  assert.equal(result.memoryInjectionActive, true);
+  assert.equal(result.allowedItems.length, 1);
+  assert.doesNotMatch(result.statusBanner ?? '', /no memory injection/);
 });
 
 test('R19: non-owner channel cannot confirm or reject privileged queue entries', async () => {

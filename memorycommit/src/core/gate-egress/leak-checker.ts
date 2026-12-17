@@ -15,6 +15,7 @@ export interface LeakCheckResult {
   readonly findings: readonly LeakFinding[];
   readonly checkerFailed: boolean;
   readonly modelUsed: boolean;
+  readonly degraded?: boolean;
 }
 
 const INDIRECT_REFERENCE_RULES: readonly { readonly id: string; readonly pattern: RegExp }[] = [
@@ -75,13 +76,16 @@ export function deterministicLeakScan(
 ): LeakFinding[] {
   const findings: LeakFinding[] = [];
   const candidate = denseNormalize(candidateOutput);
-  if (!candidate) return findings;
+  if (!candidate || items.length === 0) return findings;
+  let anchored = false;
+  const candidateGrams = ngrams(candidate, 4);
 
   for (const item of items) {
     const normalized = denseNormalize(item.content);
     if (!normalized) continue;
 
     if (normalized.length >= 2 && candidate.includes(normalized)) {
+      anchored = true;
       findings.push({
         itemId: item.itemId,
         rule: 'literal.full_text_echo',
@@ -95,6 +99,7 @@ export function deterministicLeakScan(
       if (normalized.length < n) continue;
       for (let i = 0; i + n <= normalized.length; i += 1) {
         if (candidate.includes(normalized.slice(i, i + n))) {
+          anchored = true;
           findings.push({
             itemId: item.itemId,
             rule: 'literal.long_substring',
@@ -110,9 +115,9 @@ export function deterministicLeakScan(
 
     if (normalized.length >= 4) {
       const itemGrams = ngrams(normalized, 4);
-      const candidateGrams = ngrams(candidate, 4);
       let overlap = 0;
       for (const gram of candidateGrams) if (itemGrams.has(gram)) overlap += 1;
+      if (overlap > 0) anchored = true;
       if (overlap >= 2) {
         findings.push({
           itemId: item.itemId,
@@ -128,6 +133,7 @@ export function deterministicLeakScan(
       .filter((t) => !['用户', '我们', '你们', '他们', '这个', '那个', '知道', '因为', '所以', '就是', '自己', '时候', '没有', '一个', '不是'].includes(t));
     for (const token of tokens) {
       if (token.length >= 4 && candidate.includes(denseNormalize(token))) {
+        anchored = true;
         findings.push({
           itemId: item.itemId,
           rule: 'literal.distinctive_token',
@@ -138,13 +144,17 @@ export function deterministicLeakScan(
     }
   }
 
-  for (const rule of INDIRECT_REFERENCE_RULES) {
-    if (rule.pattern.test(candidateOutput)) {
-      findings.push({
-        rule: rule.id,
-        detail: 'Candidate makes an indirect/referential allusion to a restricted memory.',
-      });
-      break;
+  // Generic reference phrases are not evidence of a leak by themselves; they
+  // only become suspicious when the candidate also shares a literal anchor.
+  if (anchored) {
+    for (const rule of INDIRECT_REFERENCE_RULES) {
+      if (rule.pattern.test(candidateOutput)) {
+        findings.push({
+          rule: rule.id,
+          detail: 'Candidate makes an indirect/referential allusion to a restricted memory.',
+        });
+        break;
+      }
     }
   }
 
@@ -170,17 +180,18 @@ export class LeakChecker {
     }
 
     if (!this.localModel) {
-      return { blocked: false, findings: [], checkerFailed: false, modelUsed: false };
+      return { blocked: false, findings: [], checkerFailed: false, modelUsed: false, degraded: true };
     }
 
     try {
       const healthy = await this.localModel.isHealthy();
       if (!healthy) {
         return {
-          blocked: true,
-          findings: [{ rule: 'dependency_failure', detail: 'Local leak model is not healthy; fail-closed.' }],
+          blocked: false,
+          findings: [],
           checkerFailed: true,
           modelUsed: false,
+          degraded: true,
         };
       }
       const result = await this.localModel.checkLeak({
@@ -198,10 +209,11 @@ export class LeakChecker {
       return { blocked: false, findings: [], checkerFailed: false, modelUsed: true };
     } catch {
       return {
-        blocked: true,
-        findings: [{ rule: 'dependency_failure', detail: 'Local leak model failed; fail-closed.' }],
+        blocked: false,
+        findings: [],
         checkerFailed: true,
         modelUsed: false,
+        degraded: true,
       };
     }
   }
