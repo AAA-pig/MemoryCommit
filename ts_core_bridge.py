@@ -320,6 +320,24 @@ class TsCoreBridge:
             args["recordInjection"] = bool(record_injection)
         return self.request("egress", args)
 
+    def conversation_request(self, payload: dict) -> dict:
+        return self.request("conversation_request", payload)
+
+    def conversation_response(self, payload: dict) -> dict:
+        return self.request("conversation_response", payload)
+
+    def conversation_propose(self, payload: dict) -> dict:
+        return self.request("conversation_propose", payload)
+
+    def session_summary_get(self, session_id: str) -> Any:
+        return self.request("session_summary_get", {"sessionId": session_id}).get("summary")
+
+    def session_summary_set(self, session_id: str, content: str) -> dict:
+        return self.request("session_summary_set", {"sessionId": session_id, "content": content})
+
+    def list_archive(self, query: str = "", limit: int = 8) -> list:
+        return self.request("list_archive", {"query": query, "limit": int(limit)}).get("records") or []
+
     def search(self, query: str, limit: int = 10) -> list:
         return self.request("search", {"query": query, "limit": int(limit)}).get("hits") or []
 

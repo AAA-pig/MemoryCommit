@@ -1,5 +1,6 @@
 import type { ReasonCode } from '../types/constitution.js';
 import { isHighImpactDomain, isItemKind } from '../types/constitution.js';
+import { RELATIONSHIP_TYPES } from '../types/relationship.js';
 import {
   ALLOWED_EVIDENCE_SPAN_KEYS,
   ALLOWED_PROPOSAL_KEYS,
@@ -16,7 +17,7 @@ export interface SchemaValidationResult {
 }
 
 const ACTOR_TYPES: readonly string[] = ['model', 'dreaming', 'adapter_helper'];
-const RELATION_TYPES: readonly string[] = ['supports', 'conflicts', 'cluster_of'];
+const TIME_QUALITIES: readonly string[] = ['exact', 'approximate', 'unknown'];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -67,6 +68,23 @@ export function validateProposalSchema(rawInput: unknown): SchemaValidationResul
   if (!isItemKind(rawInput.candidateKind)) {
     return fail('SCHEMA_INVALID', 'Proposal candidateKind is not a known ItemKind.');
   }
+  if (rawInput.operation !== undefined && rawInput.operation !== 'create') {
+    return fail('SCHEMA_INVALID', 'Proposal operation must be "create" in this round.');
+  }
+  for (const field of ['validFromUtc', 'validToUtc'] as const) {
+    const value = rawInput[field];
+    if (value !== undefined && value !== null && (typeof value !== 'string' || Number.isNaN(Date.parse(value)))) {
+      return fail('SCHEMA_INVALID', `Proposal field ${field} must be an ISO time string or null.`);
+    }
+  }
+  if (typeof rawInput.validFromUtc === 'string' && typeof rawInput.validToUtc === 'string'
+    && rawInput.validToUtc <= rawInput.validFromUtc) {
+    return fail('INVALID_TIME_RANGE', 'Proposal validToUtc must be later than validFromUtc.');
+  }
+  if (rawInput.timeQuality !== undefined
+    && (typeof rawInput.timeQuality !== 'string' || !TIME_QUALITIES.includes(rawInput.timeQuality))) {
+    return fail('SCHEMA_INVALID', 'Proposal timeQuality must be exact, approximate or unknown.');
+  }
 
   if (!Array.isArray(rawInput.evidenceSpans) || rawInput.evidenceSpans.length === 0) {
     return fail('SCHEMA_INVALID', 'Proposal must include at least one evidence span.');
@@ -114,7 +132,7 @@ export function validateProposalSchema(rawInput: unknown): SchemaValidationResul
       if (typeof rel.targetItemId !== 'string' || rel.targetItemId.trim() === '') {
         return fail('SCHEMA_INVALID', `proposedRelations[${i}] needs a targetItemId.`);
       }
-      if (typeof rel.relationType !== 'string' || !RELATION_TYPES.includes(rel.relationType)) {
+      if (typeof rel.relationType !== 'string' || !(RELATIONSHIP_TYPES as readonly string[]).includes(rel.relationType)) {
         return fail('SCHEMA_INVALID', `proposedRelations[${i}] has an invalid relationType.`);
       }
     }

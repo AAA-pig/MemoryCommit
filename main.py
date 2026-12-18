@@ -18,7 +18,6 @@ class MemoryCommitPlugin(Star):
     def __init__(self, context: Context):
         super().__init__(context)
         self.bridge = _ts.make_bridge()
-        self._last_sources: dict = {}
 
     @filter.command("记忆")
     async def cmd_memory(self, event: AstrMessageEvent):

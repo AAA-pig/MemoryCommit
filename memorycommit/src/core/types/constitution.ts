@@ -19,7 +19,9 @@ export type ItemKind =
   | 'state'
   | 'hypothesis'
   | 'lesson'
-  | 'opinion';
+  | 'opinion'
+  | 'observation'
+  | 'investigation';
 
 export type ItemStatus =
   | 'active'
@@ -71,7 +73,14 @@ export type ReasonCode =
   // Privileged operations are only accepted through an authenticated owner channel.
   | 'OWNER_CHANNEL_REQUIRED'
   // A pending [C] entry passed its expiry window and is denied by default.
-  | 'CONFIRMATION_EXPIRED';
+  | 'CONFIRMATION_EXPIRED'
+  // Persistent-relationship integrity constraints.
+  | 'RELATION_TARGET_NOT_FOUND'
+  | 'RELATION_SELF_REFERENCE'
+  // Legacy History is historical archive material, never evidence for new cognition.
+  | 'LEGACY_HISTORY_NOT_EVIDENCE'
+  // A proposal supplied an invalid dual-time interval.
+  | 'INVALID_TIME_RANGE';
 
 export const HIGH_IMPACT_DOMAINS: ReadonlySet<HighImpactDomain> = new Set<HighImpactDomain>([
   'credentials',
@@ -91,6 +100,8 @@ export const ITEM_KINDS: readonly ItemKind[] = [
   'hypothesis',
   'lesson',
   'opinion',
+  'observation',
+  'investigation',
 ];
 
 export const ITEM_STATUSES: readonly ItemStatus[] = [

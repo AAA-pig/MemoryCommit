@@ -25,6 +25,14 @@ function residualCount(state: CoreState, hashes: readonly string[]): number {
   for (const clue of state.legacyClueGraph?.clues ?? []) {
     if (wanted.has(computeSaltedContentHash(clue.content, state.salt))) count += 1;
   }
+  for (const rel of Object.values(state.relationships)) {
+    for (const span of rel.evidenceSpans) {
+      if (wanted.has(computeSaltedContentHash(span.quotedText, state.salt))) count += 1;
+    }
+  }
+  for (const session of Object.values(state.conversationSessions)) {
+    if (session.summary !== undefined && wanted.has(computeSaltedContentHash(session.summary.content, state.salt))) count += 1;
+  }
   return count;
 }
 
@@ -67,6 +75,19 @@ class PrimaryStateLayer implements StorageLayer {
       for (const [id, item] of Object.entries(draft.items)) {
         if (item.supportingSourceIds.some((sid) => draft.sources[sid] === undefined)) {
           delete draft.items[id];
+          purged += 1;
+        }
+      }
+      for (const [rid, rel] of Object.entries(draft.relationships)) {
+        const dangling = draft.items[rel.fromItemId] === undefined
+          || draft.items[rel.toItemId] === undefined
+          || rel.sourceIds.some((sid) => draft.sources[sid] === undefined)
+          || rel.evidenceSpans.some((span) => draft.sources[span.sourceId] === undefined || idSet.has(span.sourceId) || hashSet.has(computeSaltedContentHash(span.quotedText, draft.salt)));
+        if (dangling) { delete draft.relationships[rid]; purged += 1; }
+      }
+      for (const [sessionId, session] of Object.entries(draft.conversationSessions)) {
+        if (session.summary !== undefined && hashSet.has(computeSaltedContentHash(session.summary.content, draft.salt))) {
+          delete draft.conversationSessions[sessionId];
           purged += 1;
         }
       }

@@ -1,9 +1,12 @@
-import type { HighImpactDomain, ItemKind, ItemStatus, ReasonCode } from './constitution.js';
+import type { HighImpactDomain, ItemKind, ItemStatus, ReasonCode, TimeQuality } from './constitution.js';
 import type { EvidenceSpan } from './source-item.js';
 
 export type ActorType = 'model' | 'dreaming' | 'adapter_helper';
 
-export type RelationType = 'supports' | 'conflicts' | 'cluster_of';
+import type { RelationshipType } from './relationship.js';
+
+export type RelationType = RelationshipType;
+export type ProposalOperation = 'create';
 
 export interface ProposedRelation {
   readonly targetItemId: string;
@@ -11,6 +14,8 @@ export interface ProposedRelation {
 }
 
 export interface MemoryProposal {
+  /** Explicit operation. This round admits create only; other operations stay future work. */
+  readonly operation?: ProposalOperation;
   readonly runId: string;
   readonly actorId: string;
   readonly actorType: ActorType;
@@ -28,11 +33,15 @@ export interface MemoryProposal {
   readonly highImpactDomain?: HighImpactDomain;
   readonly reason: string;
   readonly importanceHint?: number; // Ranking hint only; never enters hard rules.
+  readonly validFromUtc?: string | null;
+  readonly validToUtc?: string | null;
+  readonly timeQuality?: TimeQuality;
   readonly nominateForConfirm?: boolean; // Routes single-instance statement to [C] queue.
   readonly requestFalsePositiveReview?: boolean; // Routes repeated leak-block to owner review.
 }
 
 export const ALLOWED_PROPOSAL_KEYS: ReadonlySet<string> = new Set<string>([
+  'operation',
   'runId',
   'actorId',
   'actorType',
@@ -46,6 +55,9 @@ export const ALLOWED_PROPOSAL_KEYS: ReadonlySet<string> = new Set<string>([
   'highImpactDomain',
   'reason',
   'importanceHint',
+  'validFromUtc',
+  'validToUtc',
+  'timeQuality',
   'nominateForConfirm',
   'requestFalsePositiveReview',
 ]);

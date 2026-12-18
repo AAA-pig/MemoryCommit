@@ -42,7 +42,7 @@ def owned(monkeypatch, tmp_path):
 
 
 def _plugin(bridge):
-    return SimpleNamespace(bridge=bridge, _last_sources={})
+    return SimpleNamespace(bridge=bridge)
 
 
 def _bridge(tmp_path):
@@ -60,8 +60,10 @@ def test_assistant_reply_lands_with_distinct_source_id(tmp_path):
         event = Event("I like apples.", "same1")
         asyncio.run(_observe(plugin, event))
         assert asyncio.run(ti.handle_response_safe(plugin, event, SimpleNamespace(completion_text="Sure."))) is not None
-        assert bridge.health()["sourceCount"] == 2
-        ids = [s["id"] for s in bridge.list_sources("", 10)]
+        health = bridge.health()
+        assert health["archiveRecordCount"] == 2
+        assert health["sourceCount"] == 0  # raw chatter stays outside Active Memory
+        ids = [s["id"] for s in bridge.list_archive("", 10)]
         assert len(set(ids)) == 2
         assert any(i.endswith(":same1:assistant") for i in ids)
 
@@ -182,7 +184,7 @@ def test_owner_dm_response_is_not_rewritten_by_own_injected_items(tmp_path, monk
         asyncio.run(ti.run_memory_propose(plugin, event, "User enjoys reading books", "fact", "reading", quote="I enjoy reading books."))
         ask = Event("reading", "c2")
         asyncio.run(_observe(plugin, ask))
-        assert UMO not in (getattr(plugin, "_last_egress", {}) or {})
+        assert not (getattr(plugin, "_pending_guard", {}) or {}).get(UMO)
         resp = SimpleNamespace(completion_text="User enjoys reading books")
         asyncio.run(ti.handle_response_safe(plugin, ask, resp))
         assert resp.completion_text == "User enjoys reading books"
@@ -199,11 +201,11 @@ def test_restricted_audience_response_checks_withheld_items_and_rewrites_in_chin
         group_event = Event("reading", "g1")
         group_event.unified_msg_origin = "audit:GroupMessage:group1"
         asyncio.run(_observe(plugin, group_event))
-        assert plugin._last_egress[group_event.unified_msg_origin]["itemIds"] == [item_id]
+        assert plugin._pending_guard[group_event.unified_msg_origin] is True
         resp = SimpleNamespace(completion_text="User enjoys reading books")
         asyncio.run(ti.handle_response_safe(plugin, group_event, resp))
         assert resp.completion_text == "这个我就不展开了。"
-        assert plugin._last_egress == {}
+        assert plugin._pending_guard == {}
 
 
 @requires_node
@@ -213,7 +215,7 @@ def test_roleplay_state_is_persisted_and_marks_new_sources(tmp_path):
         assert "已进入 roleplay" in asyncio.run(ti.memory_command(plugin, "扮演 进入", UMO))
         ev = Event("I am a wizard.", "rp1")
         asyncio.run(_observe(plugin, ev))
-        source = next(s for s in bridge.list_sources("", 20) if s.get("rawText") == "I am a wizard.")
+        source = next(s for s in bridge.list_archive("", 20) if s.get("rawText") == "I am a wizard.")
         assert source["frame"] == "roleplay" and source["isRoleplaySegment"] is True
         # A fresh bridge process must see the persisted state, not just in-memory host state.
         second = _bridge(tmp_path)
@@ -224,7 +226,7 @@ def test_roleplay_state_is_persisted_and_marks_new_sources(tmp_path):
             second.close()
         ev2 = Event("I am a person.", "rp2")
         asyncio.run(_observe(plugin, ev2))
-        source2 = next(s for s in bridge.list_sources("", 20) if s.get("rawText") == "I am a person.")
+        source2 = next(s for s in bridge.list_archive("", 20) if s.get("rawText") == "I am a person.")
         assert source2["frame"] == "literal" and source2["isRoleplaySegment"] is False
 
 
@@ -254,14 +256,14 @@ def test_group_nonowner_sources_are_not_recorded_unless_opted_in(tmp_path, monke
         ev = Event("group chat message", "group-m1")
         ev.unified_msg_origin = "audit:GroupMessage:group1"
         asyncio.run(_observe(plugin, ev))
-        assert bridge.health()["sourceCount"] == 0
+        assert bridge.health()["archiveRecordCount"] == 0
         asyncio.run(ti.handle_response_safe(plugin, ev, SimpleNamespace(completion_text="group reply")))
-        assert bridge.health()["sourceCount"] == 0
+        assert bridge.health()["archiveRecordCount"] == 0
 
         monkeypatch.setenv("JJ_MEMORY_RECORD_GROUP", "1")
         ev2 = Event("group chat message opt in", "group-m2")
         ev2.unified_msg_origin = ev.unified_msg_origin
         asyncio.run(_observe(plugin, ev2))
-        assert bridge.health()["sourceCount"] == 1
+        assert bridge.health()["archiveRecordCount"] == 1
         asyncio.run(ti.handle_response_safe(plugin, ev2, SimpleNamespace(completion_text="group reply opted")))
-        assert bridge.health()["sourceCount"] == 2
+        assert bridge.health()["archiveRecordCount"] == 2

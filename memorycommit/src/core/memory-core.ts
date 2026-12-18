@@ -106,6 +106,11 @@ import {
   type LegacyImportPlan,
 } from '../migrate/importer.js';
 import type { MigrationAuditReport } from '../migrate/audit-report.js';
+import { validateProposalSchema } from './gate-write/schema-guard.js';
+import { aggregateTimeQuality, earliestValidFrom } from './dual-time.js';
+import type { MemoryRelationship, RelationshipTraversalNode, RelationshipType } from './types/relationship.js';
+import type { ConversationArchive } from './archive/conversation-archive.js';
+import { traverseRelationships } from './relationship-graph.js';
 
 export interface MemoryCoreOptions {
   readonly store: TransactionalStore;
@@ -113,6 +118,8 @@ export interface MemoryCoreOptions {
   readonly nowUtc?: () => string;
   readonly localModel?: LocalModelLeakDetector;
   readonly leakChecker?: LeakChecker;
+  /** Optional raw conversation archive; purge cascades into it when configured. */
+  readonly archive?: ConversationArchive;
 }
 
 export interface RecordSourceInput {
@@ -129,6 +136,30 @@ export interface RecordSourceInput {
   readonly provenance?: SourceProvenance;
   readonly confirmedFromSourceId?: string;
   readonly annotationNote?: string;
+}
+
+export function materializeMemorySource(
+  input: RecordSourceInput,
+  id: string,
+  recordedAtUtc: string,
+): MemorySource {
+  const validTimeUtc = input.validTimeUtc === undefined ? null : input.validTimeUtc;
+  const timeQuality: TimeQuality = input.timeQuality ?? (validTimeUtc === null ? 'unknown' : 'exact');
+  return {
+    id,
+    sessionId: input.sessionId,
+    speaker: input.speaker,
+    audience: input.audience ?? [],
+    rawText: input.rawText,
+    frame: input.frame ?? 'literal',
+    isRoleplaySegment: input.isRoleplaySegment ?? false,
+    validTimeUtc,
+    timeQuality,
+    recordedAtUtc,
+    provenance: input.provenance ?? 'live',
+    ...(input.confirmedFromSourceId !== undefined ? { confirmedFromSourceId: input.confirmedFromSourceId } : {}),
+    ...(input.annotationNote !== undefined ? { annotationNote: input.annotationNote } : {}),
+  };
 }
 
 export interface ConfirmationApprovalResult {
@@ -234,12 +265,14 @@ export class MemoryCore {
   readonly leakChecker: LeakChecker;
   private readonly nowFn: () => string;
   private readonly localModel: LocalModelLeakDetector | undefined;
+  private readonly archive: ConversationArchive | undefined;
 
   constructor(options: MemoryCoreOptions) {
     this.store = options.store;
     this.policy = options.policy ?? DEFAULT_POLICY;
     this.nowFn = options.nowUtc ?? (() => new Date().toISOString());
     this.localModel = options.localModel;
+    this.archive = options.archive;
     this.leakChecker =
       options.leakChecker ??
       (options.localModel ? new LeakChecker({ localModel: options.localModel }) : new LeakChecker());
@@ -466,27 +499,21 @@ export class MemoryCore {
       const id = input.id ?? nextStateId(draft, 'src');
       if (draft.sources[id] !== undefined) throw new Error(`Source id already exists (immutable): ${id}`);
       const recordedAtUtc = input.recordedAtUtc ?? this.nowFn();
-      const validTimeUtc = input.validTimeUtc === undefined ? null : input.validTimeUtc;
-      const timeQuality: TimeQuality = input.timeQuality ?? (validTimeUtc === null ? 'unknown' : 'exact');
-      const source: MemorySource = {
-        id,
-        sessionId: input.sessionId,
-        speaker: input.speaker,
-        audience: input.audience ?? [],
-        rawText: input.rawText,
-        frame: input.frame ?? 'literal',
-        isRoleplaySegment: input.isRoleplaySegment ?? false,
-        validTimeUtc,
-        timeQuality,
-        recordedAtUtc,
-        provenance: input.provenance ?? 'live',
-        ...(input.confirmedFromSourceId !== undefined ? { confirmedFromSourceId: input.confirmedFromSourceId } : {}),
-        ...(input.annotationNote !== undefined ? { annotationNote: input.annotationNote } : {}),
-      };
+      const source = materializeMemorySource(input, id, recordedAtUtc);
       draft.sources[id] = source;
       draft.sourceStates[id] = 'active';
       return source;
     });
+  }
+
+  /** Persistent cursor for a named incremental reader (e.g. dreaming-archive). */
+  getArchiveCursor(name: string): string | undefined {
+    return this.store.read().archiveCursors[name];
+  }
+
+  async setArchiveCursor(name: string, cursor: string): Promise<void> {
+    if (name.trim().length === 0 || !/^\d+$/.test(cursor)) throw new Error('Archive cursor name and non-negative integer cursor are required.');
+    await this.store.transact((draft) => { draft.archiveCursors[name] = cursor; });
   }
 
   async captureSnapshot(input: CaptureSnapshotInput): Promise<DreamingSnapshot> {
@@ -533,6 +560,7 @@ export class MemoryCore {
             sourcesById,
             suppressedOrPurgedSourceIds: suppressed,
             getTargetItemKind: (itemId: string) => draft.items[itemId]?.kind,
+            getItemExists: (itemId: string) => draft.items[itemId] !== undefined && draft.items[itemId].migrationRunId === undefined,
             snapshotSourceIds: new Set(stored?.sourceIds ?? []),
           };
         },
@@ -564,10 +592,44 @@ export class MemoryCore {
       };
 
       const receipt = await runCommitPipeline(rawProposal, deps);
+      if (receipt.accepted && receipt.itemId !== undefined) {
+        this.persistProposalRelationships(draft, receipt.itemId, receipt.proposalId, receipt.loggedAtUtc, rawProposal);
+      }
       const digest = computeProposalDigest(rawProposal);
       if (draft.receiptsByDigest[digest] === undefined) draft.receiptsByDigest[digest] = receipt;
       return receipt;
     });
+  }
+
+  /** Persisted only inside the same commit transaction; never from an adapter or model. */
+  private persistProposalRelationships(
+    draft: CoreState,
+    itemId: string,
+    proposalId: string,
+    createdAtUtc: string,
+    rawProposal: unknown,
+  ): void {
+    const parsed = validateProposalSchema(rawProposal);
+    if (!parsed.ok || parsed.proposal === undefined) return;
+    for (const rel of parsed.proposal.proposedRelations ?? []) {
+      const exists = Object.values(draft.relationships).some(
+        (stored) => stored.fromItemId === itemId && stored.toItemId === rel.targetItemId && stored.type === rel.relationType,
+      );
+      if (exists) continue;
+      const id = nextStateId(draft, 'rel');
+      const relationship: MemoryRelationship = {
+        id,
+        fromItemId: itemId,
+        toItemId: rel.targetItemId,
+        type: rel.relationType,
+        createdAtUtc,
+        sourceIds: [...new Set(parsed.proposal.evidenceSpans.map((span) => span.sourceId))],
+        evidenceSpans: parsed.proposal.evidenceSpans.map((span) => ({ ...span })),
+        createdBy: 'proposal',
+        proposalId,
+      };
+      draft.relationships[id] = relationship;
+    }
   }
 
   private isFreshExplicitRestatement(
@@ -606,6 +668,9 @@ export class MemoryCore {
 
     const highImpactDomain =
       params.highImpactDomain ?? detectHighImpactDomains(proposal.content)[0];
+    const validFromUtc = proposal.validFromUtc !== undefined ? proposal.validFromUtc : earliestValidFrom(sources);
+    const validToUtc = proposal.validToUtc !== undefined ? proposal.validToUtc : null;
+    const itemTimeQuality = proposal.timeQuality ?? aggregateTimeQuality(sources);
     draft.eventSeq += 1;
     const createdSeq = draft.eventSeq;
     const item: MemoryItem = {
@@ -625,6 +690,11 @@ export class MemoryCore {
       ...(params.expiresAtUtc !== undefined ? { expiresAtUtc: params.expiresAtUtc } : {}),
       createdAtUtc: now,
       updatedAtUtc: now,
+      validFromUtc,
+      validToUtc,
+      timeQuality: itemTimeQuality,
+      recordedAtUtc: now,
+      revisedAtUtc: now,
       ...(proposal.importanceHint !== undefined ? { importanceHint: proposal.importanceHint } : {}),
       createdSeq,
       lastAccessSeq: createdSeq,
@@ -662,7 +732,10 @@ export class MemoryCore {
     return this.store.read().rejections;
   }
 
-  /** Deterministic lexical retrieval over eligible items (TS Core is the only search authority). */
+  /**
+   * Deterministic lexical retrieval over eligible Active Memory items. Legacy
+   * History's clue graph is intentionally excluded from this default path.
+   */
   search(query: string, limit = 10): MemorySearchHit[] {
     const state = this.store.read();
     return searchMemoryItems(Object.values(state.items), query, {
@@ -670,8 +743,34 @@ export class MemoryCore {
       limit,
       suppressions: state.suppressions,
       salt: state.salt,
-      ...(state.legacyClueGraph !== undefined ? { clueGraph: state.legacyClueGraph } : {}),
     });
+  }
+
+  /**
+   * Recall-oriented search used by owner queries, Dreaming, and evaluation.
+   * It may include contested records; callers must use searchForInjection for dialogue context.
+   */
+  searchForInjection(query: string, limit = 5): MemorySearchHit[] {
+    const n = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 5;
+    return this.search(query, Math.max(20, n * 4))
+      .filter((hit) => hit.item.status !== 'contested')
+      .slice(0, n);
+  }
+
+  /** Read persistent relationships; optional filter to one item's incident edges. */
+  listRelationships(itemId?: string): readonly MemoryRelationship[] {
+    const all = Object.values(this.store.read().relationships);
+    return itemId === undefined
+      ? all
+      : all.filter((rel) => rel.fromItemId === itemId || rel.toItemId === itemId);
+  }
+
+  /** Bounded relationship-assisted retrieval starting from one item. */
+  traverseRelationships(
+    itemId: string,
+    options: { maxHops?: number; limit?: number; types?: readonly RelationshipType[] } = {},
+  ): readonly RelationshipTraversalNode[] {
+    return traverseRelationships(Object.values(this.store.read().relationships), itemId, options);
   }
 
   /**
@@ -1506,8 +1605,18 @@ export class MemoryCore {
   }
 
   async purgeByIds(ids: readonly string[], saltedHashes: readonly string[]): Promise<readonly PurgeLayerReport[]> {
+    const before = this.store.read();
+    const expandedIds = new Set(ids);
+    for (const itemId of ids) {
+      const item = before.items[itemId];
+      if (item === undefined) continue;
+      for (const sourceId of item.supportingSourceIds) expandedIds.add(sourceId);
+      for (const span of item.evidenceSpans) expandedIds.add(span.sourceId);
+    }
     const registry = createCoreStorageRegistry(this.store);
-    return registry.purgeByIds(ids, saltedHashes);
+    const reports = await registry.purgeByIds([...expandedIds], saltedHashes);
+    this.archive?.purgeByIds([...expandedIds], saltedHashes, before.salt);
+    return reports;
   }
 }
 

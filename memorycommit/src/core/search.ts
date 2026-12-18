@@ -2,6 +2,7 @@ import type { SuppressionRecord } from './types/ledger-egress.js';
 import type { MemoryItem } from './types/source-item.js';
 import { normalizeForFingerprint } from './ledger/fingerprint.js';
 import { isItemSuppressedByRules } from './ledger/tombstone.js';
+import { isValidityExpired } from './dual-time.js';
 import {
   buildClueAdjacency,
   computeClueHits,
@@ -126,8 +127,10 @@ export function searchMemoryItems(
   const qTokens = tokenizeMemoryText(query);
   if (qTokens.length === 0 && !normalizeForFingerprint(query)) return [];
   const eligible = items.filter((item) => {
+    if (item.migrationRunId !== undefined) return false;
     if (!SEARCHABLE_STATUSES.has(item.status)) return false;
     if (item.autoSink === true) return false;
+    if (isValidityExpired(item, options.nowUtc)) return false;
     if (item.expiresAtUtc !== undefined && item.expiresAtUtc <= options.nowUtc) return false;
     if (options.suppressions !== undefined && options.salt !== undefined && isItemSuppressedByRules(item, options.suppressions, options.salt)) return false;
     return true;

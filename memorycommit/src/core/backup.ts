@@ -1,5 +1,6 @@
 import { sha256Hex } from './ledger/fingerprint.js';
 import type { CoreState } from './store/db.js';
+import { migrateCoreState } from './store/schema-migrations.js';
 
 export const BACKUP_FORMAT = 'memorycommit-core-backup';
 export const BACKUP_VERSION = 1;
@@ -69,11 +70,12 @@ export function parseBackup(text: string): ParsedBackup {
     throw new BackupFormatError('backup state envelope is invalid');
   }
   const state = envelope.data as Partial<CoreState>;
-  if (state.schemaVersion !== 1 || typeof state.salt !== 'string' || typeof state.sources !== 'object' || state.sources === null || typeof state.items !== 'object' || state.items === null) {
+  const schemaVersion: unknown = state.schemaVersion;
+  if ((schemaVersion !== 1 && schemaVersion !== 2) || typeof state.salt !== 'string' || typeof state.sources !== 'object' || state.sources === null || typeof state.items !== 'object' || state.items === null) {
     throw new BackupFormatError('backup state is missing required core fields');
   }
   return {
-    state: envelope.data as CoreState,
+    state: migrateCoreState(envelope.data),
     exportedAtUtc: String(header.exportedAtUtc ?? ''),
     counts: (header.counts ?? {}) as Record<string, number>,
   };

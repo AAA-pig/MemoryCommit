@@ -58,7 +58,8 @@ test('schema: missing or empty required fields fail', () => {
   assert.equal(validateProposalSchema({ ...validRaw(), content: '   ' }).reasonCode, 'SCHEMA_INVALID');
   assert.equal(validateProposalSchema({ ...validRaw(), reason: '' }).reasonCode, 'SCHEMA_INVALID');
   assert.equal(validateProposalSchema({ ...validRaw(), actorType: 'human' }).reasonCode, 'SCHEMA_INVALID');
-  assert.equal(validateProposalSchema({ ...validRaw(), candidateKind: 'observation' }).reasonCode, 'SCHEMA_INVALID');
+  assert.equal(validateProposalSchema({ ...validRaw(), candidateKind: 'rumor_fabricated_kind' }).reasonCode, 'SCHEMA_INVALID');
+  assert.equal(validateProposalSchema({ ...validRaw(), candidateKind: 'observation' }).ok, true);
 });
 
 test('schema: evidence spans are shape-checked and trap unknown nested fields', () => {

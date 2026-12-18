@@ -53,6 +53,12 @@ export interface MemoryItem {
   readonly expiresAtUtc?: string;
   readonly createdAtUtc: string;
   readonly updatedAtUtc: string;
+  /** Valid-time interval. null/absent means unknown or open-ended, never exact. */
+  readonly validFromUtc?: string | null;
+  readonly validToUtc?: string | null;
+  /** Record time is distinct from the event time (createdAt/updatedAt stay for compatibility). */
+  readonly recordedAtUtc?: string;
+  readonly revisedAtUtc?: string;
   // Ranking/working-memory metadata (optional; never hard safety rules).
   readonly importanceHint?: number;
   readonly createdSeq?: number;

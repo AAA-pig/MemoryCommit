@@ -10,6 +10,18 @@ from pathlib import Path
 
 import pytest
 
+# On this Windows sandbox, directories created with Python's 0700 mode inherit a
+# DACL that denies the creating user the right to list them (WinError 5).
+# pytest's tmp_path uses mkdtemp/0700, so normalise directory creation mode here.
+if os.name == "nt":
+    _original_os_mkdir = os.mkdir
+
+    def _mkdir_with_listable_mode(path, mode=0o777, *args, **kwargs):
+        del mode
+        return _original_os_mkdir(path, 0o777, *args, **kwargs)
+
+    os.mkdir = _mkdir_with_listable_mode
+
 
 class _Anything:
     """吃任意属性、任意调用；单参数单可调用对象时当装饰器透传。"""
@@ -76,7 +88,9 @@ os.environ.setdefault("JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS", "0")
 
 @pytest.fixture(scope="session", autouse=True)
 def _sandbox_session_env():
-    tmp_dir = Path(__file__).resolve().parent / ".temp" / "tmp"
+    # The repository .temp directory can be access-restricted in this sandbox;
+    # use an ignored workspace-local directory for pytest temp files instead.
+    tmp_dir = Path(__file__).resolve().parent / ".test-tmp-pytest-2" / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     orig_tempdir = tempfile.tempdir
     tempfile.tempdir = str(tmp_dir)

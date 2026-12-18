@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { BridgeDispatcher } from './bridge.js';
+import { ConversationArchive } from '../core/archive/conversation-archive.js';
 import { MemoryCore } from '../core/memory-core.js';
 import { JsonFileStore } from '../core/store/db.js';
 import { resolveStorageLayout } from '../core/storage/layout-resolver.js';
@@ -71,11 +72,13 @@ async function main(): Promise<void> {
         ...(options.localTimeoutMs !== undefined ? { timeoutMs: options.localTimeoutMs } : {}),
       })
     : undefined;
+  const archive = new ConversationArchive(path.join(path.dirname(options.statePath), 'conversation-archive.jsonl'));
   const core = new MemoryCore({
     store,
+    archive,
     ...(localModel !== undefined ? { localModel } : {}),
   });
-  const dispatcher = new BridgeDispatcher(core, options.statePath);
+  const dispatcher = new BridgeDispatcher(core, options.statePath, archive);
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of rl) {

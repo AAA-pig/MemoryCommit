@@ -7,14 +7,14 @@ AstrBot 外置记忆插件，**唯一记忆引擎是 `memorycommit/` 里的 Type
 
 ```
 main.py                     AstrBot 薄宿主（62 行）：注册 /记忆 命令、7 个 LLM 工具、2 个 hook
-ts_core_integration.py      owner 门、命令/工具文案、异常吞咽（TS bridge 调用）
+ts_core_integration.py      owner 门、AstrBot source/context 映射、命令/工具文案、异常吞咽（只转发到 TS）
 ts_core_bridge.py           Python → Node 的持久子进程 JSON-lines 客户端
-memorycommit/               TS 唯一引擎 + 红队/单元测试 + 工程方案 docs
+memorycommit/               TS 唯一引擎；application/conversation 对话运行时 + 红队/单元测试 + docs
 tests/                      新宿主的 Python 测试（bridge 端到端 / 薄 main / 包导入）
 ```
 
 数据流：`AstrBot → main.py → ts_core_integration → ts_core_bridge → node
-memorycommit/dist/bridge/cli.js → MemoryCore（唯一裁决）`。
+memorycommit/dist/bridge/cli.js → BridgeDispatcher → ConversationRuntime → MemoryCore（唯一裁决）`。
 
 ## 快速验证
 
@@ -22,13 +22,15 @@ memorycommit/dist/bridge/cli.js → MemoryCore（唯一裁决）`。
 cd memorycommit
 npm install
 npm run build
-npm test                       # 152 passed
+npm test                       # 193 passed
 cd ..
-.\.venv\Scripts\python.exe -m pytest -q       # 55 passed
+.\.venv\Scripts\python.exe -m pytest -q       # 56 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 96.04%、TS 源 91.28%），另保留 `main.py` 行+分支 100%（47 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 95.56%、TS 源 91.78%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
+第一轮目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
+第二轮优化（归档、检索、只读评测）：`memorycommit/docs/architecture-optimization-round2.md`。
 
 ## 质量门禁
 
@@ -117,11 +119,10 @@ owner 名单也可写在 `DATA_DIR/owners.json`（字符串列表或 `{"owners":
   本地模型缺失只让候选回复检查 degraded（deterministic 规则照跑，不因此关闭注入）；fail-closed 只用于受限 audience 且有 withheld items 的候选检查。
   部署接口：`memorycommit/docs/local-model-deploy.md`、`config/local-model.env.example`、`npm run local-model:check`；`health.leakCheckerConfigured` 区分“未配置”和“已配置但不健康”。
 - 所有记忆逻辑都在 TS Core；Python 只做 AstrBot 必需 I/O。没有旧引擎代码。
-- 旧档案 `D:\jingjingMemory\legacy-archive` 只读；2026-12-17 已把 `jingjing-memory/ledger.db` 受控迁入 active：
-  初始 1076 candidate 后，按 L-H 把 181 条旧 auto_sink 改为 non-MemoryItem 的 legacySummaryViews；
-  最终 **895 candidate**（890 memory + 5 profile）、**181 legacySummaryViews**、61 source、1 tombstone、5 persona。
-  线索图 clue 1514 / memory_clue 4543（L-H 后）/ memory_link 17163 已启用；旧库 SHA-256 不变。
-  bilibili_ai_bot / companion-946 另行处理，未迁。
+- 旧档案 `D:\jingjingMemory\legacy-archive` 只读。2026-12-18 架构轮把 Legacy History 与 Active Memory 隔离：
+  bridge 的旧档查询改走只读 `LegacyHistoryReader`（不分类、不写回）；默认 Active 检索、Dreaming、
+  新 evidence 与关系目标都排除 migrationRunId/legacy_import；MemoryCore.search 不再使用 legacyClueGraph。
+  既有 state 里已迁入的 legacy 条目与线索图仍在原文件中，未删除，处置方式见 architecture-v2.md 的 C1/C3 待决项。
 - 旧 Python 的 BM25 / 工作记忆 / 信息冲刷 / 自动沉淀 / JSONL 备份已用 TS 重新实现（非旧 Python）：
   BM25 k1=1.5,b=0.75 + 30 天半衰期；workingTier 0/1；flush 压力；autoSink 摘要索引（不进注入）；
   `memorycommit/src/core/backup.ts` JSONL 备份（header/state/eof + sha256）。

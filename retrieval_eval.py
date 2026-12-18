@@ -1,19 +1,16 @@
 # -*- coding: utf-8 -*-
-"""长期检索质量评测：只读状态副本，追加趋势摘要，不污染 active state。
+"""长期检索质量评测：经 TS Bridge 只读查询，追加趋势摘要，不污染 active state。
 
-自动部分用稳定的 self-recall：按 item id 哈希抽可检索条目，拿 content 当 query，
+自动部分用稳定的 self-recall：TS 候选选择按 item id 哈希抽可检索条目，拿 content 当 query，
 检查它是否进入 top5/top10。它测的是索引/排序/过滤回归，不代表真实用户满意度；
 真实满意度需要把人工标注放进 evaluation/golden_cases.jsonl。
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import shutil
 import statistics
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,19 +21,9 @@ if str(ROOT) not in sys.path:
 
 from ts_core_bridge import TsCoreBridge  # noqa: E402
 
-SEARCHABLE_STATUSES = {"active", "candidate", "contested"}
-
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-
-
-def _sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def default_eval_dir(state_path: str | Path) -> Path:
@@ -50,34 +37,6 @@ def last_run_epoch(state_path: str | Path, evaluation_dir: str | Path | None = N
         return (path / "retrieval-eval.jsonl").stat().st_mtime
     except OSError:
         return None
-
-
-def select_self_cases(state: dict, sample: int = 30, now_utc: str | None = None) -> list[dict]:
-    now = now_utc or _utc_now()
-    candidates = []
-    for item in (state.get("items") or {}).values():
-        if item.get("status") not in SEARCHABLE_STATUSES:
-            continue
-        if item.get("autoSink") is True:
-            continue
-        expires = item.get("expiresAtUtc")
-        if isinstance(expires, str) and expires <= now:
-            continue
-        content = str(item.get("content") or "").strip()
-        if not content:
-            continue
-        candidates.append(item)
-    # Stable by id: the same items remain in the sample as the state grows.
-    candidates.sort(key=lambda it: hashlib.sha256(("retrieval-eval-v1:" + str(it.get("id"))).encode("utf-8")).digest())
-    out = []
-    for item in candidates[: max(0, int(sample))]:
-        out.append({
-            "caseId": "self:" + str(item.get("id")),
-            "kind": "self",
-            "query": str(item.get("content") or "")[:300],
-            "expectedIds": [str(item.get("id"))],
-        })
-    return out
 
 
 def load_golden_cases(evaluation_dir: str | Path) -> list[dict]:
@@ -164,30 +123,33 @@ def run_retrieval_eval(
     limit: int = 10,
     now_utc: str | None = None,
 ) -> dict:
+    """Evaluate only through read-only TypeScript Bridge operations.
+
+    No Python code opens state.json: candidate selection and search both run
+    inside TypeScript Core. State fingerprints before/after prove no writes.
+    """
     state_path = Path(state_path).resolve()
     eval_dir = Path(evaluation_dir) if evaluation_dir else default_eval_dir(state_path)
     eval_dir.mkdir(parents=True, exist_ok=True)
-    state_before = _sha256(state_path)
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    self_cases = select_self_cases(state, sample=sample, now_utc=now_utc)
-    golden_cases = load_golden_cases(eval_dir)
-    cases = self_cases + golden_cases
     started = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="jj-retrieval-eval-") as td:
-        copy_path = Path(td) / "state.json"
-        shutil.copyfile(state_path, copy_path)
-        bridge = TsCoreBridge(state_path=str(copy_path))
-        try:
-            rows = [_evaluate_case(bridge, case, limit) for case in cases]
-        finally:
-            bridge.close()
-    state_after = _sha256(state_path)
+    eval_now = now_utc or _utc_now()
+    bridge = TsCoreBridge(state_path=str(state_path))
+    try:
+        before = str(bridge.request("state_fingerprint").get("sha256") or "")
+        cases_payload = bridge.request("retrieval_eval_cases", {"sample": int(sample), "nowUtc": eval_now})
+        self_cases = list(cases_payload.get("cases") or [])
+        golden_cases = load_golden_cases(eval_dir)
+        cases = self_cases + golden_cases
+        rows = [_evaluate_case(bridge, case, limit) for case in cases]
+        after = str(bridge.request("state_fingerprint").get("sha256") or "")
+    finally:
+        bridge.close()
     report = {
-        "schema": "retrieval-eval/v2",
-        "timestampUtc": now_utc or _utc_now(),
+        "schema": "retrieval-eval/v3",
+        "timestampUtc": eval_now,
         "statePath": str(state_path),
-        "stateSha256": state_before,
-        "stateUnchanged": state_after == state_before,
+        "stateSha256": before,
+        "stateUnchanged": after == before,
         "sample": int(sample),
         "limit": int(limit),
         "selfEcho": _echo_summary([r for r in rows if r["kind"] == "self"]),
@@ -195,7 +157,7 @@ def run_retrieval_eval(
         "elapsedSec": round(time.perf_counter() - started, 2),
         "cases": rows,
     }
-    if state_after != state_before:
+    if after != before:
         raise RuntimeError("retrieval evaluation changed the original state file")
     summary = {k: v for k, v in report.items() if k != "cases"}
     with open(eval_dir / "retrieval-eval.jsonl", "a", encoding="utf-8") as fh:
@@ -204,7 +166,6 @@ def run_retrieval_eval(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     return report
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Read-only long-term retrieval quality evaluation")

@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .ts_core_bridge import TsCoreBridge, build_astrbot_egress_context, _event_message_id
+    from .ts_core_bridge import TsCoreBridge, build_astrbot_egress_context, build_astrbot_source, _event_message_id
 except ImportError:  # 平铺测试导入
-    from ts_core_bridge import TsCoreBridge, build_astrbot_egress_context, _event_message_id
+    from ts_core_bridge import TsCoreBridge, build_astrbot_egress_context, build_astrbot_source, _event_message_id
 
 _LOG = logging.getLogger("astrbot_plugin_memory_commit")
 OWNER_ACTOR = {"id": "owner", "isOwner": True, "authenticated": True}
@@ -220,37 +220,55 @@ async def _health(bridge: TsCoreBridge) -> dict:
     return await asyncio.to_thread(bridge.health)
 
 
+def _astrbot_history(req) -> list:
+    raw = getattr(req, "contexts", None)
+    if not isinstance(raw, list):
+        return []
+    history = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role in ("system", "user", "assistant", "tool") and isinstance(content, str):
+            history.append({"role": role, "content": content})
+    return history
+
+
+def _context_token_budget() -> int:
+    raw = os.environ.get("JJ_MEMORY_CONTEXT_TOKEN_BUDGET", "4096")
+    try:
+        return max(64, int(raw or 4096))
+    except (TypeError, ValueError):
+        return 4096
+
+
 async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> dict:
-    """on_llm_request：记录 user Source → 搜索 → 出口闸 → 拼 system_prompt。"""
+    """on_llm_request：交给 TS ConversationRuntime 决定窗口、检索、出口与注入。"""
     bridge = plugin.bridge
     await _housekeeping(bridge)
     umo = str(getattr(event, "unified_msg_origin", "") or "")
     text = event.get_message_str() or ""
     record_group = os.environ.get("JJ_MEMORY_RECORD_GROUP", "0").strip() == "1"
     record_source = not (is_group(event) and not is_owner(event) and not record_group)
+    sender_id, sender_name = sender_of(event)
+    message_id = _event_message_id(event)
+    source = None
     if text and record_source:
-        sender_id, sender_name = sender_of(event)
         roleplay = await _is_roleplay(bridge, umo)
-        source = await asyncio.to_thread(
-            bridge.observe_astrbot_event,
-            event,
-            text,
-            role="user",
+        source = build_astrbot_source(
+            umo=umo,
             sender_id=sender_id,
+            text=text,
             sender_name=sender_name,
+            role="user",
+            message_id=message_id,
             group=is_group(event),
             owner=is_owner(event),
             frame="roleplay" if roleplay else "literal",
             is_roleplay=roleplay,
         )
-        source = dict(source or {})
-        source["_event_message_id"] = _event_message_id(event)
-        plugin._last_sources[umo] = source
-    else:
-        plugin._last_sources.pop(umo, None)
-
     health = await _health(bridge)
-    sender_id, _ = sender_of(event)
     ctx = build_astrbot_egress_context(
         umo=umo,
         sender_id=sender_id,
@@ -258,88 +276,110 @@ async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> d
         owner=is_owner(event),
         leak_checker_healthy=bool(health.get("leakCheckerHealthy")),
     )
-    query = text[:300]
-    hits = await asyncio.to_thread(bridge.search, query, 5) if query else []
-    hits = [h for h in hits if (h.get("item") or {}).get("status") != "contested"]
-    item_ids = [h["item"]["id"] for h in hits]
-    egress = await asyncio.to_thread(bridge.egress, ctx, None, item_ids,
-        slots=INJECT_SLOTS, max_chars=INJECT_MAX_CHARS, cooldown_minutes=INJECT_COOLDOWN_MINUTES)
-    block = egress.get("promptBlock") or ""
+    payload = {
+        "sessionId": umo,
+        "text": text,
+        "context": ctx,
+        "history": _astrbot_history(req),
+        "contextTokenBudget": _context_token_budget(),
+        "injection": {
+            "slots": INJECT_SLOTS,
+            "maxChars": INJECT_MAX_CHARS,
+            "cooldownMinutes": INJECT_COOLDOWN_MINUTES,
+        },
+        "messageId": message_id,
+    }
+    if source is not None:
+        payload["source"] = source
+    result = await asyncio.to_thread(bridge.conversation_request, payload)
+    block = result.get("promptBlock") or ""
     if block:
         base = getattr(req, "system_prompt", "") or ""
         req.system_prompt = (base + "\n\n" + block) if base else block
-    guard = getattr(plugin, "_last_egress", None)
-    if guard is None:
-        guard = {}
-        plugin._last_egress = guard
-    withheld = [x for x in (egress.get("withheldItemIds") or []) if x]
-    if _is_restricted_context(ctx) and withheld:
-        guard[umo] = {"context": ctx, "itemIds": withheld}
+    window = result.get("window") or {}
+    messages = window.get("messages")
+    if isinstance(messages, list) and hasattr(req, "contexts"):
+        try:
+            req.contexts = messages
+        except Exception:
+            pass
+    guards = getattr(plugin, "_pending_guard", None)
+    if guards is None:
+        guards = {}
+        plugin._pending_guard = guards
+    if result.get("guardActive") is True:
+        guards[umo] = True
     else:
-        guard.pop(umo, None)
-    return egress
+        guards.pop(umo, None)
+    return result
 
 
 async def handle_response(plugin, event, resp, sender_of, is_group, is_owner) -> dict | None:
-    """on_llm_response：先过候选回复的泄漏闸，再把回复作为 assistant Source 落链。"""
+    """on_llm_response：TS 做泄漏闸、落链并返回最终文本。"""
     bridge = plugin.bridge
     text = (getattr(resp, "completion_text", "") or "").strip()
     if not text:
         return None
     umo = str(getattr(event, "unified_msg_origin", "") or "")
-    guard = getattr(plugin, "_last_egress", None) or {}
-    pending = guard.pop(umo, None)
-    if pending and pending.get("itemIds"):
-        try:
-            check = await asyncio.to_thread(bridge.egress, pending.get("context") or {}, text, pending["itemIds"])
-            if check.get("degraded") is True:
-                _warn_degraded_once(umo)
-            if check.get("candidateAllowed") is False or check.get("candidateBlocked") is True:
-                if check.get("passageKey"):
-                    passages = getattr(plugin, "_last_block_passage", None)
-                    if passages is None:
-                        passages = {}
-                        plugin._last_block_passage = passages
-                    passages[umo] = check.get("passageKey")
-                text = str(check.get("safeResponse") or "我不能展开这段内容。")
-                try:
-                    resp.completion_text = text
-                except Exception:
-                    pass
-        except Exception as e:
+    guards = getattr(plugin, "_pending_guard", None) or {}
+    had_guard = bool(guards.pop(umo, False))
+    record_assistant = not (is_group(event) and not is_owner(event) and os.environ.get("JJ_MEMORY_RECORD_GROUP", "0").strip() != "1")
+    sender_id, sender_name = sender_of(event)
+    roleplay = await _is_roleplay(bridge, umo) if record_assistant else False
+    source = None
+    if record_assistant:
+        source = build_astrbot_source(
+            umo=umo,
+            sender_id=sender_id,
+            text=text,
+            sender_name=sender_name,
+            role="assistant",
+            message_id=_event_message_id(event),
+            group=is_group(event),
+            owner=is_owner(event),
+            frame="roleplay" if roleplay else "literal",
+            is_roleplay=roleplay,
+        )
+    request = {"sessionId": umo, "text": text}
+    if source is not None:
+        request["source"] = source
+    try:
+        result = await asyncio.to_thread(bridge.conversation_response, request)
+    except Exception as e:
+        if had_guard:
             _LOG.warning("[记忆账本 TS] 候选回复出口检查失败，改用安全回复: %r", e)
-            text = "我现在不方便回答这个问题。"
             try:
-                resp.completion_text = text
+                resp.completion_text = "我现在不方便回答这个问题。"
             except Exception:
                 pass
-    if is_group(event) and not is_owner(event) and os.environ.get("JJ_MEMORY_RECORD_GROUP", "0").strip() != "1":
-        return None
-    sender_id, sender_name = sender_of(event)
-    roleplay = await _is_roleplay(bridge, umo)
-    return await asyncio.to_thread(
-        bridge.observe_astrbot_event,
-        event,
-        text,
-        role="assistant",
-        sender_id=sender_id,
-        sender_name=sender_name,
-        group=is_group(event),
-        owner=is_owner(event),
-        frame="roleplay" if roleplay else "literal",
-        is_roleplay=roleplay,
-    )
-
-
-def _is_restricted_context(ctx: dict) -> bool:
-    if str(ctx.get("channelType") or "") != "owner_dm":
-        return True
-    allowed = {str(x).strip().lower() for x in (ctx.get("allowedAudience") or [])}
-    for participant in ctx.get("presentParticipants") or []:
-        p = str(participant).strip().lower()
-        if not p or p in ("unknown", "未知") or p not in allowed:
-            return True
-    return False
+            if source is not None:
+                safe_source = dict(source)
+                safe_source["rawText"] = "我现在不方便回答这个问题。"
+                try:
+                    return await asyncio.to_thread(
+                        bridge.conversation_response,
+                        {"sessionId": umo, "text": safe_source["rawText"], "source": safe_source},
+                    )
+                except Exception:
+                    return None
+            return None
+        raise
+    if result.get("degraded") is True:
+        _warn_degraded_once(umo)
+    final_text = str(result.get("text") or text)
+    if final_text != text:
+        try:
+            resp.completion_text = final_text
+        except Exception:
+            pass
+    passage = result.get("passageKey")
+    if result.get("blocked") and passage:
+        passages = getattr(plugin, "_last_block_passage", None)
+        if passages is None:
+            passages = {}
+            plugin._last_block_passage = passages
+        passages[umo] = passage
+    return result
 
 
 def _status_text(health: dict) -> str:
@@ -615,7 +655,7 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
         rec = await asyncio.to_thread(bridge.add_tombstone, rest)
         return "已写入墓碑：tombstoneId=%s" % rec.get("tombstoneId")
     if sub == "原话":
-        srcs = await asyncio.to_thread(bridge.list_sources, rest, 8)
+        srcs = await asyncio.to_thread(bridge.list_archive, rest, 8)
         if not srcs:
             return "（没有原文）"
         return "\n".join(
@@ -746,48 +786,22 @@ async def memory_propose_text(
     content = (content or "").strip()
     if not content:
         return "memory_propose 需要非空 content。"
-    source = (getattr(plugin, "_last_sources", {}) or {}).get(umo)
-    if not source:
-        return "没有当前消息的 Source（需要先经过 on_llm_request），无法提案。"
-    bound_mid = str(source.get("_event_message_id") or "")
-    current_mid = _event_message_id(event)
-    if bound_mid and current_mid != bound_mid:
-        return "当前消息与证据 Source 不一致（旧消息或并发串线），请重新发起本轮提问。"
-    raw = source.get("rawText") or ""
-    if not raw:
-        return "当前 Source 没有原文，无法生成 evidence span。"
-    current_text = (event.get_message_str() or "").strip()
-    if current_text and current_text != raw.strip():
-        return "当前消息正文与证据 Source 不一致，请重新发起本轮提问。"
-    if not isinstance(quote, str) or not quote.strip():
-        return "memory_propose 需要 quote：请引用当前消息中支持该提案的原文逐字片段。"
-    quote_pos = raw.find(quote)
-    if quote_pos < 0:
-        return "quote 不是当前 Source 原文的逐字子串，请重新引用。"
-    span_start = _utf16_len(raw[:quote_pos])
-    snap = await asyncio.to_thread(bridge.capture_snapshot, None, "manual")
-    proposal = {
-        "runId": snap["runId"],
-        "actorId": "astrbot-model",
-        "actorType": "model",
-        "inputSnapshotHash": snap["snapshotHash"],
-        "candidateKind": candidate_kind,
-        "subject": source.get("speaker") or "user",
-        "topicSlot": topic_slot or "general",
+    payload = {
+        "sessionId": umo,
+        "text": (event.get_message_str() or "").strip(),
+        "messageId": _event_message_id(event),
+        "quote": quote,
         "content": content,
-        "evidenceSpans": [
-            {
-                "sourceId": source["id"],
-                "startOffset": span_start,
-                "endOffset": span_start + _utf16_len(quote),
-                "quotedText": quote,
-            }
-        ],
-        "reason": reason or "model proposed through AstrBot memory_propose",
+        "candidateKind": candidate_kind,
+        "topicSlot": topic_slot or "general",
+        "reason": reason,
         "nominateForConfirm": bool(nominate),
-        **({"importanceHint": importance_hint} if importance_hint is not None else {}),
     }
-    result = await asyncio.to_thread(bridge.commit_proposal, proposal)
+    if importance_hint is not None:
+        payload["importanceHint"] = importance_hint
+    result = await asyncio.to_thread(bridge.conversation_propose, payload)
+    if not result.get("ok"):
+        return str(result.get("error") or "提案被拒：证据不足。")
     receipt = result.get("receipt") or {}
     if receipt.get("accepted"):
         return "已提交提案：accepted=True status=%s itemId=%s queueId=%s reasonCode=%s" % (

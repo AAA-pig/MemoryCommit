@@ -20,6 +20,9 @@ import type { LegacySummaryView } from '../../migrate/importer.js';
 import { generateFingerprintSalt } from '../ledger/fingerprint.js';
 import { assertActiveStoragePath, assertWritableStoragePath } from '../storage/layout-resolver.js';
 import type { StorageLayoutConfig } from '../types/storage-layout.js';
+import type { MemoryRelationship } from '../types/relationship.js';
+import type { ConversationSessionState } from '../types/conversation.js';
+import { CURRENT_CORE_SCHEMA_VERSION, migrateCoreState } from './schema-migrations.js';
 
 export interface StoredSnapshot {
   readonly runId: string;
@@ -33,7 +36,7 @@ export interface StoredSnapshot {
 
 /** The complete durable state of the single Core. */
 export interface CoreState {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: typeof CURRENT_CORE_SCHEMA_VERSION;
   readonly salt: string;
   sources: Record<string, MemorySource>;
   sourceStates: Record<string, SourceState>;
@@ -57,6 +60,12 @@ export interface CoreState {
   eventSeq: number;
   workingCapacity: number;
   accessLog: AccessLogEntry[];
+  /** Persistent Active Memory edges; only the proposal pipeline may add one. */
+  relationships: Record<string, MemoryRelationship>;
+  /** Session-scoped summaries and the response-side egress guard; never MemoryItems. */
+  conversationSessions: Record<string, ConversationSessionState>;
+  /** Named incremental read cursors into the separate conversation archive. */
+  archiveCursors: Record<string, string>;
   legacyClueGraph?: LegacyClueGraph;
   /** Audited owner promotions from candidate to active (batch confirm). */
   promotionAudits?: PromotionAuditEntry[];
@@ -66,7 +75,7 @@ export interface CoreState {
 
 export function createEmptyCoreState(salt: string = generateFingerprintSalt()): CoreState {
   return {
-    schemaVersion: 1,
+    schemaVersion: CURRENT_CORE_SCHEMA_VERSION,
     salt,
     sources: {},
     sourceStates: {},
@@ -91,6 +100,9 @@ export function createEmptyCoreState(salt: string = generateFingerprintSalt()): 
     eventSeq: 0,
     workingCapacity: 3,
     accessLog: [],
+    relationships: {},
+    conversationSessions: {},
+    archiveCursors: {},
   };
 }
 
@@ -252,22 +264,20 @@ export class JsonFileStore implements TransactionalStore {
 
   private async hydrateDocument(raw: string): Promise<{ state: CoreState; digest: string | undefined }> {
     const doc = JSON.parse(raw) as StateDocument;
-    if (doc.schemaVersion !== 1) {
-      throw new Error(`Unsupported core state schemaVersion: ${String(doc.schemaVersion)}`);
-    }
-    const digest = typeof doc.legacyClueGraphRef === 'string' ? doc.legacyClueGraphRef : undefined;
-    delete doc.legacyClueGraphRef;
-    if (digest !== undefined) doc.legacyClueGraph = await this.readColdGraph(digest);
-    return { state: doc, digest };
+    const { legacyClueGraphRef, ...rest } = doc;
+    const digest = typeof legacyClueGraphRef === 'string' ? legacyClueGraphRef : undefined;
+    const state = migrateCoreState(rest);
+    if (digest !== undefined) state.legacyClueGraph = await this.readColdGraph(digest);
+    return { state, digest };
   }
 
   private hydrateDocumentSync(raw: string): { state: CoreState; digest: string | undefined } {
     const doc = JSON.parse(raw) as StateDocument;
-    if (doc.schemaVersion !== 1) throw new Error(`Unsupported core state schemaVersion: ${String(doc.schemaVersion)}`);
-    const digest = typeof doc.legacyClueGraphRef === 'string' ? doc.legacyClueGraphRef : undefined;
-    delete doc.legacyClueGraphRef;
-    if (digest !== undefined) doc.legacyClueGraph = this.readColdGraphSync(digest);
-    return { state: doc, digest };
+    const { legacyClueGraphRef, ...rest } = doc;
+    const digest = typeof legacyClueGraphRef === 'string' ? legacyClueGraphRef : undefined;
+    const state = migrateCoreState(rest);
+    if (digest !== undefined) state.legacyClueGraph = this.readColdGraphSync(digest);
+    return { state, digest };
   }
 
   static async open(filePath: string, options: OpenJsonFileStoreOptions = {}): Promise<JsonFileStore> {

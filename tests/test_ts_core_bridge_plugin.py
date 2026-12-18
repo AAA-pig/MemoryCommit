@@ -70,6 +70,31 @@ class FakeBridge:
             "allowedItems": [],
         }
 
+    def conversation_request(self, payload):
+        self.calls.append(("conversation_request", payload))
+        self.last_conversation_request = payload
+        self.has_source = bool(payload.get("source"))
+        return {
+            "promptBlock": "[memory: no memory injection]",
+            "window": {"messages": payload.get("history") or []},
+            "guardActive": False,
+            "egress": {"memoryInjectionActive": False},
+        }
+
+    def conversation_response(self, payload):
+        self.calls.append(("conversation_response", payload))
+        return {"text": payload.get("text", ""), "blocked": False, "degraded": False}
+
+    def conversation_propose(self, payload):
+        self.calls.append(("conversation_propose", payload))
+        self.calls.append(("commit", payload))
+        if not getattr(self, "has_source", False):
+            return {"ok": False, "error": "没有当前消息的 Source（需要先经过 on_llm_request），无法提案。"}
+        return {"ok": True, "receipt": {
+            "accepted": True, "resultingStatus": "candidate", "itemId": "i9",
+            "queueId": None, "reasonCode": "PROMOTION_THRESHOLD_NOT_MET",
+        }}
+
     def health(self):
         self.calls.append(("health",))
         return dict(self.health_result)
@@ -138,6 +163,10 @@ class FakeBridge:
 
     def list_sources(self, query="", limit=8):
         self.calls.append(("sources", query, limit))
+        return [{"recordedAtUtc": "2026-12-01T10:00:00.000Z", "speaker": "user", "rawText": "I like apples."}]
+
+    def list_archive(self, query="", limit=8):
+        self.calls.append(("archive", query, limit))
         return [{"recordedAtUtc": "2026-12-01T10:00:00.000Z", "speaker": "user", "rawText": "I like apples."}]
 
     def list_personas(self):
@@ -256,7 +285,7 @@ def test_main_module_constants_and_plugin_construction(mod):
     assert mod.PLUGIN_VERSION == "2.0.0"
     plugin = mod.MemoryCommitPlugin(None)
     assert hasattr(plugin, "bridge")
-    assert plugin._last_sources == {}
+    assert not hasattr(plugin, "_last_sources")
     assert hasattr(plugin, "cmd_memory")
     assert hasattr(plugin, "memory_search")
     assert hasattr(plugin, "memory_propose")
@@ -307,14 +336,19 @@ def test_inject_memory_records_source_searches_egress_and_appends_prompt(plugin)
     asyncio.run(plugin.inject_memory(_Event("I like apples."), req))
     assert "[memory: no memory injection]" in req.system_prompt
     assert req.system_prompt.startswith("base")
-    assert plugin._last_sources[UMO]["id"] == "src-1"
+    call = next(c for c in plugin.bridge.calls if c[0] == "conversation_request")
+    payload = call[1]
+    assert payload["source"]["id"].endswith(":m1")
+    assert payload["sessionId"] == UMO
+    assert payload["context"]["channelType"] == "owner_dm"
+    assert payload["text"] == "I like apples."
     # non-owner private is not observed
     assert asyncio.run(plugin.inject_memory(_Event("x", umo="999:FriendMessage:2"), _Req())) is None
 
 
 def test_record_reply_and_terminate_are_safe(plugin):
     asyncio.run(plugin.record_reply(_Event("hello"), _Resp()))
-    assert any(c[0] == "observe" and c[2].get("role") == "assistant" for c in plugin.bridge.calls)
+    assert any(c[0] == "conversation_response" and c[1]["source"]["speaker"] == "assistant" for c in plugin.bridge.calls)
     asyncio.run(plugin.terminate())
     assert plugin.bridge.calls[-1][0] == "close"
     # non-owner private is skipped
@@ -445,7 +479,8 @@ def test_legacy_llm_tools_use_single_write_path_and_owner_gate(plugin):
 
 def test_inject_passes_measured_budget_and_contested_filter(plugin):
     asyncio.run(plugin.inject_memory(_Event("apples please"), _Req("apples please")))
-    assert plugin.bridge.egress_kwargs == {"slots": 4, "max_chars": 420, "cooldown_minutes": 25}
+    payload = plugin.bridge.last_conversation_request
+    assert payload["injection"] == {"slots": 4, "maxChars": 420, "cooldownMinutes": 25}
 
 
 def test_owners_file_and_sender_helpers_cover_paths(tmp_path, monkeypatch):
@@ -520,7 +555,7 @@ def test_memory_command_uncovered_usage_and_error_paths(plugin, monkeypatch):
     for cmd in ("/记忆 看", "/记忆 确认", "/记忆 拒绝", "/记忆 压制", "/记忆 删除"):
         assert "用法" in _cmd(plugin, cmd)
     assert "没拒绝成" in _cmd(plugin, "/记忆 拒绝 bad")
-    monkeypatch.setattr(b, "list_sources", lambda query="", limit=8: [])
+    monkeypatch.setattr(b, "list_archive", lambda query="", limit=8: [])
     assert "（没有原文）" in _cmd(plugin, "/记忆 原话")
     monkeypatch.setattr(b, "flush_plan", lambda: [])
     assert "0" in _cmd(plugin, "/记忆 冲刷")
@@ -534,11 +569,10 @@ def test_memory_command_uncovered_usage_and_error_paths(plugin, monkeypatch):
 
 def test_memory_search_empty_and_propose_source_edge(plugin, monkeypatch):
     assert "请给出查询词" in asyncio.run(ti.memory_search_text(plugin, ""))
-    plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": ""}
-    assert "没有原文" in asyncio.run(ti.memory_propose_text(plugin, _Event(), "x"))
-    plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": "raw"}
-    monkeypatch.setattr(plugin.bridge, "commit_proposal", lambda proposal: {
-        "receipt": {"accepted": False, "reasonCode": "R", "reasonSummary": "no", "proposalId": "p"}})
+    assert "没有当前消息的 Source" in asyncio.run(ti.memory_propose_text(plugin, _Event(), "x", quote="x"))
+    asyncio.run(plugin.inject_memory(_Event("raw"), _Req("raw")))
+    monkeypatch.setattr(plugin.bridge, "conversation_propose", lambda payload: {
+        "ok": True, "receipt": {"accepted": False, "reasonCode": "R", "reasonSummary": "no", "proposalId": "p"}})
     assert "提案被拒" in asyncio.run(ti.memory_propose_text(plugin, _Event("raw"), "x", quote="raw"))
 
 
@@ -548,16 +582,16 @@ def test_auto_sink_bad_env_and_owner_gate(plugin, monkeypatch):
     asyncio.run(ti._maybe_auto_sink(plugin, _Event()))
     assert len(plugin.bridge.calls) == before  # invalid env must be a no-op
     assert asyncio.run(ti.run_command(plugin, _Event(umo="999:FriendMessage:2"))) == ti.OWNER_DENY_TEXT
-    plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": "raw"}
+    asyncio.run(plugin.inject_memory(_Event("raw"), _Req("raw")))
     def boom(*a, **k):
         raise RuntimeError("down")
-    monkeypatch.setattr(plugin.bridge, "capture_snapshot", boom)
+    monkeypatch.setattr(plugin.bridge, "conversation_propose", boom)
     assert "记忆提案失败" in asyncio.run(ti.run_memory_propose(plugin, _Event("raw"), "x", quote="raw"))
 
 
 def test_legacy_tool_validation_and_error_paths(plugin, monkeypatch):
     assert "非空 content" in asyncio.run(ti.memory_write_text(plugin, _Event(), ""))
-    plugin._last_sources[UMO] = {"id": "s", "speaker": "u", "rawText": "raw"}
+    asyncio.run(plugin.inject_memory(_Event("raw"), _Req("raw")))
     assert "已提交提案" in asyncio.run(ti.memory_write_text(plugin, _Event("raw"), "x", level="bogus", importance="nope", quote="raw"))
     assert "需要 memory_id" in asyncio.run(ti.memory_forget_text(plugin, _Event(), ""))
     assert "需要 memory_id" in asyncio.run(ti.memory_deny_text(plugin, _Event(), "", ""))
@@ -582,16 +616,16 @@ def test_legacy_tool_validation_and_error_paths(plugin, monkeypatch):
         assert "记忆工具失败" in asyncio.run(runner(plugin, _Event(), *args))
 
 
-def test_response_egress_exception_fails_closed_and_records_safe_text(plugin, monkeypatch):
-    plugin._last_egress = {UMO: {"context": {}, "itemIds": ["i1"]}}
+def test_response_egress_exception_fails_closed_when_guard_active(plugin, monkeypatch):
+    plugin._pending_guard = {UMO: True}
     def boom(*a, **k):
         raise RuntimeError("down")
-    monkeypatch.setattr(plugin.bridge, "egress", boom)
+    monkeypatch.setattr(plugin.bridge, "conversation_response", boom)
     resp = _Resp()
     resp.completion_text = "sensitive output"
     asyncio.run(plugin.record_reply(_Event("hello"), resp))
     assert resp.completion_text == "我现在不方便回答这个问题。"
-    assert any(c[0] == "observe" and c[1] == resp.completion_text for c in plugin.bridge.calls)
+
 
 
 def test_new_host_commands_batch_review_legacy_and_roleplay(plugin, monkeypatch):
@@ -673,11 +707,13 @@ def test_group_umo_is_never_owner_even_when_configured(mod, plugin, tmp_path, mo
 
 def test_degraded_warning_throttled_and_status_text(plugin, monkeypatch, caplog):
     def report():
-        plugin._last_egress[UMO] = {"context": {}, "itemIds": ["i1"]}
-        plugin.bridge.egress_result = {"candidateAllowed": True, "degraded": True, "allowedItems": []}
+        plugin._pending_guard = {UMO: True}
+        plugin.bridge.conversation_response = lambda payload: {
+            "text": payload.get("text", ""), "blocked": False, "degraded": True
+        }
         asyncio.run(plugin.record_reply(_Event("hi"), _Resp()))
     monkeypatch.setattr(ti, "_last_degraded_warning", {})
-    plugin._last_egress = {}
+    plugin._pending_guard = {}
     caplog.set_level(logging.WARNING, logger="astrbot_plugin_memory_commit")
     report(); report()
     hits = [r for r in caplog.records if "出口检查降级" in r.getMessage()]
@@ -694,3 +730,32 @@ def test_degraded_warning_throttled_and_status_text(plugin, monkeypatch, caplog)
     assert "注入照常" in false_text and "仅确定性规则" in false_text
     assert "本地模型=已接入" in true_text
     assert "不会注入" not in _cmd(plugin, "/记忆 唤起 apple")
+
+
+def test_inject_passes_filtered_history_to_ts_and_uses_returned_window(plugin, monkeypatch):
+    monkeypatch.setenv("JJ_MEMORY_CONTEXT_TOKEN_BUDGET", "512")
+    req = _Req("apples", "base")
+    req.contexts = [
+        {"role": "user", "content": "earlier"},
+        {"role": "assistant", "content": "reply"},
+        {"role": "invalid", "content": 3},
+        "garbage",
+    ]
+
+    def fake_request(payload):
+        plugin.bridge.calls.append(("conversation_request", payload))
+        assert payload["history"] == [
+            {"role": "user", "content": "earlier"},
+            {"role": "assistant", "content": "reply"},
+        ]
+        assert payload["contextTokenBudget"] == 512
+        return {
+            "promptBlock": "[memory: window-test]",
+            "window": {"messages": [{"role": "user", "content": "earlier"}]},
+            "guardActive": False,
+        }
+
+    monkeypatch.setattr(plugin.bridge, "conversation_request", fake_request)
+    asyncio.run(plugin.inject_memory(_Event("apples"), req))
+    assert req.contexts == [{"role": "user", "content": "earlier"}]
+    assert req.system_prompt.endswith("[memory: window-test]")

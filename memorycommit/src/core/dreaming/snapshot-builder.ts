@@ -37,6 +37,7 @@ export interface DreamingSnapshot {
 const DREAMING_ITEM_STATUSES: ReadonlySet<string> = new Set(['active', 'candidate', 'contested']);
 
 export function isItemEligibleForDreaming(item: MemoryItem, nowUtc: string): boolean {
+  if (item.migrationRunId !== undefined) return false;
   if (item.autoSink === true) return false;
   if (!DREAMING_ITEM_STATUSES.has(item.status)) return false;
   // N5 anti-reinforcement lock: a hypothesis never re-enters Dreaming.
@@ -63,7 +64,7 @@ export function buildDreamingSnapshot(
   options: BuildSnapshotOptions,
 ): DreamingSnapshot {
   const sources = Object.values(input.sources)
-    .filter((source) => input.sourceStates[source.id] === 'active')
+    .filter((source) => input.sourceStates[source.id] === 'active' && source.provenance !== 'legacy_import')
     .sort((a, b) => a.id.localeCompare(b.id));
   const sourceIds = new Set(sources.map((source) => source.id));
 

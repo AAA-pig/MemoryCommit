@@ -1,11 +1,15 @@
 import type { ConfirmationActor } from '../core/confirm-queue/confirmation-queue.js';
 import type { EgressContext } from '../core/types/ledger-egress.js';
+import type { ConversationMessage } from '../core/types/conversation.js';
+import { ConversationRuntime } from '../application/conversation/conversation-runtime.js';
+import { ConversationArchive } from '../core/archive/conversation-archive.js';
+import { selectSelfEvalCases } from '../core/retrieval/evaluation.js';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { MemoryCore, RecordSourceInput } from '../core/memory-core.js';
 import { renderPromptMemoryBlock, type EgressPipelineResult } from '../core/gate-egress/egress-pipeline.js';
 import { listPersona } from '../core/persona/persona-manager.js';
-import { resolveStorageLayout } from '../core/storage/layout-resolver.js';
-import { readLegacyLedger } from '../migrate/legacy-ledger.js';
-import path from 'node:path';
+import { LegacyHistoryReader } from '../core/legacy-history/legacy-history-reader.js';
 
 export interface BridgeRequest {
   readonly id?: string | number | null;
@@ -18,7 +22,10 @@ export interface BridgeErrorBody {
   readonly message: string;
 }
 
+export const BRIDGE_PROTOCOL_VERSION = 1 as const;
+
 export interface BridgeResponse {
+  readonly protocolVersion: typeof BRIDGE_PROTOCOL_VERSION;
   readonly id: string | number | null;
   readonly ok: boolean;
   readonly result?: unknown;
@@ -69,15 +76,43 @@ function contextFromArgs(args: Record<string, unknown>): EgressContext {
   };
 }
 
+function conversationHistory(value: unknown): ConversationMessage[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new BridgeInputError('history must be an array.');
+  const roles: readonly string[] = ['system', 'user', 'assistant', 'tool'];
+  return value.map((raw, index) => {
+    const message = asRecord(raw, `history[${index}]`);
+    const role = message.role;
+    const content = message.content;
+    if (typeof role !== 'string' || !roles.includes(role)) {
+      throw new BridgeInputError(`history[${index}].role is invalid.`);
+    }
+    if (typeof content !== 'string') throw new BridgeInputError(`history[${index}].content must be a string.`);
+    return { role: role as ConversationMessage['role'], content };
+  });
+}
+
+function optionalNumber(record: Record<string, unknown>, key: string): number | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new BridgeInputError(`${key} must be a number.`);
+  return value;
+}
+
 /**
- * JSON-friendly command dispatcher used by the stdio bridge CLI. It only calls
- * MemoryCore public methods, so all gates stay in the TypeScript Core.
+ * JSON-friendly command dispatcher used by the stdio bridge CLI. It delegates
+ * to MemoryCore or the TypeScript ConversationRuntime; all gates stay in TS.
  */
 export class BridgeDispatcher {
+  private readonly conversation: ConversationRuntime;
+
   constructor(
     private readonly core: MemoryCore,
     private readonly statePath: string,
-  ) {}
+    archive?: ConversationArchive,
+  ) {
+    this.conversation = new ConversationRuntime(core, archive ?? new ConversationArchive());
+  }
 
   private async dispatch(op: string, args: Record<string, unknown>): Promise<unknown> {
     switch (op) {
@@ -93,10 +128,82 @@ export class BridgeDispatcher {
           leakCheckerConfigured: this.core.isLeakCheckerConfigured(),
           itemCount: Object.keys(state.items).length,
           sourceCount: Object.keys(state.sources).length,
+          archiveRecordCount: this.conversation.archive.count(),
           pendingConfirmationCount: state.confirmationQueue.filter((q) => q.status === 'pending').length,
           rejectionCount: state.rejections.length,
           tombstoneReplayCompleted: state.tombstoneReplayCompleted,
         };
+      }
+
+      case 'conversation_request': {
+        const source = args.source === undefined || args.source === null
+          ? undefined
+          : asRecord(args.source, 'source') as unknown as RecordSourceInput;
+        const injection = args.injection === undefined ? undefined : asRecord(args.injection, 'injection');
+        const contextBudget = optionalNumber(args, 'contextTokenBudget');
+        const retrievalLimit = optionalNumber(args, 'retrievalLimit');
+        return this.conversation.prepareRequest({
+          sessionId: asString(args, 'sessionId'),
+          text: typeof args.text === 'string' ? args.text : '',
+          egressContext: contextFromArgs({ context: args.context }),
+          ...(source !== undefined ? { source } : {}),
+          ...(args.history !== undefined ? { history: conversationHistory(args.history) } : {}),
+          ...(contextBudget !== undefined ? { contextTokenBudget: contextBudget } : {}),
+          ...(retrievalLimit !== undefined ? { retrievalLimit } : {}),
+          ...(injection !== undefined ? { injection: injection as { slots?: number; maxChars?: number; cooldownMinutes?: number; maxItemChars?: number } } : {}),
+          ...(typeof args.messageId === 'string' ? { messageId: args.messageId } : {}),
+        });
+      }
+
+      case 'conversation_response': {
+        const source = args.source === undefined || args.source === null
+          ? undefined
+          : asRecord(args.source, 'source') as unknown as RecordSourceInput;
+        return this.conversation.completeResponse({
+          sessionId: asString(args, 'sessionId'),
+          text: asString(args, 'text'),
+          ...(source !== undefined ? { source } : {}),
+        });
+      }
+
+      case 'conversation_propose': {
+        const importanceHint = optionalNumber(args, 'importanceHint');
+        return this.conversation.proposeFromUserMessage({
+          sessionId: asString(args, 'sessionId'),
+          text: asString(args, 'text'),
+          quote: typeof args.quote === 'string' ? args.quote : '',
+          content: asString(args, 'content'),
+          candidateKind: asString(args, 'candidateKind'),
+          topicSlot: asString(args, 'topicSlot'),
+          ...(typeof args.reason === 'string' ? { reason: args.reason } : {}),
+          ...(args.nominateForConfirm === true ? { nominateForConfirm: true } : {}),
+          ...(importanceHint !== undefined ? { importanceHint } : {}),
+          ...(typeof args.messageId === 'string' ? { messageId: args.messageId } : {}),
+        });
+      }
+
+      case 'session_summary_set':
+        return this.conversation.setSessionSummary({
+          sessionId: asString(args, 'sessionId'),
+          content: asString(args, 'content'),
+          ...(typeof args.throughMessageId === 'string' ? { throughMessageId: args.throughMessageId } : {}),
+          ...(args.writtenBy === 'owner' || args.writtenBy === 'runtime' || args.writtenBy === 'model'
+            ? { writtenBy: args.writtenBy } : {}),
+        });
+
+      case 'session_summary_get':
+        return { summary: this.conversation.getSessionSummary(asString(args, 'sessionId')) ?? null };
+
+      case 'list_relationships':
+        return { relationships: this.core.listRelationships(typeof args.itemId === 'string' ? args.itemId : undefined) };
+
+      case 'traverse_relationships': {
+        const maxHops = optionalNumber(args, 'maxHops');
+        const limit = optionalNumber(args, 'limit');
+        return { nodes: this.core.traverseRelationships(asString(args, 'itemId'), {
+          ...(maxHops !== undefined ? { maxHops } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        }) };
       }
 
       case 'record_source':
@@ -166,6 +273,22 @@ export class BridgeDispatcher {
       case 'get_source': {
         const sourceId = asString(args, 'sourceId');
         return { source: this.core.readState().sources[sourceId] ?? null };
+      }
+
+      case 'list_archive': {
+        const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+        const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.floor(args.limit) : 8;
+        const records = this.conversation.archive.list()
+          .filter((record) => (query ? record.rawText.toLowerCase().includes(query) : true))
+          .sort((a, b) => b.recordedAtUtc.localeCompare(a.recordedAtUtc))
+          .slice(0, limit);
+        return { records, total: this.conversation.archive.count() };
+      }
+
+      case 'archive_read_after': {
+        const cursor = typeof args.cursor === 'string' ? args.cursor : undefined;
+        const limit = typeof args.limit === 'number' ? args.limit : 100;
+        return this.conversation.archive.readAfter(cursor, limit);
       }
 
       case 'list_sources': {
@@ -271,29 +394,9 @@ export class BridgeDispatcher {
       }
 
       case 'legacy_search': {
-        const query = asString(args, 'query').trim();
-        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
-          ? Math.min(20, Math.max(1, Math.floor(args.limit)))
-          : 5;
-        const layout = resolveStorageLayout();
-        const extract = readLegacyLedger(path.join(layout.legacyArchivePaths.jingjingMemory, 'ledger.db'), { layout });
-        const needle = query.toLowerCase();
-        const matches = extract.records.filter(
-          (r) => r.content.toLowerCase().includes(needle) || r.legacyId.toLowerCase().includes(needle),
-        );
-        return {
-          query,
-          total: matches.length,
-          records: matches.slice(0, limit).map((r) => ({
-            legacyId: r.legacyId,
-            legacyTable: r.legacyTable,
-            content: r.content,
-            ...(r.createdAtUtc !== undefined ? { createdAtUtc: r.createdAtUtc } : {}),
-            ...(r.topicSlot !== undefined ? { topicSlot: r.topicSlot } : {}),
-            ...(r.denial === true ? { denial: true } : {}),
-          })),
-          readOnly: true,
-        };
+        const reader = new LegacyHistoryReader();
+        const result = reader.search(asString(args, 'query'), typeof args.limit === 'number' ? args.limit : 5);
+        return result;
       }
 
       case 'suppress_topic':
@@ -379,6 +482,18 @@ export class BridgeDispatcher {
         };
       }
 
+      case 'retrieval_eval_cases': {
+        const sample = typeof args.sample === 'number' && Number.isFinite(args.sample)
+          ? Math.max(0, Math.trunc(args.sample)) : 30;
+        const nowUtc = typeof args.nowUtc === 'string' && args.nowUtc.length > 0 ? args.nowUtc : this.core.nowUtc();
+        return { cases: selectSelfEvalCases(Object.values(this.core.readState().items), { sample, nowUtc }) };
+      }
+
+      case 'state_fingerprint': {
+        const sha256 = createHash('sha256').update(readFileSync(this.statePath)).digest('hex');
+        return { sha256 };
+      }
+
       default:
         throw new BridgeInputError(`Unknown bridge op: ${op}`);
     }
@@ -393,9 +508,10 @@ export class BridgeDispatcher {
       const record = asRecord(request, 'request');
       const op = asString(record, 'op');
       const args = record.args === undefined ? {} : asRecord(record.args, 'args');
-      return { id, ok: true, result: await this.dispatch(op, args) };
+      return { protocolVersion: BRIDGE_PROTOCOL_VERSION, id, ok: true, result: await this.dispatch(op, args) };
     } catch (error) {
       return {
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
         id,
         ok: false,
         error: {

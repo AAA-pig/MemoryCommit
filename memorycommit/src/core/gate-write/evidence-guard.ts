@@ -6,6 +6,7 @@ export interface EvidenceGuardContext {
   readonly sourcesById: ReadonlyMap<string, MemorySource>;
   readonly suppressedOrPurgedSourceIds: ReadonlySet<string>;
   readonly getTargetItemKind?: (itemId: string) => string | undefined;
+  readonly getItemExists?: (itemId: string) => boolean;
   /** When present, evidence must come from the snapshot the proposal is based on. */
   readonly snapshotSourceIds?: ReadonlySet<string>;
 }
@@ -55,6 +56,12 @@ export function validateEvidenceAndRelations(
     const source = ctx.sourcesById.get(span.sourceId);
     if (!source) {
       return fail('EVIDENCE_SPAN_MISMATCH', `Referenced source ${span.sourceId} does not exist.`);
+    }
+    if (source.provenance === 'legacy_import') {
+      return fail(
+        'LEGACY_HISTORY_NOT_EVIDENCE',
+        'Legacy History records cannot be evidence for new Active Memory cognition; recall them explicitly instead.',
+      );
     }
 
     const sliced = source.rawText.slice(span.startOffset, span.endOffset);
@@ -107,6 +114,12 @@ export function validateEvidenceAndRelations(
 
   const relations: readonly ProposedRelation[] = proposal.proposedRelations ?? [];
   for (const rel of relations) {
+    if (ctx.getItemExists !== undefined && !ctx.getItemExists(rel.targetItemId)) {
+      return fail(
+        'RELATION_TARGET_NOT_FOUND',
+        `Proposed relationship target ${rel.targetItemId} does not exist in Active Memory.`,
+      );
+    }
     if (rel.relationType === 'supports' || rel.relationType === 'cluster_of') {
       const targetKind = ctx.getTargetItemKind?.(rel.targetItemId);
       if (proposal.candidateKind === 'hypothesis' || targetKind === 'hypothesis') {
