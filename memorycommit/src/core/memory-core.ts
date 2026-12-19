@@ -59,6 +59,7 @@ import type {
   DeletionRequestRecord,
 } from './types/forget-request.js';
 import { createCoreStorageRegistry } from './store/storage-layers.js';
+import { decideModelAccess, type DreamingModelRoutingConfig, type ModelAccessDecision, type ModelRoutingAuditRecord, type ModelTaskType } from '../model/model-access-policy.js';
 import { PurgeResidualError } from './store/storage-registry.js';
 import type { PurgeLayerReport } from './types/ledger-egress.js';
 import { computeSourceStateDigest } from './ledger/cas.js';
@@ -126,6 +127,8 @@ export interface MemoryCoreOptions {
   readonly leakChecker?: LeakChecker;
   /** Optional raw conversation archive; purge cascades into it when configured. */
   readonly archive?: ConversationArchive;
+  /** Server-side candidate routes + endpoint allowlist for deterministic Dreaming model routing. */
+  readonly dreamingModelRouting?: DreamingModelRoutingConfig;
 }
 
 export interface RecordSourceInput {
@@ -216,6 +219,7 @@ export type DreamingTickStatus =
   | 'completed'
   | 'skipped_model_unavailable'
   | 'skipped_model_unhealthy'
+  | 'skipped_model_policy'
   | 'skipped_no_input'
   | 'not_due'
   | 'model_failed'
@@ -231,6 +235,8 @@ export interface DreamingTickResult {
   readonly acceptedCount?: number;
   readonly rejectedCount?: number;
   readonly reason?: string;
+  readonly archiveCursor?: string;
+  readonly archiveWindowCount?: number;
 }
 
 export function nextStateId(state: CoreState, prefix: string): string {
@@ -272,6 +278,7 @@ export class MemoryCore {
   private readonly nowFn: () => string;
   private readonly localModel: LocalModelLeakDetector | undefined;
   private readonly archive: ConversationArchive | undefined;
+  private readonly dreamingModelRouting: DreamingModelRoutingConfig | undefined;
 
   constructor(options: MemoryCoreOptions) {
     this.store = options.store;
@@ -279,6 +286,7 @@ export class MemoryCore {
     this.nowFn = options.nowUtc ?? (() => new Date().toISOString());
     this.localModel = options.localModel;
     this.archive = options.archive;
+    this.dreamingModelRouting = options.dreamingModelRouting;
     this.leakChecker =
       options.leakChecker ??
       (options.localModel ? new LeakChecker({ localModel: options.localModel }) : new LeakChecker());
@@ -313,7 +321,35 @@ export class MemoryCore {
       : undefined;
   }
 
-  /** Runs one bounded Dreaming cycle from exactly one frozen snapshot. */
+  private decideDreamingModel(
+    task: ModelTaskType,
+    items: readonly MemoryItem[] | undefined,
+    nowUtc: string,
+  ): ModelAccessDecision {
+    return decideModelAccess({
+      task,
+      candidates: this.dreamingModelRouting?.candidates ?? [],
+      trustedEndpoints: this.dreamingModelRouting?.trustedEndpoints ?? [],
+      settings: this.getModelAccessSettings(),
+      ...(items !== undefined ? { items } : {}),
+      nowUtc,
+    });
+  }
+
+  private async appendModelRoutingAudit(audit: ModelRoutingAuditRecord): Promise<void> {
+    await this.store.transact((draft) => { draft.modelRoutingAuditLog.push(audit); });
+  }
+
+  /**
+   * Runs one bounded Dreaming cycle.
+   *
+   * With a configured ConversationArchive, the input is one frozen archive
+   * window read after the persistent 'dreaming-archive' cursor. The cursor
+   * advances only after a completed cycle (not on model failure or budget
+   * violation), so retrying reads the same window exactly once.
+   * Without an archive the legacy state snapshot path is unchanged except for
+   * deterministic model-routing / pre-filtering.
+   */
   async runDreamingCycle(options: { cycle?: DreamingCycle; maxItems?: number; runId?: string } = {}): Promise<DreamingTickResult> {
     const cycle = options.cycle ?? 'small';
     const model = this.dreamingModel();
@@ -323,14 +359,71 @@ export class MemoryCore {
     const runId = options.runId ?? `dream-${now.replace(/[^0-9]/g, '').slice(0, 14)}-${randomUUID().slice(0, 8)}`;
     const maxItems = Math.max(1, Math.floor(options.maxItems ?? (cycle === 'small' ? 20 : 60)));
     let snapshot: DreamingSnapshot;
-    try {
-      snapshot = await this.captureSnapshot({ runId, cycle, maxItems });
-    } catch (error) {
-      return { status: 'error', cycle, runId, reason: error instanceof Error ? error.message : String(error) };
+    let modelInput: unknown;
+    let allowedEvidenceSourceIds: ReadonlySet<string> | undefined;
+    let archiveNextCursor: string | undefined;
+    let archiveWindowCount: number | undefined;
+
+    if (this.archive !== undefined) {
+      const cursor = this.getArchiveCursor('dreaming-archive');
+      const page = this.archive.readAfter(cursor, Math.min(1000, Math.max(1, maxItems)));
+      if (page.records.length === 0) {
+        return { status: 'skipped_no_input', cycle, runId, reason: 'archive_no_new_records' };
+      }
+      const decision = this.decideDreamingModel('raw_archive_extraction', undefined, now);
+      const recordIds = page.records.map((record) => record.id);
+      await this.appendModelRoutingAudit({
+        ...decision.audit,
+        runId,
+        ...(decision.allowed ? { allowedSourceIds: recordIds } : { excludedSourceIds: recordIds }),
+      });
+      if (!decision.allowed) {
+        return { status: 'skipped_model_policy', cycle, runId, reason: decision.reason };
+      }
+      for (const record of page.records) {
+        if (this.store.read().sources[record.id] === undefined) await this.recordSource(record);
+      }
+      try {
+        snapshot = await this.captureSnapshot({ runId, cycle, maxItems });
+      } catch (error) {
+        return { status: 'error', cycle, runId, reason: error instanceof Error ? error.message : String(error) };
+      }
+      archiveWindowCount = page.records.length;
+      archiveNextCursor = page.nextCursor;
+      allowedEvidenceSourceIds = new Set(recordIds);
+      modelInput = { archiveWindow: page.records };
+    } else {
+      try {
+        snapshot = await this.captureSnapshot({ runId, cycle, maxItems });
+      } catch (error) {
+        return { status: 'error', cycle, runId, reason: error instanceof Error ? error.message : String(error) };
+      }
+      if (snapshot.items.length === 0) {
+        return { status: 'skipped_no_input', cycle, runId, snapshotHash: snapshot.snapshotHash };
+      }
+      const decision = this.decideDreamingModel('memory_item_analysis', snapshot.items, now);
+      await this.appendModelRoutingAudit({ ...decision.audit, runId });
+      if (!decision.allowed) {
+        return { status: 'skipped_model_policy', cycle, runId, snapshotHash: snapshot.snapshotHash, reason: decision.reason };
+      }
+      if (decision.trustCategory === 'trusted_local') {
+        modelInput = { snapshot };
+      } else {
+        const allowedSourceIds = new Set<string>();
+        for (const item of decision.allowedItems) {
+          for (const sourceId of item.supportingSourceIds) allowedSourceIds.add(sourceId);
+          for (const span of item.evidenceSpans) allowedSourceIds.add(span.sourceId);
+        }
+        modelInput = {
+          snapshot: {
+            ...snapshot,
+            items: decision.allowedItems,
+            sources: snapshot.sources.filter((source) => allowedSourceIds.has(source.id)),
+          },
+        };
+      }
     }
-    if (snapshot.items.length === 0) {
-      return { status: 'skipped_no_input', cycle, runId, snapshotHash: snapshot.snapshotHash };
-    }
+
     const budget = DEFAULT_DREAMING_BUDGETS[cycle === 'large' ? 'large' : 'small'];
     const guard = new DreamingCycleGuard();
     guard.startCycle(runId, cycle, budget, Date.now());
@@ -373,13 +466,22 @@ export class MemoryCore {
         },
       },
     };
-    const task = [
-      'You are the Dreaming proposal helper. Given the frozen snapshot below, propose new memory candidates',
-      'only when directly supported by exact source quotes. Each quotedText must be a verbatim substring of',
-      'the named source rawText. Do not modify sources, do not claim certainty, do not create facts from fantasy.',
-      `Return at most ${budget.maxProposals} proposals; return {"proposals":[]} when unsure.`,
-      'Every proposal will still pass the normal deterministic write gate.',
-    ].join(' ');
+    const task = archiveNextCursor === undefined
+      ? [
+          'You are the Dreaming proposal helper. Given the frozen snapshot below, propose new memory candidates',
+          'only when directly supported by exact source quotes. Each quotedText must be a verbatim substring of',
+          'the named source rawText. Do not modify sources, do not claim certainty, do not create facts from fantasy.',
+          `Return at most ${budget.maxProposals} proposals; return {"proposals":[]} when unsure.`,
+          'Every proposal will still pass the normal deterministic write gate.',
+        ].join(' ')
+      : [
+          'You are the Dreaming raw-archive extraction helper. Use only the new archive window below.',
+          'Propose memory candidates only when directly supported by exact source quotes from that window.',
+          'Each quotedText must be a verbatim substring of the named archive record rawText; evidence from outside the window is forbidden.',
+          'Do not modify sources, do not claim certainty, do not create facts from fantasy.',
+          `Return at most ${budget.maxProposals} proposals; return {"proposals":[]} when unsure.`,
+          'Every proposal will still pass the normal deterministic write gate.',
+        ].join(' ');
     let result:
       | { readonly ok: true; readonly value: { readonly proposals: readonly DreamingProposalDraft[] } }
       | { readonly ok: false; readonly reason: string };
@@ -387,7 +489,7 @@ export class MemoryCore {
       result = await model.runFencedJsonTask<{ proposals: DreamingProposalDraft[] }>({
         task,
         schema,
-        data: { snapshot },
+        data: modelInput,
       });
     } catch (error) {
       guard.closeCycle(runId);
@@ -410,7 +512,7 @@ export class MemoryCore {
     let acceptedCount = 0;
     let rejectedCount = 0;
     for (const draft of drafts) {
-      const proposal = this.dreamingProposalFromDraft(snapshot, runId, draft);
+      const proposal = this.dreamingProposalFromDraft(snapshot, runId, draft, allowedEvidenceSourceIds);
       if (proposal === undefined) {
         rejectedCount += 1;
         continue;
@@ -424,18 +526,25 @@ export class MemoryCore {
       }
     }
     guard.closeCycle(runId);
-    return { status: 'completed', cycle, runId, snapshotHash: snapshot.snapshotHash, proposalCount: drafts.length, acceptedCount, rejectedCount };
+    if (archiveNextCursor !== undefined) await this.setArchiveCursor('dreaming-archive', archiveNextCursor);
+    return {
+      status: 'completed', cycle, runId, snapshotHash: snapshot.snapshotHash, proposalCount: drafts.length, acceptedCount, rejectedCount,
+      ...(archiveNextCursor !== undefined ? { archiveCursor: archiveNextCursor } : {}),
+      ...(archiveWindowCount !== undefined ? { archiveWindowCount } : {}),
+    };
   }
 
   private dreamingProposalFromDraft(
     snapshot: DreamingSnapshot,
     runId: string,
     draft: DreamingProposalDraft,
+    allowedEvidenceSourceIds?: ReadonlySet<string>,
   ): MemoryProposal | undefined {
     if (!isItemKind(draft.candidateKind)) return undefined;
     const evidenceSpans: EvidenceSpan[] = [];
     for (const draftSpan of draft.evidenceSpans ?? []) {
       if (typeof draftSpan?.sourceId !== 'string' || typeof draftSpan?.quotedText !== 'string' || draftSpan.quotedText.length === 0) return undefined;
+      if (allowedEvidenceSourceIds !== undefined && !allowedEvidenceSourceIds.has(draftSpan.sourceId)) return undefined;
       const source = snapshot.sources.find((item) => item.id === draftSpan.sourceId);
       if (source === undefined) return undefined;
       const startOffset = source.rawText.indexOf(draftSpan.quotedText);

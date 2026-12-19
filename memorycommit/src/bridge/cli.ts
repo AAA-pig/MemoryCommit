@@ -77,10 +77,21 @@ async function main(): Promise<void> {
       })
     : undefined;
   const archive = new ConversationArchive(path.join(path.dirname(options.statePath), 'conversation-archive.jsonl'));
+  const dreamingCandidates = options.endpoint === undefined
+    ? []
+    : [{
+        modelId: options.model ?? 'qwen2.5-3b-instruct',
+        configuredEndpoint: options.endpoint,
+        actualRequestUrl: `${options.endpoint.replace(/\/+$/, '')}/v1/chat/completions`,
+      }];
   const core = new MemoryCore({
     store,
     archive,
     ...(localModel !== undefined ? { localModel } : {}),
+    dreamingModelRouting: {
+      candidates: dreamingCandidates,
+      trustedEndpoints: options.trustedModelEndpoints,
+    },
   });
   const dispatcher = new BridgeDispatcher(core, options.statePath, archive, { trustedModelEndpoints: options.trustedModelEndpoints });
 

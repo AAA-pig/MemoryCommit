@@ -23,6 +23,7 @@ import type { StorageLayoutConfig } from '../types/storage-layout.js';
 import type { MemoryRelationship } from '../types/relationship.js';
 import type { ConversationSessionState } from '../types/conversation.js';
 import type { DeletionRequestRecord } from '../types/forget-request.js';
+import type { ModelRoutingAuditRecord } from '../../model/model-access-policy.js';
 import { CURRENT_CORE_SCHEMA_VERSION, migrateCoreState } from './schema-migrations.js';
 
 export interface StoredSnapshot {
@@ -69,6 +70,8 @@ export interface CoreState {
   archiveCursors: Record<string, string>;
   /** Persistent two-stage deletion requests; pending ones never expire automatically. */
   deletionRequests: Record<string, DeletionRequestRecord>;
+  /** Content-free model-routing decisions recorded by Dreaming runs. */
+  modelRoutingAuditLog: ModelRoutingAuditRecord[];
   legacyClueGraph?: LegacyClueGraph;
   /** Audited owner promotions from candidate to active (batch confirm). */
   promotionAudits?: PromotionAuditEntry[];
@@ -107,6 +110,7 @@ export function createEmptyCoreState(salt: string = generateFingerprintSalt()): 
     conversationSessions: {},
     archiveCursors: {},
     deletionRequests: {},
+    modelRoutingAuditLog: [],
   };
 }
 

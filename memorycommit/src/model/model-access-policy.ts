@@ -124,6 +124,16 @@ export interface ModelAccessRequest {
   readonly nowUtc?: string;
 }
 
+export interface ModelRoutingSwitchState {
+  readonly remoteD1Enabled: boolean;
+  readonly remoteArchiveExtractionEnabled: boolean;
+}
+
+export interface DreamingModelRoutingConfig {
+  readonly candidates: readonly ModelRouteCandidate[];
+  readonly trustedEndpoints: readonly string[];
+}
+
 export interface ModelRoutingAuditRecord {
   readonly timestampUtc: string;
   readonly taskType: ModelTaskType;
@@ -135,6 +145,10 @@ export interface ModelRoutingAuditRecord {
   readonly exceptionPolicyEnabled: boolean;
   readonly allowedItemIds: readonly string[];
   readonly excludedItemIds: readonly string[];
+  readonly switchState: ModelRoutingSwitchState;
+  readonly runId?: string;
+  readonly allowedSourceIds?: readonly string[];
+  readonly excludedSourceIds?: readonly string[];
 }
 
 export interface ModelAccessDecision {
@@ -153,6 +167,14 @@ export interface ModelAccessDecision {
 const ALL_DISCLOSURES: readonly DisclosureLevel[] = ['D0', 'D1', 'D2', 'D3'];
 const UNTRUSTED_ITEM_ANALYSIS_DISCLOSURES: readonly DisclosureLevel[] = ['D2', 'D3'];
 
+function switchStateFor(request: ModelAccessRequest): ModelRoutingSwitchState {
+  const settings = { ...DEFAULT_MODEL_ACCESS_SETTINGS, ...request.settings };
+  return {
+    remoteD1Enabled: settings.remoteD1Enabled !== false,
+    remoteArchiveExtractionEnabled: settings.remoteArchiveExtractionEnabled === true,
+  };
+}
+
 function rankTrust(category: ModelTrustCategory): number {
   return category === 'trusted_local' ? 0 : category === 'remote' ? 1 : 2;
 }
@@ -170,7 +192,7 @@ function skippedDecision(
   const audit: ModelRoutingAuditRecord = {
     timestampUtc, taskType: request.task, trustCategory, endpointIdentity, modelId,
     policyDecision: 'skipped', reason, exceptionPolicyEnabled,
-    allowedItemIds: [], excludedItemIds: excludedItemIds,
+    allowedItemIds: [], excludedItemIds: excludedItemIds, switchState: switchStateFor(request),
   };
   return { allowed: false, skipped: true, reason, taskType: request.task, trustCategory, ...(modelId !== null ? { modelId } : {}), endpointIdentity, allowedItems: [], excludedItemIds, audit };
 }
@@ -248,7 +270,7 @@ function allowedDecision(
   const audit: ModelRoutingAuditRecord = {
     timestampUtc, taskType: request.task, trustCategory: trust.category, endpointIdentity: trust.endpointIdentity,
     modelId: candidate.modelId, policyDecision: 'allowed', reason, exceptionPolicyEnabled,
-    allowedItemIds, excludedItemIds,
+    allowedItemIds, excludedItemIds, switchState: switchStateFor(request),
   };
   return {
     allowed: true, skipped: false, reason, taskType: request.task, trustCategory: trust.category,
