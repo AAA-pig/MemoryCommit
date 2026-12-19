@@ -3,12 +3,35 @@ import type { EvidenceSpan } from '../types/source-item.js';
 
 export const GROUP_RAW_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const GROUP_SESSION_MARKER = 'GroupMessage';
+export const GROUP_SESSION_PREFIX_MARKERS = [
+  'group:',
+  'group_',
+  'chatroom:',
+  'guild_channel:',
+] as const;
 
 export type GroupRetentionChannel = 'group' | 'non_group';
 
-/** Mirrors AstrBotAdapter.isGroup: only the session id convention is consulted. */
-export function classifyGroupRetentionChannel(sessionId: string): GroupRetentionChannel {
-  return sessionId.includes(GROUP_SESSION_MARKER) ? 'group' : 'non_group';
+/**
+ * Classifies session channels while preserving AstrBotAdapter.isGroup parity
+ * (`GroupMessage`) and covering explicit non-standard group session prefixes.
+ */
+export function classifyGroupRetentionChannel(
+  sessionId: string,
+  channelHint?: GroupRetentionChannel,
+): GroupRetentionChannel {
+  if (channelHint === 'group' || channelHint === 'non_group') {
+    return channelHint;
+  }
+  const normalized = sessionId.trim();
+  if (normalized.includes(GROUP_SESSION_MARKER)) {
+    return 'group';
+  }
+  const lower = normalized.toLowerCase();
+  if (GROUP_SESSION_PREFIX_MARKERS.some((prefix) => lower.startsWith(prefix))) {
+    return 'group';
+  }
+  return 'non_group';
 }
 
 export type GroupRetentionErrorCode =

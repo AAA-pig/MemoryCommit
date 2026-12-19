@@ -28,7 +28,15 @@ function span(sourceId: string, startOffset: number, endOffset: number, quotedTe
 test('Task B Stage 2 retention plan: channel classification aligns with GroupMessage and the cutoff is exactly seven UTC days', () => {
   assert.equal(GROUP_RAW_RETENTION_MS, 7 * 24 * 60 * 60 * 1000);
   assert.equal(classifyGroupRetentionChannel('aiocqhttp:GroupMessage:99'), 'group');
+  assert.equal(classifyGroupRetentionChannel('  aiocqhttp:GroupMessage:99  '), 'group');
+  assert.equal(classifyGroupRetentionChannel('group:12345'), 'group');
+  assert.equal(classifyGroupRetentionChannel('GROUP_99'), 'group');
+  assert.equal(classifyGroupRetentionChannel('chatroom:room-1'), 'group');
+  assert.equal(classifyGroupRetentionChannel('guild_channel:ch-1'), 'group');
+  assert.equal(classifyGroupRetentionChannel('custom-session-99', 'group'), 'group');
+  assert.equal(classifyGroupRetentionChannel('aiocqhttp:GroupMessage:99', 'non_group'), 'non_group');
   assert.equal(classifyGroupRetentionChannel('aiocqhttp:FriendMessage:99'), 'non_group');
+  assert.equal(classifyGroupRetentionChannel('dm:owner'), 'non_group');
   assert.equal(groupRawExpiresAtUtc('2026-12-10T00:00:00.000Z'), '2026-12-17T00:00:00.000Z');
   assert.throws(() => groupRawExpiresAtUtc('not-a-time'), (error: unknown) => error instanceof GroupRetentionPlanError && error.code === 'INVALID_RECORDED_AT');
 });
