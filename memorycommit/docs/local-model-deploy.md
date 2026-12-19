@@ -12,7 +12,7 @@
   返回标准 `choices[0].message.content` 字符串。
 - leak prompt 要求 content 是 `{"leak": boolean, "reason"?: string}` 的 JSON；
   非法输出最多重试 1 次后该次候选检查标 checkerFailed；仅 restricted audience 且 withheld 时 fail-closed。
-- endpoint 末尾斜杠会去掉；单个请求超时默认 10s（`LocalModelEndpointOptions.timeoutMs`）。
+- endpoint 末尾斜杠会去掉；单个请求超时默认 6000ms（`DEFAULT_LOCAL_MODEL_TIMEOUT_MS`；`JJ_MEMORY_TS_LOCAL_TIMEOUT_MS` / `LocalModelEndpointOptions.timeoutMs` 可覆盖）。
 
 仓库不下载模型、不启动服务、不依赖任何特定 runner。llama.cpp / vLLM / 其他 OpenAI-compatible 服务
 只要实现上面两条 route 即可；注意一些服务的健康路径不是 `/health`，需要在前面加适配或用能提供 `/health` 的网关。
@@ -37,7 +37,7 @@
    ```
 
 4. 健康后 `/记忆 自检` 的 `leakCheckerHealthy` 为 true；`health` 还返回
-   `leakCheckerConfigured` 区分“没接”与“接了但不健康”。此时 `on_llm_request` 才会真正进行 egress 注入。
+   `leakCheckerConfigured` 区分“没接”与“接了但不健康”。`leakCheckerHealthy` 只影响候选回复检查（模型部分）与 Dreaming 路由；request-side 注入始终按 audience policy，不因本地模型缺失而关闭；只有 restricted audience + withheld 时 checker failure 才 fail-closed。
 
 ## 回滚 / 故障
 

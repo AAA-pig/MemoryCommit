@@ -101,7 +101,10 @@ LLM 工具（7 个）：`memory_search`、`memory_propose` + 旧五件 `memory_w
 | `JJ_MEMORY_DIR` | `D:\jingjingMemory` | 数据目录覆盖（`owners.json` / `backup` / `exports`）；默认跟随 `JJ_STORAGE_ROOT` |
 | `JJ_MEMORY_TS_STATE` | `D:\jingjingMemory\active\state.json` | TS Core 状态文件 |
 | `JJ_STORAGE_ROOT` | `D:\jingjingMemory` | 唯一根：active/、legacy-archive/、backup/、exports/、owners.json |
+| `JJ_ACTIVE_DIR` | `<root>\active` | active 目录覆盖（仍须通过 active 路径守卫） |
+| `JJ_LEGACY_ARCHIVE_ROOT` | `<root>\legacy-archive` | legacy 只读根覆盖 |
 | `JJ_LEGACY_JINGJING_DIR` | `<root>\legacy-archive\jingjing-memory` | 旧 jingjing-memory 只读路径覆盖 |
+| `JJ_BILI_DATA_DIR` | `<legacy-root>\bilibili_ai_bot` | bilibili 旧档只读路径覆盖 |
 | `JJ_MEMORY_TS_NODE` | `node` | Node 可执行文件 |
 | `JJ_MEMORY_TS_SCRIPT` | `memorycommit/dist/bridge/cli.js` | bridge CLI |
 | `JJ_MEMORY_TS_TIMEOUT` | `20` | 单次 bridge 请求超时（秒） |
@@ -112,6 +115,7 @@ LLM 工具（7 个）：`memory_search`、`memory_propose` + 旧五件 `memory_w
 | `JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS` | `24`（需有 golden cases 才自动跑，0 关） | 后台检索质量评测间隔；按 state 目录写 `evaluation/retrieval-eval.jsonl` |
 | `JJ_MEMORY_RETRIEVAL_EVAL_SAMPLE` | `30` | 每次诊断抽多少条 selfEcho（不是质量 Recall） |
 | `JJ_MEMORY_RECORD_GROUP` | `0` | 默认不记录 group 非 owner 消息/回复；=1 显式 opt-in |
+| `JJ_MEMORY_CONTEXT_TOKEN_BUDGET` | `4096` | 会话窗口 token 预算 |
 | `JJ_MEMORY_TS_LOCAL_TIMEOUT_MS` | `6000` | 单次本地模型 HTTP 超时；3×6s<20s Python bridge timeout |
 | `JJ_MEMORY_DREAM_INTERVAL_MINUTES` | `360`（有本地模型才生效） | 自动 Dreaming 间隔；0 关闭；由 5 分钟 housekeeping 节流触发（无请求不跑） |
 | `JJ_MEMORY_DREAM_CYCLE` | `small` | 自动 Dreaming 周期 small/large |

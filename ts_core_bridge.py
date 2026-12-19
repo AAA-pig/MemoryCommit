@@ -3,7 +3,7 @@
 
 只负责把 JSON 行请求通过 stdin 发给 Node 的 `memorycommit/dist/bridge/cli.js`
 并从 stdout 读 JSON 回复。裁决、写入、出口闸仍全在 TS Core 里，本模块不做
-任何记忆策略判断。默认不启用（main.py 里由 JJ_MEMORY_USE_TS_CORE_BRIDGE 控制）。
+任何记忆策略判断。main.py 始终使用 TS Core；没有独立启用开关。
 """
 from __future__ import annotations
 
