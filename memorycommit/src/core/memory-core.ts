@@ -2032,10 +2032,20 @@ export class MemoryCore {
         reasonSummary: 'A purge layer reported residual matches; the request remains pending.',
       };
     }
-    const postPurgeResidual = await createCoreStorageRegistry(this.store).countResidualHashes([started.saltedContentHash]);
-    const archiveResidual = this.archive === undefined
-      ? 0
-      : this.archive.countResiduals(started.purgeIds, [started.saltedContentHash], salt);
+    let postPurgeResidual: number;
+    let archiveResidual: number;
+    try {
+      postPurgeResidual = await createCoreStorageRegistry(this.store).countResidualHashes([started.saltedContentHash]);
+      archiveResidual = this.archive === undefined
+        ? 0
+        : this.archive.countResiduals(started.purgeIds, [started.saltedContentHash], salt);
+    } catch (error) {
+      return {
+        ok: false, requestId, itemId: request.itemId, status: request.status,
+        reasonCode: 'PURGE_INCOMPLETE',
+        reasonSummary: error instanceof Error ? error.message : String(error),
+      };
+    }
     if (postPurgeResidual > 0 || archiveResidual > 0) {
       return {
         ok: false, requestId, itemId: request.itemId, status: request.status,
@@ -2043,30 +2053,52 @@ export class MemoryCore {
         reasonSummary: 'Post-purge coverage verification found residual content; the request remains pending.',
       };
     }
-    const tombstone = await this.store.transact((draft) => {
-      const current = draft.deletionRequests[requestId];
-      if (current === undefined || current.status !== 'pending') return undefined;
-      const built: TombstoneRecord = {
-        tombstoneId: nextStateId(draft, 'tomb'),
-        scope: 'topic_slot',
-        saltedContentHash: started.saltedContentHash,
-        topicSlot: started.topicSlot,
-        createdAtUtc: now,
-        retainUntilUtc,
-      };
-      draft.tombstones.push(built);
-      draft.deletionRequests[requestId] = {
-        ...current,
-        status: 'confirmed',
-        confirmedAtUtc: now,
-        tombstoneId: built.tombstoneId,
-        purgeReports,
-      };
-      for (const key of Object.keys(draft.meta)) {
-        if (key.endsWith(':' + request.itemId)) delete draft.meta[key];
+    let tombstone: TombstoneRecord | undefined;
+    try {
+      tombstone = await this.store.transact((draft) => {
+        const current = draft.deletionRequests[requestId];
+        if (current === undefined || current.status !== 'pending') return undefined;
+        const built: TombstoneRecord = {
+          tombstoneId: nextStateId(draft, 'tomb'),
+          scope: 'topic_slot',
+          saltedContentHash: started.saltedContentHash,
+          topicSlot: started.topicSlot,
+          createdAtUtc: now,
+          retainUntilUtc,
+        };
+        draft.tombstones.push(built);
+        draft.deletionRequests[requestId] = {
+          ...current,
+          status: 'confirmed',
+          confirmedAtUtc: now,
+          tombstoneId: built.tombstoneId,
+          purgeReports,
+        };
+        for (const key of Object.keys(draft.meta)) {
+          if (key.endsWith(':' + request.itemId)) delete draft.meta[key];
+        }
+        return built;
+      });
+    } catch (error) {
+      // The store may have committed before its promise rejected (e.g. after
+      // rename). Durable state, not the exception, decides the outcome.
+      const latest = this.store.read();
+      const confirmed = latest.deletionRequests[requestId];
+      if (confirmed?.status === 'confirmed' && confirmed.tombstoneId !== undefined) {
+        const committed = latest.tombstones.find((entry) => entry.tombstoneId === confirmed.tombstoneId);
+        if (committed !== undefined) {
+          return {
+            ok: true, requestId, itemId: request.itemId, status: 'confirmed',
+            tombstoneId: committed.tombstoneId, purgeReports: confirmed.purgeReports ?? purgeReports,
+          };
+        }
       }
-      return built;
-    });
+      return {
+        ok: false, requestId, itemId: request.itemId, status: request.status,
+        reasonCode: 'PURGE_INCOMPLETE',
+        reasonSummary: error instanceof Error ? error.message : String(error),
+      };
+    }
     if (tombstone === undefined) {
       return { ok: false, requestId, reasonCode: 'DELETION_REQUEST_NOT_PENDING', reasonSummary: 'Deletion request changed concurrently.' };
     }

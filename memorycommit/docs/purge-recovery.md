@@ -22,6 +22,13 @@ Before this change, `confirmForgetRequest` derived the salted hash and source-id
 5. The post-purge residual checks use only the plan hash/ids. Only after they pass does a final transaction create the minimal tombstone from the plan's `saltedContentHash` and `topicSlot`, set `status: 'confirmed'`, and attach the final `purgeReports`.
 6. Any thrown layer error or positive residual leaves the request pending with suppression active, no tombstone, and a resumable plan/progress. A retry — including after reopening `JsonFileStore` — continues with that plan, not the original item.
 
+## Archive replacement atomicity (close-out)
+
+- `ConversationArchive.purgeByIds` now calculates the replacement records locally, writes the complete replacement JSONL to a sibling temp file, and completes the atomic rename before updating `this.records` or `this.byId`. It returns the removal count only after both memory and persistent state were updated. If temp write or rename fails, the original cache and index remain intact, the original error propagates, and temp cleanup is best-effort.
+- File-backed `countResidualHashes` and `countResiduals` reread the archive JSONL (not only the cached collection) for verification. Memory-only archives keep their in-memory behavior.
+- Errors from the post-purge residual checks are returned as structured `PURGE_INCOMPLETE` while the request remains pending. Errors after the final tombstone transaction are resolved from durable request state: a confirmed request with its tombstone is reported as success; an uncommitted/pending or unverifiable request is not reported as successful.
+- No fsync is done for archive replacement; this closes write/rename failure and process-reopen consistency, not a claim of power-loss durability.
+
 ## Compatibility / limits
 
 - A pending request created before this change with its item still present derives and persists a plan before its first destructive layer. If both plan and progress are absent and the item is already missing, it still returns `DELETION_TARGET_MISSING`; the lost metadata cannot be reconstructed.
@@ -31,4 +38,4 @@ Before this change, `confirmForgetRequest` derived the salted hash and source-id
 
 ## Regression coverage
 
-`memorycommit/src/tests/unit/p0a-purge-recovery.test.ts` covers: failure before any layer (retry completes), failure after the primary-state layer commits followed by `JsonFileStore` reopen and retry without the item, archive failure after every registry layer (all completed layers persisted, no tombstone), and repeating layer purge after confirmation is idempotent. Existing forget-security/verified-purge tests remain unchanged.
+`memorycommit/src/tests/unit/p0a-purge-recovery.test.ts` covers: failure before any layer (retry completes), failure after the primary-state layer commits followed by `JsonFileStore` reopen and retry without the item, archive failure after every registry layer (all completed layers persisted, no tombstone), and repeating layer purge after confirmation is idempotent. `p0a-archive-atomicity.test.ts` adds real file-backed failure injection during temp replacement (memory + disk unchanged), same-instance retry, reopen, multi-layer + restart retry, post-verification exception recovery, and ambiguous post-commit reporting. Existing forget-security/verified-purge tests remain unchanged.

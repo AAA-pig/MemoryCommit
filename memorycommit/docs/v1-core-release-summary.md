@@ -22,5 +22,5 @@
 
 ## 门禁与后续计划
 
-- **最新基线（P0-A 可恢复验证清除）**：`tools/check.py` 8 步全过；TS 245 passed（行 91.70% / 分支 80.09% / 函数 88.75%）；Python 77 passed（行 94.84% / 分支 91.44% / 合并 93.95% / `main.py` 100%）。
+- **最新基线（P0-A 可恢复验证清除 + archive 原子性 close-out）**：`tools/check.py` 8 步全过；TS 252 passed（行 91.73% / 分支 80.04% / 函数 88.79%）；Python 77 passed（行 94.84% / 分支 91.44% / 合并 93.95% / `main.py` 100%）。
 - **发版与 Push 后动作**：推送 `refactor/v1-core` 分支与大版本 Tag（`v1.0.0`）；Push 后基于无原文监控统计开展全量参数筛查与回灌（`offline_calibration.py` 仅输出建议，不自动改写默认值）。

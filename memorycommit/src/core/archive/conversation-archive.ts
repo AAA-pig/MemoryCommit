@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { MemorySource } from '../types/source-item.js';
 import type { StorageLayoutConfig } from '../types/storage-layout.js';
@@ -120,22 +120,46 @@ export class ConversationArchive {
     );
     const removed = this.records.length - kept.length;
     if (removed === 0) return 0;
-    this.records = kept;
-    this.byId = new Map(kept.map((record) => [record.id, record]));
     if (this.filePath !== undefined) {
       const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-      mkdirSync(path.dirname(this.filePath), { recursive: true });
-      writeFileSync(tmp, kept.map((record) => JSON.stringify(record)).join('\n') + (kept.length > 0 ? '\n' : ''), 'utf8');
-      renameSync(tmp, this.filePath);
+      try {
+        mkdirSync(path.dirname(this.filePath), { recursive: true });
+        this.persistArchiveReplacement(
+          tmp,
+          kept.map((record) => JSON.stringify(record)).join('\n') + (kept.length > 0 ? '\n' : ''),
+        );
+      } catch (error) {
+        try { unlinkSync(tmp); } catch { /* temp absent or cleanup refused; keep the original failure */ }
+        throw error;
+      }
     }
+    this.records = kept;
+    this.byId = new Map(kept.map((record) => [record.id, record]));
     return removed;
+  }
+
+  /**
+   * One narrow seam around the replacement write/rename pair so tests can
+   * inject a local filesystem failure without replacing the global fs module.
+   * No fsync is performed here; this is process-level failure atomicity only.
+   */
+  protected persistArchiveReplacement(tempPath: string, contents: string): void {
+    if (this.filePath === undefined) throw new Error('Conversation archive has no file path.');
+    writeFileSync(tempPath, contents, 'utf8');
+    renameSync(tempPath, this.filePath);
+  }
+
+  /** File-backed residual verification rereads the durable JSONL, not the cache. */
+  private recordsForVerification(): readonly ConversationArchiveRecord[] {
+    if (this.filePath === undefined) return this.records;
+    return new ConversationArchive(this.filePath, this.layout).records;
   }
 
   countResidualHashes(saltedHashes: readonly string[], salt: string): number {
     if (saltedHashes.length === 0) return 0;
     const wanted = new Set(saltedHashes);
     let residual = 0;
-    for (const record of this.records) {
+    for (const record of this.recordsForVerification()) {
       if (wanted.has(computeSaltedContentHash(record.rawText, salt))) residual += 1;
     }
     return residual;
@@ -144,7 +168,7 @@ export class ConversationArchive {
   countResiduals(ids: readonly string[], saltedHashes: readonly string[], salt: string): number {
     const idSet = new Set(ids);
     const hashSet = new Set(saltedHashes);
-    return this.records.filter((record) =>
+    return this.recordsForVerification().filter((record) =>
       idSet.has(record.id) || hashSet.has(computeSaltedContentHash(record.rawText, salt)),
     ).length;
   }
