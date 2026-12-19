@@ -1,6 +1,8 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { MemorySource } from '../types/source-item.js';
+import type { StorageLayoutConfig } from '../types/storage-layout.js';
+import { assertWritableStoragePath, resolveStorageLayout } from '../storage/layout-resolver.js';
 import { computeSaltedContentHash } from '../ledger/fingerprint.js';
 
 export interface ConversationArchiveRecord extends MemorySource {
@@ -25,9 +27,19 @@ export class ConversationArchive {
   private records: ConversationArchiveRecord[] = [];
   private byId = new Map<string, ConversationArchiveRecord>();
   private nextSeq = 1;
+  private readonly layout: StorageLayoutConfig;
 
-  constructor(readonly filePath?: string) {
-    if (filePath !== undefined) this.load();
+  constructor(readonly filePath?: string, layout?: StorageLayoutConfig) {
+    this.layout = layout ?? resolveStorageLayout();
+    if (filePath !== undefined) {
+      // This archive is append-only except purge, never a legacy-archive write target.
+      assertWritableStoragePath(filePath, this.layout);
+      this.load();
+    }
+  }
+
+  private assertWritablePath(): void {
+    if (this.filePath !== undefined) assertWritableStoragePath(this.filePath, this.layout);
   }
 
   private load(): void {
@@ -49,6 +61,7 @@ export class ConversationArchive {
   }
 
   append(source: MemorySource, messageId?: string): { readonly record: ConversationArchiveRecord; readonly appended: boolean } {
+    this.assertWritablePath();
     if (source.rawText.length === 0) throw new Error('Conversation archive source rawText must be non-empty.');
     const existing = this.byId.get(source.id);
     if (existing !== undefined) {
@@ -99,6 +112,7 @@ export class ConversationArchive {
 
   /** User-authorized purge is the one exception to append-only writes. */
   purgeByIds(ids: readonly string[], saltedHashes: readonly string[], salt: string): number {
+    this.assertWritablePath();
     const idSet = new Set(ids);
     const hashSet = new Set(saltedHashes);
     const kept = this.records.filter((record) =>

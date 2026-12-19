@@ -1,3 +1,5 @@
+> 2026-12-19 Task F3 reconciliation: numbers/counts in the historical sections below are checkpoints from earlier rounds; the current baseline is the Task F3 section at the end of this file.
+
 # 验证记录 — TS Core 单引擎收敛（2.0.0）
 
 日期：2026-12-17（Asia/Taipei）
@@ -245,3 +247,12 @@
 - 当前：TS 152 passed、Python 55 passed；Python 96.04/92.93/95.24；TS 91.28/75.39/85.57；coverage gate pass。
 
 - 实际运行：`python tools/check.py` ALL PASSED (8 steps)；`npm run check` pass；Git Bash 真跑 pre-commit pass（26 staged），staged 尾空探针 exit1，unused local TS 探针 exit1；pre-push 首次因 `.editorconfig` 尾空行被 `git diff --cached --check` 拒绝，修复后 ALL PASSED；两份 workflow YAML 解析成功（ci 1 job/6 steps，release 1 job/8 steps）。
+
+## 2026-12-19 — Task F3 current baseline (07c1633 base)
+
+Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source coverage line 94.83%, branch 92.09%, combined 94.12%, main.py 100%; TS source coverage line 92.09%, branch 80.22%, function 88.70%. tools/check.py -> ALL PASSED (8 steps).
+
+- Legacy archive write boundary: ConversationArchive rejects legacy-archive paths on construct/append/purge with LegacyArchiveReadOnlyError; LegacyHistoryReader remains readOnly:true + query_only; layout guards prevent silent legacy fallback. Historical data and offline legacy modules were not deleted.
+- Owner-confirmed purge: confirm_forget_request requires authenticated owner private-chat actor; failures use OWNER_CHANNEL_REQUIRED; pending request + full layer + conversation-archive residual verification; success receipt includes purgeReports with residualMatches 0, confirmedAtUtc/tombstoneId/purgeReports persisted; replay yields DELETION_REQUEST_NOT_PENDING.
+- Docs: README main.py line count and /记忆 计划 command were reconciled; see task-f3-legacy-retirement-contract.md. Task F3 contract test also asserts this section and README contract markers.
+- Completed since earlier baselines: Task A two-stage forgetting/model trust; Task B verified purge; Task C bridge contract; Task D backup replay drill; Task E archive cursor + deterministic routing; Task F1 dual-time + update/supersede + sanitized eval v4; Task F2 explicit owner follow-ups + bounded bridge backoff; Task F3 retirement guard + contract/doc reconciliation.

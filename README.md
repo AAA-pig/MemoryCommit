@@ -6,7 +6,7 @@ AstrBot 外置记忆插件，**唯一记忆引擎是 `memorycommit/` 里的 Type
 ## 结构
 
 ```
-main.py                     AstrBot 薄宿主（62 行）：注册 /记忆 命令、7 个 LLM 工具、2 个 hook
+main.py                     AstrBot 薄宿主（61 行）：注册 /记忆 命令、7 个 LLM 工具、2 个 hook
 ts_core_integration.py      owner 门、AstrBot source/context 映射、命令/工具文案、异常吞咽（只转发到 TS）
 ts_core_bridge.py           Python → Node 的持久子进程 JSON-lines 客户端
 memorycommit/               TS 唯一引擎；application/conversation 对话运行时 + 红队/单元测试 + docs
@@ -22,12 +22,12 @@ memorycommit/dist/bridge/cli.js → BridgeDispatcher → ConversationRuntime →
 cd memorycommit
 npm install
 npm run build
-npm test                       # 228 passed
+npm test                       # 231 passed
 cd ..
 .\.venv\Scripts\python.exe -m pytest -q       # 68 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.83%、TS 源 92.08%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.83%、TS 源 92.09%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 第一轮目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
 第二轮优化（归档、检索、只读评测）：`memorycommit/docs/architecture-optimization-round2.md`。
@@ -38,6 +38,7 @@ Task D 桥接恢复与备份重放演练：`memorycommit/docs/task-d-bridge-reco
 Task E Dreaming 增量 Archive 与确定性模型路由：`memorycommit/docs/task-e-dreaming-archive-routing.md`。
 Task F1 双时间、Proposal 修订链与检索评测负例：`memorycommit/docs/task-f1-dual-time-lifecycle-eval.md`。
 Task F2 owner 显式计划跟进与 bridge 边界：`memorycommit/docs/task-f2-followup-bridge-boundary.md`。
+Task F3 legacy archive retirement、owner-confirmed purge 契约与文档对账：`memorycommit/docs/task-f3-legacy-retirement-contract.md`。
 
 ## 质量门禁
 
@@ -78,6 +79,7 @@ python tools/check.py                # 全量：repo lint → TS lint/typecheck 
 /记忆 确认清除 <request_id>   owner 私聊确认：执行真实 Purge 并核验残差 0 后才成功
 /记忆 远程D1 [开|关]           remote 模型是否可接收 owner 私聊 D1（默认开）
 /记忆 远程提取 [开|关]         raw archive extraction 的 remote opt-in（默认关）
+/记忆 计划 [加 <dueISO> <expiresISO> <内容>|取消 <id>|开|关]  owner 显式 time-bound 计划（仅 owner 私聊，Core 规则）
 /记忆 原话 [关键词]
 /记忆 人格 ...                 list / 加|key|content[|priority] / 改|id|content / 删|id / 排|id1,id2
 /记忆 链 [N]                   最近提交回执 / 拒绝日志
