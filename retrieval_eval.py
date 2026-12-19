@@ -107,6 +107,36 @@ def load_golden_cases(evaluation_dir: str | Path) -> list[dict]:
         })
     return cases
 
+def _confirmed_purged_ids(requests: object) -> set[str]:
+    """IDs belonging to confirmed purges. Empty/malformed/current-pending sets never invalidate."""
+    if not isinstance(requests, list):
+        return set()
+    out: set[str] = set()
+    for request in requests:
+        if not isinstance(request, dict) or request.get('status') != 'confirmed':
+            continue
+        item_id = request.get('itemId')
+        if isinstance(item_id, str) and item_id:
+            out.add(item_id)
+        plan = request.get('purgePlan')
+        if isinstance(plan, dict) and isinstance(plan.get('purgeIds'), list):
+            out.update(str(x) for x in plan['purgeIds'] if isinstance(x, str) and x)
+    return out
+
+
+def _invalidate_golden_cases(golden_cases: list[dict], purged_ids: set[str]) -> tuple[list[dict], list[dict]]:
+    """Exclude cases expecting a confirmed-purged ID from the recall denominator."""
+    valid: list[dict] = []
+    invalidated: list[dict] = []
+    for case in golden_cases:
+        missing = sorted(set(case.get('expectedIds') or []) & purged_ids)
+        if missing:
+            invalidated.append({'caseId': case['caseId'], 'reason': 'expected_item_purged'})
+        else:
+            valid.append(case)
+    return valid, invalidated
+
+
 def _summary_counts(rows: list[dict]) -> dict:
     n = len(rows)
     passed = sum(1 for r in rows if r.get('passed'))
@@ -209,7 +239,9 @@ def run_retrieval_eval(
         cases_payload = bridge.request("retrieval_eval_cases", {"sample": int(sample), "nowUtc": eval_now})
         self_cases = list(cases_payload.get("cases") or [])
         golden_cases = load_golden_cases(eval_dir)
-        cases = self_cases + golden_cases
+        purged_ids = _confirmed_purged_ids(bridge.list_deletion_requests())
+        valid_golden_cases, invalidated_golden = _invalidate_golden_cases(golden_cases, purged_ids)
+        cases = self_cases + valid_golden_cases
         rows = [_evaluate_case(bridge, case, limit) for case in cases]
         after = str(bridge.request("state_fingerprint").get("sha256") or "")
     finally:
@@ -223,7 +255,9 @@ def run_retrieval_eval(
         "sample": int(sample),
         "limit": int(limit),
         "selfEcho": _echo_summary([r for r in rows if r["kind"] == "self"]),
-        "golden": _summarize([r for r in rows if r["kind"] == "golden"]) if golden_cases else None,
+        "golden": _summarize([r for r in rows if r["kind"] == "golden"]) if valid_golden_cases else None,
+        "goldenInvalidated": len(invalidated_golden),
+        "goldenInvalidatedCases": invalidated_golden,
         "negative": _summarize([r for r in rows if r.get("expectedEmpty")]),
         "byCaseType": _by_case_type(rows),
         "elapsedSec": round(time.perf_counter() - started, 2),

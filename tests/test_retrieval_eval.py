@@ -144,3 +144,28 @@ def test_retrieval_eval_v4_expected_empty_categories_and_sanitized_output(tmp_pa
     assert report["cases"][-2]["topKCount"] == 0
     assert report["cases"][0]["querySha256"] == hashlib.sha256(cases[0]["query"].encode("utf-8")).hexdigest()
     assert report["cases"][0]["passed"] is True
+
+
+@requires_node
+def test_retrieval_eval_invalidates_golden_cases_after_confirmed_purge(tmp_path):
+    state = _seed_state(tmp_path)
+    item_id = next(iter(json.loads(state.read_text(encoding="utf-8"))["items"]))
+    with TsCoreBridge(state_path=str(state), timeout=30.0) as bridge:
+        request = bridge.request_forget(item_id)
+        confirmed = bridge.confirm_forget_request(request["requestId"], ti.OWNER_DELETION_ACTOR)
+        assert confirmed["ok"] is True
+    evdir = tmp_path / "evaluation-purge"
+    evdir.mkdir()
+    cases = [
+        {"caseId": "purged-positive", "query": "apples", "expectedItemIds": [item_id], "caseType": "positive"},
+        {"caseId": "still-valid-negative", "query": "no-match-anywhere-zzz", "expectedEmpty": True, "caseType": "negative"},
+    ]
+    (evdir / "golden_cases.jsonl").write_text("\n".join(json.dumps(c) for c in cases) + "\n", encoding="utf-8")
+    report = retrieval_eval.run_retrieval_eval(
+        state, evaluation_dir=evdir, sample=5, limit=10, now_utc="2026-12-17T00:00:00.000Z"
+    )
+    assert report["goldenInvalidated"] == 1
+    assert report["goldenInvalidatedCases"] == [{"caseId": "purged-positive", "reason": "expected_item_purged"}]
+    assert report["golden"]["cases"] == 1
+    assert [row["caseId"] for row in report["cases"] if row["kind"] == "golden"] == ["still-valid-negative"]
+    assert all(row.get("caseId") != "purged-positive" for row in report["cases"])
