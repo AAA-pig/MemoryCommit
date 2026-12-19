@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { BridgeDispatcher } from './bridge.js';
 import { ConversationArchive } from '../core/archive/conversation-archive.js';
+import { resolveManagedArtifactScope } from '../core/store/managed-artifact-purge.js';
 import { MemoryCore } from '../core/memory-core.js';
 import { JsonFileStore } from '../core/store/db.js';
 import { resolveStorageLayout } from '../core/storage/layout-resolver.js';
@@ -76,7 +77,8 @@ async function main(): Promise<void> {
         ...(options.localTimeoutMs !== undefined ? { timeoutMs: options.localTimeoutMs } : {}),
       })
     : undefined;
-  const archive = new ConversationArchive(path.join(path.dirname(options.statePath), 'conversation-archive.jsonl'));
+  const archive = new ConversationArchive(path.join(path.dirname(options.statePath), 'conversation-archive.jsonl'), store.storageLayout);
+  const managedArtifactScope = resolveManagedArtifactScope(options.statePath, process.env, store.storageLayout);
   const dreamingCandidates = options.endpoint === undefined
     ? []
     : [{
@@ -87,6 +89,7 @@ async function main(): Promise<void> {
   const core = new MemoryCore({
     store,
     archive,
+    managedArtifactScope,
     ...(localModel !== undefined ? { localModel } : {}),
     dreamingModelRouting: {
       candidates: dreamingCandidates,

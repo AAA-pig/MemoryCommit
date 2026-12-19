@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type {
   FrameType,
   HighImpactDomain,
@@ -92,7 +93,10 @@ import type {
   DeletionPurgePlan,
   DeletionRequestRecord,
 } from './types/forget-request.js';
+import { PURGE_EXTERNAL_EXCLUSIONS } from './types/forget-request.js';
 import { createCoreStorageRegistry } from './store/storage-layers.js';
+import { assertManagedArtifactScopePhysical, ManagedArtifactPurge, resolveManagedArtifactScope, type ManagedArtifactScope } from './store/managed-artifact-purge.js';
+import { resolveStorageLayout, storageLayoutsEqual } from './storage/layout-resolver.js';
 import { decideModelAccess, type DreamingModelRoutingConfig, type ModelAccessDecision, type ModelRoutingAuditRecord, type ModelTaskType } from '../model/model-access-policy.js';
 import { PurgeResidualError } from './store/storage-registry.js';
 import type { PurgeLayerReport } from './types/ledger-egress.js';
@@ -161,6 +165,10 @@ export interface MemoryCoreOptions {
   readonly leakChecker?: LeakChecker;
   /** Optional raw conversation archive; purge cascades into it when configured. */
   readonly archive?: ConversationArchive;
+  /** Explicit new-system-owned file artifact directories, resolved from the host configuration. */
+  readonly managedArtifactScope?: ManagedArtifactScope;
+  /** Same trusted storage configuration that was used to open the persistent store. */
+  readonly storageLayout?: StorageLayoutConfig;
   /** Server-side candidate routes + endpoint allowlist for deterministic Dreaming model routing. */
   readonly dreamingModelRouting?: DreamingModelRoutingConfig;
 }
@@ -312,6 +320,8 @@ export class MemoryCore {
   private readonly nowFn: () => string;
   private readonly localModel: LocalModelLeakDetector | undefined;
   private readonly archive: ConversationArchive | undefined;
+  private readonly managedArtifacts: ManagedArtifactPurge | undefined;
+  private readonly storageLayout: StorageLayoutConfig;
   private readonly dreamingModelRouting: DreamingModelRoutingConfig | undefined;
 
   constructor(options: MemoryCoreOptions) {
@@ -320,6 +330,29 @@ export class MemoryCore {
     this.nowFn = options.nowUtc ?? (() => new Date().toISOString());
     this.localModel = options.localModel;
     this.archive = options.archive;
+    const scope = options.managedArtifactScope;
+    if (this.store instanceof JsonFileStore) {
+      const storeLayout = this.store.storageLayout;
+      if (options.storageLayout !== undefined && !storageLayoutsEqual(options.storageLayout, storeLayout)) {
+        throw new Error('storageLayout must match the persistent JsonFileStore authoritative storageLayout.');
+      }
+      this.storageLayout = storeLayout;
+      if (this.archive !== undefined && this.archive.filePath !== undefined
+        && !storageLayoutsEqual(this.archive.storageLayout, storeLayout)) {
+        throw new Error('ConversationArchive storageLayout must match the persistent JsonFileStore authoritative storageLayout.');
+      }
+      if (scope === undefined) {
+        throw new Error('Persistent JsonFileStore requires a validated managedArtifactScope for purge coverage.');
+      }
+      if (path.resolve(scope.statePath) !== path.resolve(this.store.stateFilePath)) {
+        throw new Error('managedArtifactScope.statePath must match the persistent JsonFileStore state path.');
+      }
+      assertManagedArtifactScopePhysical(scope, this.storageLayout);
+    } else {
+      this.storageLayout = options.storageLayout ?? resolveStorageLayout();
+      if (scope !== undefined) assertManagedArtifactScopePhysical(scope, this.storageLayout);
+    }
+    this.managedArtifacts = scope === undefined ? undefined : new ManagedArtifactPurge(scope, this.storageLayout);
     this.dreamingModelRouting = options.dreamingModelRouting;
     this.leakChecker =
       options.leakChecker ??
@@ -2023,6 +2056,7 @@ export class MemoryCore {
         ok: false, requestId, itemId: request.itemId, status: request.status,
         reasonCode: 'PURGE_INCOMPLETE',
         reasonSummary: error instanceof Error ? error.message : String(error),
+        excludedLocations: PURGE_EXTERNAL_EXCLUSIONS,
       };
     }
     if (purgeReports.some((report) => report.residualMatches > 0)) {
@@ -2030,28 +2064,51 @@ export class MemoryCore {
         ok: false, requestId, itemId: request.itemId, status: request.status,
         reasonCode: 'PURGE_INCOMPLETE',
         reasonSummary: 'A purge layer reported residual matches; the request remains pending.',
+        excludedLocations: PURGE_EXTERNAL_EXCLUSIONS,
       };
     }
     let postPurgeResidual: number;
     let archiveResidual: number;
+    let managedResidual: number;
     try {
       postPurgeResidual = await createCoreStorageRegistry(this.store).countResidualHashes([started.saltedContentHash]);
       archiveResidual = this.archive === undefined
         ? 0
         : this.archive.countResiduals(started.purgeIds, [started.saltedContentHash], salt);
+      managedResidual = this.managedArtifacts === undefined
+        ? 0
+        : await this.managedArtifacts.countResidualTargets(started.purgeIds, [started.saltedContentHash], salt);
     } catch (error) {
       return {
         ok: false, requestId, itemId: request.itemId, status: request.status,
         reasonCode: 'PURGE_INCOMPLETE',
         reasonSummary: error instanceof Error ? error.message : String(error),
+        excludedLocations: PURGE_EXTERNAL_EXCLUSIONS,
       };
     }
-    if (postPurgeResidual > 0 || archiveResidual > 0) {
+    if (postPurgeResidual > 0 || archiveResidual > 0 || managedResidual > 0) {
       return {
         ok: false, requestId, itemId: request.itemId, status: request.status,
         reasonCode: 'PURGE_INCOMPLETE',
         reasonSummary: 'Post-purge coverage verification found residual content; the request remains pending.',
+        excludedLocations: PURGE_EXTERNAL_EXCLUSIONS,
       };
+    }
+
+    let postPurgeBackup: import('./types/forget-request.js').PostPurgeBackupReceipt | undefined;
+    if (this.managedArtifacts !== undefined) {
+      try {
+        postPurgeBackup = await this.managedArtifacts.createPostPurgeBackup(
+          this.store.read(), now, requestId, started.purgeIds, [started.saltedContentHash],
+        );
+      } catch (error) {
+        return {
+          ok: false, requestId, itemId: request.itemId, status: request.status,
+          reasonCode: 'PURGE_INCOMPLETE',
+          reasonSummary: error instanceof Error ? error.message : String(error),
+          excludedLocations: PURGE_EXTERNAL_EXCLUSIONS,
+        };
+      }
     }
     let tombstone: TombstoneRecord | undefined;
     try {
@@ -2073,6 +2130,8 @@ export class MemoryCore {
           confirmedAtUtc: now,
           tombstoneId: built.tombstoneId,
           purgeReports,
+          excludedLocations: PURGE_EXTERNAL_EXCLUSIONS,
+          ...(postPurgeBackup !== undefined ? { postPurgeBackup } : {}),
         };
         for (const key of Object.keys(draft.meta)) {
           if (key.endsWith(':' + request.itemId)) delete draft.meta[key];
@@ -2090,6 +2149,9 @@ export class MemoryCore {
           return {
             ok: true, requestId, itemId: request.itemId, status: 'confirmed',
             tombstoneId: committed.tombstoneId, purgeReports: confirmed.purgeReports ?? purgeReports,
+            excludedLocations: confirmed.excludedLocations ?? PURGE_EXTERNAL_EXCLUSIONS,
+            ...(confirmed.postPurgeBackup !== undefined ? { postPurgeBackup: confirmed.postPurgeBackup }
+              : postPurgeBackup !== undefined ? { postPurgeBackup } : {}),
           };
         }
       }
@@ -2097,6 +2159,7 @@ export class MemoryCore {
         ok: false, requestId, itemId: request.itemId, status: request.status,
         reasonCode: 'PURGE_INCOMPLETE',
         reasonSummary: error instanceof Error ? error.message : String(error),
+        excludedLocations: PURGE_EXTERNAL_EXCLUSIONS,
       };
     }
     if (tombstone === undefined) {
@@ -2105,6 +2168,8 @@ export class MemoryCore {
     return {
       ok: true, requestId, itemId: request.itemId, status: 'confirmed',
       tombstoneId: tombstone.tombstoneId, purgeReports,
+      excludedLocations: PURGE_EXTERNAL_EXCLUSIONS,
+      ...(postPurgeBackup !== undefined ? { postPurgeBackup } : {}),
     };
   }
 
@@ -2519,6 +2584,14 @@ export class MemoryCore {
       if (onLayerReport !== undefined) await onLayerReport(archiveReport);
       if (residualMatches > 0) throw new PurgeResidualError(reports);
     }
+    if (this.managedArtifacts !== undefined) {
+      const artifactReports = await this.managedArtifacts.purgeByIds([...expandedIds], saltedHashes, before.salt);
+      for (const report of artifactReports) {
+        reports.push(report);
+        if (onLayerReport !== undefined) await onLayerReport(report);
+      }
+      if (artifactReports.some((report) => report.residualMatches > 0)) throw new PurgeResidualError(reports);
+    }
     const residualAfter = await registry.countResidualHashes(saltedHashes);
     if (residualAfter > 0) throw new PurgeResidualError(reports);
     return reports;
@@ -2534,10 +2607,16 @@ export async function openMemoryCore(
   filePath: string,
   options: OpenMemoryCoreOptions = {},
 ): Promise<MemoryCore> {
-  const { layout, salt, ...rest } = options;
+  const { layout, salt, storageLayout, ...rest } = options;
+  if (layout !== undefined && storageLayout !== undefined && !storageLayoutsEqual(layout, storageLayout)) {
+    throw new Error('openMemoryCore received conflicting layout and storageLayout options.');
+  }
+  const effectiveLayout = layout ?? storageLayout;
   const store = await JsonFileStore.open(filePath, {
-    ...(layout !== undefined ? { layout } : {}),
+    ...(effectiveLayout !== undefined ? { layout: effectiveLayout } : {}),
     ...(salt !== undefined ? { salt } : {}),
   });
-  return new MemoryCore({ ...rest, store });
+  const managedArtifactScope = options.managedArtifactScope
+    ?? resolveManagedArtifactScope(filePath, process.env, store.storageLayout);
+  return new MemoryCore({ ...rest, managedArtifactScope, store });
 }

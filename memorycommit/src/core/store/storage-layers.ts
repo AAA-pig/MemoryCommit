@@ -32,6 +32,7 @@ function residualCount(state: CoreState, hashes: readonly string[]): number {
   }
   for (const session of Object.values(state.conversationSessions)) {
     if (session.summary !== undefined && wanted.has(computeSaltedContentHash(session.summary.content, state.salt))) count += 1;
+    if (session.lastUserText !== undefined && wanted.has(computeSaltedContentHash(session.lastUserText, state.salt))) count += 1;
   }
   return count;
 }
@@ -47,6 +48,11 @@ class PrimaryStateLayer implements StorageLayer {
       const idSet = new Set(ids);
       const hashSet = new Set(hashes);
       let purged = 0;
+      const purgedSourceSessionIds = new Set<string>();
+
+      for (const key of Object.keys(draft.meta)) {
+        if ([...idSet].some((id) => key.endsWith(':' + id))) delete draft.meta[key];
+      }
 
       for (const [id, item] of Object.entries(draft.items)) {
         const matches =
@@ -63,11 +69,16 @@ class PrimaryStateLayer implements StorageLayer {
         if (matches) {
           delete draft.sources[id];
           delete draft.sourceStates[id];
+          purgedSourceSessionIds.add(source.sessionId);
           purged += 1;
         }
       }
       for (const [id, view] of Object.entries(draft.legacySummaryViews)) {
-        if (idSet.has(view.legacyId) || hashSet.has(computeSaltedContentHash(view.content, draft.salt))) {
+        if (
+          idSet.has(view.legacyId)
+          || (view.sourceId !== undefined && (idSet.has(view.sourceId) || draft.sources[view.sourceId] === undefined))
+          || hashSet.has(computeSaltedContentHash(view.content, draft.salt))
+        ) {
           delete draft.legacySummaryViews[id];
           purged += 1;
         }
@@ -86,9 +97,31 @@ class PrimaryStateLayer implements StorageLayer {
         if (dangling) { delete draft.relationships[rid]; purged += 1; }
       }
       for (const [sessionId, session] of Object.entries(draft.conversationSessions)) {
-        if (session.summary !== undefined && hashSet.has(computeSaltedContentHash(session.summary.content, draft.salt))) {
+        const messageLinked =
+          (session.lastUserSourceId !== undefined && idSet.has(session.lastUserSourceId))
+          || purgedSourceSessionIds.has(session.sessionId)
+          || purgedSourceSessionIds.has(sessionId);
+        if (
+          messageLinked
+          || (session.summary !== undefined && hashSet.has(computeSaltedContentHash(session.summary.content, draft.salt)))
+          || (session.lastUserText !== undefined && hashSet.has(computeSaltedContentHash(session.lastUserText, draft.salt)))
+        ) {
           delete draft.conversationSessions[sessionId];
           purged += 1;
+          continue;
+        }
+        const guard = session.pendingEgressGuard;
+        if (guard !== undefined && guard.withheldItemIds.some((itemId) => idSet.has(itemId))) {
+          const withheldItemIds = guard.withheldItemIds.filter((itemId) => !idSet.has(itemId));
+          if (withheldItemIds.length === 0) {
+            const { pendingEgressGuard: _removedGuard, ...withoutGuard } = session;
+            draft.conversationSessions[sessionId] = withoutGuard;
+          } else {
+            draft.conversationSessions[sessionId] = {
+              ...session,
+              pendingEgressGuard: { ...guard, withheldItemIds },
+            };
+          }
         }
       }
       // Derived maintenance state must not keep ids/clue terms after purge.

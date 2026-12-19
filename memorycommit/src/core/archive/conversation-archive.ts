@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlink
 import path from 'node:path';
 import type { MemorySource } from '../types/source-item.js';
 import type { StorageLayoutConfig } from '../types/storage-layout.js';
-import { assertWritableStoragePath, resolveStorageLayout } from '../storage/layout-resolver.js';
+import { assertWritableStoragePath, freezeStorageLayout, resolveStorageLayout } from '../storage/layout-resolver.js';
 import { computeSaltedContentHash } from '../ledger/fingerprint.js';
 
 export interface ConversationArchiveRecord extends MemorySource {
@@ -30,12 +30,17 @@ export class ConversationArchive {
   private readonly layout: StorageLayoutConfig;
 
   constructor(readonly filePath?: string, layout?: StorageLayoutConfig) {
-    this.layout = layout ?? resolveStorageLayout();
+    this.layout = freezeStorageLayout(layout ?? resolveStorageLayout());
     if (filePath !== undefined) {
       // This archive is append-only except purge, never a legacy-archive write target.
       assertWritableStoragePath(filePath, this.layout);
       this.load();
     }
+  }
+
+  /** Read-only boundary captured when the archive was constructed or opened. */
+  get storageLayout(): StorageLayoutConfig {
+    return this.layout;
   }
 
   private assertWritablePath(): void {
@@ -129,7 +134,7 @@ export class ConversationArchive {
           kept.map((record) => JSON.stringify(record)).join('\n') + (kept.length > 0 ? '\n' : ''),
         );
       } catch (error) {
-        try { unlinkSync(tmp); } catch { /* temp absent or cleanup refused; keep the original failure */ }
+        try { this.assertWritablePath(); unlinkSync(tmp); } catch { /* temp absent or cleanup refused; keep the original failure */ }
         throw error;
       }
     }
@@ -145,6 +150,7 @@ export class ConversationArchive {
    */
   protected persistArchiveReplacement(tempPath: string, contents: string): void {
     if (this.filePath === undefined) throw new Error('Conversation archive has no file path.');
+    this.assertWritablePath();
     writeFileSync(tempPath, contents, 'utf8');
     renameSync(tempPath, this.filePath);
   }

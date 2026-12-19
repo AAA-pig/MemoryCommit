@@ -22,12 +22,12 @@ memorycommit/dist/bridge/cli.js → BridgeDispatcher → ConversationRuntime →
 cd memorycommit
 npm install
 npm run build
-npm test                       # 252 passed
+npm test                       # 282 passed
 cd ..
-.\.venv\Scripts\python.exe -m pytest -q       # 77 passed
+.\.venv\Scripts\python.exe -m pytest -q       # 79 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.84%、TS 源 91.73%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.58%、TS 源 91.93%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
 阶段汇总（A–F3 + 增量 1–3）：`memorycommit/docs/v1-core-release-summary.md`。
@@ -36,6 +36,7 @@ Increment 2 Scoped EvolutionRequest 协议（request → approve → execute）�
 Increment 3 本地优先部署接口：`memorycommit/docs/local-deployment-interface.md`。
 离线校准合同（advisory-only）：`memorycommit/docs/offline-calibration-contract.md`。
 P0-A 可恢复验证清除：`memorycommit/docs/purge-recovery.md`。
+P0-B 全 Purge 范围盘点与闭合：`memorycommit/docs/purge-scope.md`。
 
 ## 质量门禁
 
@@ -136,7 +137,7 @@ owner 名单也可写在 `DATA_DIR/owners.json`（字符串列表或 `{"owners":
   本地模型缺失只让候选回复检查 degraded（deterministic 规则照跑，不因此关闭注入）；fail-closed 只用于受限 audience 且有 withheld items 的候选检查。
   部署接口：`memorycommit/docs/local-model-deploy.md`、`config/local-model.env.example`、`npm run local-model:check`；`health.leakCheckerConfigured` 区分“未配置”和“已配置但不健康”。
 - 所有记忆逻辑都在 TS Core；Python 只做 AstrBot 必需 I/O。没有旧引擎代码。
-- 两阶段遗忘与真实 Purge：`memory_request_forget` → `/记忆 待清除` → owner `/记忆 确认清除`。仅当所有已注册存储层与 conversation archive 的残差为 0 后才写最小 tombstone 并确认成功，否则 `PURGE_INCOMPLETE`、请求仍 pending、目标继续 suppressed。旧 `/记忆 删除 <原文>` 只创建清除请求，不能直接写墓碑。D0 只允许经服务端 allowlist + endpoint 元数据验证的 trusted_local；AstrBot 当前为 remote，默认 D0 不注入。详见 `memorycommit/docs/v1-core-release-summary.md` 与 `memorycommit/docs/verification.md`。
+- 两阶段遗忘与真实 Purge：`memory_request_forget` → `/记忆 待清除` → owner `/记忆 确认清除`。仅当所有已注册存储层、conversation archive，以及新系统管理的 backup/exports/evaluation/logs/state 临时与侧车文件的残差为 0，并在确认前生成并经 checksum 校验的 post-purge backup 后，才写最小 tombstone 并确认成功；否则 `PURGE_INCOMPLETE`、请求仍 pending、目标继续 suppressed。receipt 含 `excludedLocations`（legacy、AstrBot history、manual external、other external）与 `postPurgeBackup`，不会声称删除 legacy。旧 `/记忆 删除 <原文>` 只创建清除请求，不能直接写墓碑。D0 只允许经服务端 allowlist + endpoint 元数据验证的 trusted_local；AstrBot 当前为 remote，默认 D0 不注入。详见 `memorycommit/docs/v1-core-release-summary.md` 与 `memorycommit/docs/verification.md`。
 - 旧档案 `D:\jingjingMemory\legacy-archive` 只读。2026-12-18 架构轮把 Legacy History 与 Active Memory 隔离：
   bridge 的旧档查询改走只读 `LegacyHistoryReader`（不分类、不写回）；默认 Active 检索、Dreaming、
   新 evidence 与关系目标都排除 migrationRunId/legacy_import；MemoryCore.search 不再使用 legacyClueGraph。

@@ -18,7 +18,7 @@ import type { ConfirmationQueueEntry, ConfirmationQuotaUsage } from '../confirm-
 import type { MigrationAuditReport } from '../../migrate/audit-report.js';
 import type { LegacySummaryView } from '../../migrate/importer.js';
 import { generateFingerprintSalt } from '../ledger/fingerprint.js';
-import { assertActiveStoragePath, assertWritableStoragePath } from '../storage/layout-resolver.js';
+import { assertActiveStoragePath, assertWritableStoragePath, freezeStorageLayout, resolveStorageLayout } from '../storage/layout-resolver.js';
 import type { StorageLayoutConfig } from '../types/storage-layout.js';
 import type { MemoryRelationship } from '../types/relationship.js';
 import type { ConversationSessionState } from '../types/conversation.js';
@@ -249,19 +249,37 @@ export class JsonFileStore implements TransactionalStore {
   private lastMtimeMs = -1;
   private lastSize = -1;
   private graphDigest: string | undefined;
+  private readonly layout: StorageLayoutConfig;
 
   private constructor(
     private readonly filePath: string,
     state: CoreState,
     graphDigest: string | undefined,
     private readonly beforeRename?: () => void | Promise<void>,
+    layout: StorageLayoutConfig = resolveStorageLayout(),
+    private readonly requireActive: boolean = false,
   ) {
     this.state = state;
     this.graphDigest = graphDigest;
+    this.layout = freezeStorageLayout(layout);
   }
 
   private graphFilePath(digest: string): string {
     return `${this.filePath}.clue-${digest}.json`;
+  }
+
+  get stateFilePath(): string {
+    return this.filePath;
+  }
+
+  /** Read-only authoritative layout captured when this Store was opened. */
+  get storageLayout(): StorageLayoutConfig {
+    return this.layout;
+  }
+
+  private assertWritablePath(): void {
+    assertWritableStoragePath(this.filePath, this.layout);
+    if (this.requireActive) assertActiveStoragePath(this.filePath, this.layout);
   }
 
   private async readColdGraph(digest: string): Promise<LegacyClueGraph> {
@@ -304,24 +322,26 @@ export class JsonFileStore implements TransactionalStore {
 
   static async open(filePath: string, options: OpenJsonFileStoreOptions = {}): Promise<JsonFileStore> {
     // Always block writes into a legacy archive, even when callers omit layout options.
-    assertWritableStoragePath(filePath, options.layout);
-    if (options.layout) assertActiveStoragePath(filePath, options.layout);
+    const trustedLayout = options.layout ?? resolveStorageLayout();
+    const requireActive = options.layout !== undefined;
+    assertWritableStoragePath(filePath, trustedLayout);
+    if (requireActive) assertActiveStoragePath(filePath, trustedLayout);
     let raw: string;
     try {
       raw = await readFile(filePath, 'utf8');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       const fresh = createEmptyCoreState(options.salt);
-      const store = new JsonFileStore(filePath, fresh, undefined, options.beforeRename);
+      const store = new JsonFileStore(filePath, fresh, undefined, options.beforeRename, trustedLayout, requireActive);
       await store.writeState(fresh, undefined);
       const info = await stat(filePath);
       store.lastMtimeMs = info.mtimeMs;
       store.lastSize = info.size;
       return store;
     }
-    const dummy = new JsonFileStore(filePath, createEmptyCoreState(options.salt), undefined, options.beforeRename);
+    const dummy = new JsonFileStore(filePath, createEmptyCoreState(options.salt), undefined, options.beforeRename, trustedLayout, requireActive);
     const loaded = await dummy.hydrateDocument(raw);
-    const store = new JsonFileStore(filePath, loaded.state, loaded.digest, options.beforeRename);
+    const store = new JsonFileStore(filePath, loaded.state, loaded.digest, options.beforeRename, trustedLayout, requireActive);
     const info = await stat(filePath);
     store.lastMtimeMs = info.mtimeMs;
     store.lastSize = info.size;
@@ -346,8 +366,12 @@ export class JsonFileStore implements TransactionalStore {
 
   transact<T>(work: (draft: CoreState) => T | Promise<T>): Promise<T> {
     const task = this.queue.then(async () => {
+      // Validate before creating the lock file too: after a parent-path alias is
+      // redirected, even a lock write would land inside the legacy archive.
+      this.assertWritablePath();
       const release = await acquireFileLock(`${this.filePath}.lock`);
       try {
+        this.assertWritablePath();
         // Reload inside the lock only when another process replaced the file.
         const info = await stat(this.filePath);
         if (info.mtimeMs !== this.lastMtimeMs || info.size !== this.lastSize) {
@@ -395,11 +419,13 @@ export class JsonFileStore implements TransactionalStore {
     const text = JSON.stringify(graph);
     const digest = sha256Text(text);
     const target = this.graphFilePath(digest);
+    this.assertWritablePath();
     try { await stat(target); } catch { await this.writeFileDurable(target, text); }
     return digest;
   }
 
   private async writeFileDurable(target: string, text: string): Promise<void> {
+    assertWritableStoragePath(target, this.layout);
     await mkdir(path.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
     await writeFile(tmp, text, 'utf8');
@@ -426,6 +452,7 @@ export class JsonFileStore implements TransactionalStore {
   }
 
   private async writeState(state: CoreState, digest: string | undefined): Promise<void> {
+    this.assertWritablePath();
     const { legacyClueGraph: _graph, ...hot } = state;
     const doc: StateDocument = digest === undefined ? hot : { ...hot, legacyClueGraphRef: digest };
     const text = `${JSON.stringify(doc, null, 2)}\n`;

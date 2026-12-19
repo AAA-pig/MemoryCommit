@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FIXED_NOW, addSource, commitOnSnapshot, makeCore, seedTwoDayFact, spanOf } from '../helpers.js';
-import { JsonFileStore, MemoryCore } from '../../index.js';
+import { openMemoryCore } from '../../index.js';
 
 test('Task F2 follow-up: explicit plan waits for due, enforces cooldown/rate cap/expiry, and never invents plans', async () => {
   let now = '2026-12-20T09:00:00.000Z';
@@ -87,8 +87,7 @@ test('Task F2 cross-restart: archive cursor, revision lineage and follow-up stat
   try {
     const file = join(dir, 'state.json');
     let now = FIXED_NOW;
-    const store = await JsonFileStore.open(file);
-    const core = new MemoryCore({ store, nowUtc: () => now });
+    const core = await openMemoryCore(file, { nowUtc: () => now });
     const seeded = await seedTwoDayFact(core);
     assert.equal(seeded.receipt.accepted, true);
     const oldId = seeded.receipt.itemId as string;
@@ -96,7 +95,7 @@ test('Task F2 cross-restart: archive cursor, revision lineage and follow-up stat
     const plan = await core.createFollowUpPlan({ sessionId: 'owner:FriendMessage:1', content: 'after restart plan', dueAtUtc: '2026-12-20T09:00:00Z', expiresAtUtc: '2026-12-20T10:00:00Z' });
     assert.equal(plan.ok, true);
     await core.setFollowUpEnabled(false);
-    const reopened = new MemoryCore({ store: await JsonFileStore.open(file), nowUtc: () => now });
+    const reopened = await openMemoryCore(file, { nowUtc: () => now });
     assert.equal(reopened.getArchiveCursor('dreaming-archive'), '17');
     assert.equal(reopened.isFollowUpEnabled(), false);
     assert.equal(reopened.listFollowUpPlans('owner:FriendMessage:1').length, 1);
@@ -108,7 +107,7 @@ test('Task F2 cross-restart: archive cursor, revision lineage and follow-up stat
     const receipt = await commitOnSnapshot(reopened, snap, [spanOf(first), spanOf(second)], { operation: 'supersede', targetItemId: oldId, expectedRevision: 1, content: 'user prefers pears', topicSlot: 'preference.food' });
     assert.equal(receipt.accepted, true, JSON.stringify(receipt));
     const newId = receipt.itemId as string;
-    const again = new MemoryCore({ store: await JsonFileStore.open(file), nowUtc: () => now });
+    const again = await openMemoryCore(file, { nowUtc: () => now });
     assert.equal(again.getArchiveCursor('dreaming-archive'), '17');
     assert.equal(again.readState().items[oldId]?.status, 'superseded');
     assert.equal(again.readState().items[oldId]?.supersededBy, newId);

@@ -323,3 +323,29 @@ def test_group_nonowner_sources_are_not_recorded_unless_opted_in(tmp_path, monke
         assert bridge.health()["archiveRecordCount"] == 1
         asyncio.run(ti.handle_response_safe(plugin, ev2, SimpleNamespace(completion_text="group reply opted")))
         assert bridge.health()["archiveRecordCount"] == 2
+
+
+@requires_node
+def test_cli_store_layout_controls_purge_scope_and_post_purge_backup(tmp_path, monkeypatch):
+    monkeypatch.setenv("JJ_STORAGE_ROOT", str(tmp_path))
+    bridge = TsCoreBridge(timeout=30.0)
+    try:
+        plugin = _plugin(bridge)
+        event = Event("I prefer blueberries.", "layout-matrix-1")
+        asyncio.run(_observe(plugin, event))
+        assert "已提交提案" in asyncio.run(ti.run_memory_propose(
+            plugin, event, "User prefers blueberries", "fact", "food", quote="I prefer blueberries."
+        ))
+        item = bridge.list_items()[0]
+        asyncio.run(ti.run_memory_request_forget(plugin, event, item["id"], "layout matrix"))
+        request_id = bridge.list_deletion_requests()[0]["requestId"]
+        assert "已确认清除" in asyncio.run(ti.memory_command(plugin, "确认清除 " + request_id, UMO))
+        receipt = bridge.list_deletion_requests()[0]
+        assert receipt["status"] == "confirmed"
+        assert Path(receipt["postPurgeBackup"]["path"]).resolve().parent == (tmp_path / "backup").resolve()
+        assert Path(receipt["postPurgeBackup"]["path"]).is_file()
+        layer_names = [row["layerName"] for row in receipt["purgeReports"]]
+        assert "managed-backups" in layer_names and "conversation-archive" in layer_names
+        assert any(entry["code"] == "sealed_legacy_archive" for entry in receipt["excludedLocations"])
+    finally:
+        bridge.close()

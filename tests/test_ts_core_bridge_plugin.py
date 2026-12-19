@@ -911,3 +911,27 @@ def test_supervision_command_is_owner_gated_json(plugin):
     assert seen and seen[0]["isOwner"] is True and seen[0]["authenticated"] is True
     assert seen[0]["channelType"] == "owner_dm"
     assert asyncio.run(ti.memory_command(plugin, "监督", "x:GroupMessage:g")) == ti.OWNER_DENY_TEXT
+
+
+def test_confirm_receipt_discloses_external_exclusions_and_post_purge_backup(plugin, monkeypatch):
+    def confirm(request_id, actor):
+        plugin.bridge.calls.append(("confirm_forget_request", request_id, actor))
+        return {
+            "ok": True, "requestId": request_id, "status": "confirmed", "tombstoneId": "tomb-9",
+            "purgeReports": [
+                {"layerName": "primary-state", "purgedCount": 1, "residualMatches": 0},
+                {"layerName": "conversation-archive", "purgedCount": 1, "residualMatches": 0},
+            ],
+            "excludedLocations": [
+                {"code": "sealed_legacy_archive", "description": "sealed legacy archive/database was not modified."},
+                {"code": "other_external_copies", "description": "other external copies are outside the Purge boundary."},
+            ],
+            "postPurgeBackup": {"path": "C:/memory/backup/post_purge_delreq_1.jsonl", "sha256": "a" * 64, "checksumVerified": True},
+        }
+    monkeypatch.setattr(plugin.bridge, "confirm_forget_request", confirm)
+    out = _cmd(plugin, "/记忆 确认清除 delreq_1")
+    assert "已确认清除 requestId=delreq_1" in out
+    assert "已核验 2 个存储层" in out
+    assert "已核验层：primary-state, conversation-archive" in out
+    assert "sealed legacy archive/database" in out and "other external copies" in out
+    assert "Post-purge backup" in out and "checksumVerified=True" in out

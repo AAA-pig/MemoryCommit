@@ -7,6 +7,7 @@ export * from './core/storage/layout-resolver.js';
 export * from './core/store/storage-registry.js';
 export * from './core/store/db.js';
 export * from './core/store/storage-layers.js';
+export * from './core/store/managed-artifact-purge.js';
 export * from './core/store/rejection-log.js';
 export * from './core/ledger/fingerprint.js';
 export * from './core/ledger/cas.js';

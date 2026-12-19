@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
 import { DEFAULT_STORAGE_LAYOUT, type StorageLayoutConfig, type StorageRole } from '../types/storage-layout.js';
 
 export type StorageEnv = Record<string, string | undefined>;
@@ -25,6 +26,16 @@ export class StoragePathNotWritableError extends Error {
     this.name = 'StoragePathNotWritableError';
     this.targetPath = targetPath;
     this.role = role;
+  }
+}
+
+export class StoragePathResolutionError extends Error {
+  public readonly targetPath: string;
+
+  constructor(targetPath: string, message: string) {
+    super(`Cannot physically verify storage path ${targetPath}: ${message}`);
+    this.name = 'StoragePathResolutionError';
+    this.targetPath = targetPath;
   }
 }
 
@@ -68,19 +79,99 @@ export function isPathUnder(targetPath: string, baseDir: string): boolean {
   return normTarget === normBase || normTarget.startsWith(`${normBase}\\`);
 }
 
+/**
+ * Resolve an existing path (or the nearest existing ancestor plus the remaining
+ * components) through the filesystem. This is what prevents a parent Junction
+ * or symlink from making a lexical path look writable while writes land in the
+ * sealed legacy archive. Missing paths are validated via their real ancestor;
+ * dangling symlinks and inaccessible components fail closed.
+ */
+export function resolvePhysicalPath(targetPath: string): string {
+  if (!targetPath.trim()) throw new StoragePathResolutionError(targetPath, 'empty path');
+  let candidate = path.resolve(targetPath);
+  const missing: string[] = [];
+  for (let i = 0; i < 512; i += 1) {
+    try {
+      lstatSync(candidate);
+      try {
+        const actual = realpathSync.native(candidate);
+        return path.join(actual, ...missing);
+      } catch (error) {
+        throw new StoragePathResolutionError(targetPath, error instanceof Error ? error.message : String(error));
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        if (error instanceof StoragePathResolutionError) throw error;
+        throw new StoragePathResolutionError(targetPath, error instanceof Error ? error.message : String(error));
+      }
+    }
+    const parent = path.dirname(candidate);
+    if (parent === candidate) throw new StoragePathResolutionError(targetPath, 'no existing ancestor');
+    missing.unshift(path.basename(candidate));
+    candidate = parent;
+  }
+  throw new StoragePathResolutionError(targetPath, 'too many missing path components');
+}
+
+function canonicalComparePath(p: string): string {
+  const resolved = path.resolve(p).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPhysicalPathUnder(targetPath: string, baseDir: string): boolean {
+  const relative = path.relative(canonicalComparePath(baseDir), canonicalComparePath(targetPath));
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+export function storageLayoutsEqual(a: StorageLayoutConfig, b: StorageLayoutConfig): boolean {
+  if (a.readOnlyLegacyArchive !== b.readOnlyLegacyArchive) return false;
+  if (canonicalComparePath(a.rootDir) !== canonicalComparePath(b.rootDir)) return false;
+  if (canonicalComparePath(a.activeDir) !== canonicalComparePath(b.activeDir)) return false;
+  if (canonicalComparePath(a.legacyArchiveRoot) !== canonicalComparePath(b.legacyArchiveRoot)) return false;
+  const keys = Object.keys(DEFAULT_STORAGE_LAYOUT.legacyArchivePaths) as Array<keyof StorageLayoutConfig['legacyArchivePaths']>;
+  return keys.every((key) => canonicalComparePath(a.legacyArchivePaths[key]) === canonicalComparePath(b.legacyArchivePaths[key]));
+}
+
+/** Freeze a resolved layout so a persistent Store's authority cannot be mutated by callers. */
+export function freezeStorageLayout(layout: StorageLayoutConfig): StorageLayoutConfig {
+  return Object.freeze({
+    ...layout,
+    legacyArchivePaths: Object.freeze({ ...layout.legacyArchivePaths }),
+  }) as StorageLayoutConfig;
+}
+
+function hasSealedLegacySegment(actualPath: string): boolean {
+  return canonicalComparePath(actualPath)
+    .split(/[\\/]+/)
+    .some((segment) => segment === 'legacy-archive');
+}
+
 export function classifyStorageRole(
   targetPath: string,
   layout: StorageLayoutConfig = resolveStorageLayout(),
 ): StorageRole | 'unknown' {
-  if (isPathUnder(targetPath, layout.activeDir)) {
+  const actual = resolvePhysicalPath(targetPath);
+  if (hasSealedLegacySegment(actual)) {
+    // Defense in depth for a root-wide alias: the configured legacy root itself
+    // is derived through that alias, so the canonical destination carries the
+    // sealed directory name while the configured root is the aliased legacy
+    // root. Ordinary unrelated directories with a similar name are unaffected.
+    const actualRoot = resolvePhysicalPath(layout.rootDir);
+    if (hasSealedLegacySegment(actualRoot)) return 'legacy-archive';
+  }
+  // Legacy takes precedence: a configured activeDir might itself be an alias
+  // that resolves inside the sealed archive.
+  const legacyRoots = [
+    ...Object.values(DEFAULT_STORAGE_LAYOUT.legacyArchivePaths),
+    DEFAULT_STORAGE_LAYOUT.legacyArchiveRoot,
+    layout.legacyArchiveRoot,
+    ...Object.values(layout.legacyArchivePaths),
+  ];
+  if (legacyRoots.some((root) => isPhysicalPathUnder(actual, resolvePhysicalPath(root)))) {
+    return 'legacy-archive';
+  }
+  if (isPhysicalPathUnder(actual, resolvePhysicalPath(layout.activeDir))) {
     return 'active';
-  }
-  if (isPathUnder(targetPath, layout.legacyArchiveRoot)) {
-    return 'legacy-archive';
-  }
-  const allLegacyPaths = Object.values(layout.legacyArchivePaths);
-  if (allLegacyPaths.some((p) => isPathUnder(targetPath, p))) {
-    return 'legacy-archive';
   }
   return 'unknown';
 }
