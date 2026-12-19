@@ -30,6 +30,7 @@ export type ItemStatus =
   | 'quarantined'
   | 'pending_confirm'
   | 'suppressed'
+  | 'superseded'
   | 'archived'
   | 'purged';
 
@@ -85,7 +86,10 @@ export type ReasonCode =
   | 'DELETION_REQUEST_NOT_FOUND'
   | 'DELETION_REQUEST_NOT_PENDING'
   | 'PURGE_INCOMPLETE'
-  | 'USER_CONFIRMATION_UNBOUND';
+  | 'USER_CONFIRMATION_UNBOUND'
+  | 'UPDATE_TARGET_NOT_FOUND'
+  | 'UPDATE_TARGET_NOT_ACTIVE'
+  | 'UPDATE_TARGET_MISMATCH';
 
 export const HIGH_IMPACT_DOMAINS: ReadonlySet<HighImpactDomain> = new Set<HighImpactDomain>([
   'credentials',
@@ -116,6 +120,7 @@ export const ITEM_STATUSES: readonly ItemStatus[] = [
   'quarantined',
   'pending_confirm',
   'suppressed',
+  'superseded',
   'archived',
   'purged',
 ];

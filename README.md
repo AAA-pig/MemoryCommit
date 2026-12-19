@@ -22,12 +22,12 @@ memorycommit/dist/bridge/cli.js → BridgeDispatcher → ConversationRuntime →
 cd memorycommit
 npm install
 npm run build
-npm test                       # 221 passed
+npm test                       # 225 passed
 cd ..
-.\.venv\Scripts\python.exe -m pytest -q       # 62 passed
+.\.venv\Scripts\python.exe -m pytest -q       # 63 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 95.00%、TS 源 92.14%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 95.00%、TS 源 92.25%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 第一轮目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
 第二轮优化（归档、检索、只读评测）：`memorycommit/docs/architecture-optimization-round2.md`。
@@ -36,6 +36,7 @@ Task B 真实 Purge：`memorycommit/docs/task-b-verified-purge.md`。
 Task C 桥接契约与门禁基线：`memorycommit/docs/task-c-bridge-contract-lock.md`。
 Task D 桥接恢复与备份重放演练：`memorycommit/docs/task-d-bridge-recovery-drill.md`。
 Task E Dreaming 增量 Archive 与确定性模型路由：`memorycommit/docs/task-e-dreaming-archive-routing.md`。
+Task F1 双时间、Proposal 修订链与检索评测负例：`memorycommit/docs/task-f1-dual-time-lifecycle-eval.md`。
 
 ## 质量门禁
 

@@ -68,8 +68,22 @@ export function validateProposalSchema(rawInput: unknown): SchemaValidationResul
   if (!isItemKind(rawInput.candidateKind)) {
     return fail('SCHEMA_INVALID', 'Proposal candidateKind is not a known ItemKind.');
   }
-  if (rawInput.operation !== undefined && rawInput.operation !== 'create') {
-    return fail('SCHEMA_INVALID', 'Proposal operation must be "create" in this round.');
+  const operation = rawInput.operation === undefined ? 'create' : rawInput.operation;
+  if (operation !== 'create' && operation !== 'update' && operation !== 'supersede') {
+    return fail('SCHEMA_INVALID', 'Proposal operation must be create, update or supersede.');
+  }
+  if (operation === 'create') {
+    if (rawInput.targetItemId !== undefined || rawInput.expectedRevision !== undefined) {
+      return fail('SCHEMA_INVALID', 'Create proposals cannot carry targetItemId or expectedRevision.');
+    }
+  } else {
+    if (typeof rawInput.targetItemId !== 'string' || rawInput.targetItemId.trim() === '') {
+      return fail('SCHEMA_INVALID', 'Update/supersede proposals require a non-empty targetItemId.');
+    }
+    if (rawInput.expectedRevision !== undefined
+      && (!Number.isInteger(rawInput.expectedRevision) || (rawInput.expectedRevision as number) < 1)) {
+      return fail('SCHEMA_INVALID', 'expectedRevision must be a positive integer when present.');
+    }
   }
   for (const field of ['validFromUtc', 'validToUtc'] as const) {
     const value = rawInput[field];
@@ -78,12 +92,16 @@ export function validateProposalSchema(rawInput: unknown): SchemaValidationResul
     }
   }
   if (typeof rawInput.validFromUtc === 'string' && typeof rawInput.validToUtc === 'string'
-    && rawInput.validToUtc <= rawInput.validFromUtc) {
+    && Date.parse(rawInput.validToUtc) <= Date.parse(rawInput.validFromUtc)) {
     return fail('INVALID_TIME_RANGE', 'Proposal validToUtc must be later than validFromUtc.');
   }
   if (rawInput.timeQuality !== undefined
     && (typeof rawInput.timeQuality !== 'string' || !TIME_QUALITIES.includes(rawInput.timeQuality))) {
     return fail('SCHEMA_INVALID', 'Proposal timeQuality must be exact, approximate or unknown.');
+  }
+  if (rawInput.timeQuality === 'unknown'
+    && (typeof rawInput.validFromUtc === 'string' || typeof rawInput.validToUtc === 'string')) {
+    return fail('INVALID_TIME_RANGE', 'timeQuality=unknown cannot carry a known valid-time boundary.');
   }
 
   if (!Array.isArray(rawInput.evidenceSpans) || rawInput.evidenceSpans.length === 0) {

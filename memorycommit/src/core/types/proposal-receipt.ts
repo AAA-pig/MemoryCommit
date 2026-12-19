@@ -6,7 +6,7 @@ export type ActorType = 'model' | 'dreaming' | 'adapter_helper';
 import type { RelationshipType } from './relationship.js';
 
 export type RelationType = RelationshipType;
-export type ProposalOperation = 'create';
+export type ProposalOperation = 'create' | 'update' | 'supersede';
 
 export interface ProposedRelation {
   readonly targetItemId: string;
@@ -14,8 +14,12 @@ export interface ProposedRelation {
 }
 
 export interface MemoryProposal {
-  /** Explicit operation. This round admits create only; other operations stay future work. */
+  /** Explicit operation. All life-cycle operations pass the same validation and commit gate. */
   readonly operation?: ProposalOperation;
+  /** Existing item replaced by an update or supersede. */
+  readonly targetItemId?: string;
+  /** Optional explicit CAS guard; when set it must equal the target's current revision. */
+  readonly expectedRevision?: number;
   readonly runId: string;
   readonly actorId: string;
   readonly actorType: ActorType;
@@ -42,6 +46,8 @@ export interface MemoryProposal {
 
 export const ALLOWED_PROPOSAL_KEYS: ReadonlySet<string> = new Set<string>([
   'operation',
+  'targetItemId',
+  'expectedRevision',
   'runId',
   'actorId',
   'actorType',

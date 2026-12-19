@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import statistics
 import sys
@@ -39,49 +40,100 @@ def last_run_epoch(state_path: str | Path, evaluation_dir: str | Path | None = N
         return None
 
 
+GOLDEN_CASE_TYPES = (
+    'positive', 'ambiguous', 'conflicting_stale', 'subject_scene_separated',
+    'disclosure_gated', 'negative',
+)
+_CASE_TYPE_ALIASES = {
+    'positive': 'positive',
+    'ambiguous': 'ambiguous',
+    'conflicting': 'conflicting_stale',
+    'stale': 'conflicting_stale',
+    'conflict_stale': 'conflicting_stale',
+    'conflicting_stale': 'conflicting_stale',
+    'subject_separated': 'subject_scene_separated',
+    'scene_separated': 'subject_scene_separated',
+    'subject_scene_separated': 'subject_scene_separated',
+    'disclosure_gated': 'disclosure_gated',
+    'expected_empty': 'negative',
+    'negative': 'negative',
+}
+
+
+def _normalize_case_type(raw: dict, expected_empty: bool) -> str:
+    value = str(raw.get('caseType') or raw.get('category') or '').strip().lower().replace('-', '_').replace('/', '_')
+    if value in _CASE_TYPE_ALIASES:
+        return _CASE_TYPE_ALIASES[value]
+    if value:
+        return value[:60]
+    return 'negative' if expected_empty else ('ambiguous' if len(raw.get('expectedItemIds') or raw.get('expectedIds') or []) > 1 else 'positive')
+
+
 def load_golden_cases(evaluation_dir: str | Path) -> list[dict]:
-    path = Path(evaluation_dir) / "golden_cases.jsonl"
+    path = Path(evaluation_dir) / 'golden_cases.jsonl'
     if not path.is_file():
         return []
     cases = []
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for lineno, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
         if not line.strip():
             continue
         try:
             raw = json.loads(line)
         except ValueError:
             continue
-        query = str(raw.get("query") or "").strip()
-        ids = raw.get("expectedItemIds") or raw.get("expectedIds") or []
-        if not query or not isinstance(ids, list) or not ids:
+        if not isinstance(raw, dict):
             continue
+        query = str(raw.get('query') or '').strip()
+        ids = raw.get('expectedItemIds') or raw.get('expectedIds') or []
+        if not isinstance(ids, list):
+            continue
+        expected_empty = raw.get('expectedEmpty') is True
+        if expected_empty and ids:
+            continue
+        if not query or (not expected_empty and not ids):
+            continue
+        forbidden = raw.get('forbiddenItemIds') or raw.get('forbiddenIds') or []
+        if not isinstance(forbidden, list):
+            forbidden = []
         cases.append({
-            "caseId": str(raw.get("caseId") or ("golden:" + str(lineno))),
-            "kind": "golden",
-            "query": query[:300],
-            "expectedIds": [str(x) for x in ids],
-            "note": str(raw.get("note") or "")[:200],
+            'caseId': str(raw.get('caseId') or ('golden:' + str(lineno))),
+            'kind': 'golden',
+            'caseType': _normalize_case_type(raw, expected_empty),
+            'query': query[:300],
+            'expectedIds': [str(x) for x in ids] if not expected_empty else [],
+            'expectedEmpty': expected_empty,
+            'forbiddenItemIds': [str(x) for x in forbidden],
+            'note': str(raw.get('note') or '')[:200],
         })
     return cases
+
+def _summary_counts(rows: list[dict]) -> dict:
+    n = len(rows)
+    passed = sum(1 for r in rows if r.get('passed'))
+    return {
+        'cases': n,
+        'passed': passed,
+        'passRatePct': round(100.0 * passed / n, 2) if n else 0.0,
+    }
 
 
 def _summarize(rows: list[dict]) -> dict:
     n = len(rows)
-    ranks = [r["rank"] for r in rows if r.get("rank")]
-    latencies = [float(r.get("latencyMs") or 0.0) for r in rows]
+    ranks = [r['rank'] for r in rows if r.get('rank')]
+    latencies = [float(r.get('latencyMs') or 0.0) for r in rows]
     def rate(pred):
         return round(100.0 * sum(1 for r in rows if pred(r)) / n, 2) if n else 0.0
     return {
-        "cases": n,
-        "hitsAt10": sum(1 for r in rows if r.get("rank")),
-        "recallAt5Pct": rate(lambda r: bool(r.get("rank")) and r["rank"] <= 5),
-        "recallAt10Pct": rate(lambda r: bool(r.get("rank")) and r["rank"] <= 10),
-        "top1Pct": rate(lambda r: r.get("rank") == 1),
-        "mrr": round(sum(1.0 / v for v in ranks) / n, 4) if n else 0.0,
-        "meanLatencyMs": round(statistics.mean(latencies), 2) if latencies else 0.0,
-        "p95LatencyMs": round(sorted(latencies)[max(0, int(len(latencies) * 0.95) - 1)], 2) if latencies else 0.0,
+        **_summary_counts(rows),
+        'hitsAt10': sum(1 for r in rows if r.get('rank')),
+        'recallAt5Pct': rate(lambda r: bool(r.get('rank')) and r['rank'] <= 5),
+        'recallAt10Pct': rate(lambda r: bool(r.get('rank')) and r['rank'] <= 10),
+        'top1Pct': rate(lambda r: r.get('rank') == 1),
+        'mrr': round(sum(1.0 / v for v in ranks) / n, 4) if n else 0.0,
+        'meanLatencyMs': round(statistics.mean(latencies), 2) if latencies else 0.0,
+        'p95LatencyMs': round(sorted(latencies)[max(0, int(len(latencies) * 0.95) - 1)], 2) if latencies else 0.0,
+        'expectedEmptyCases': sum(1 for r in rows if r.get('expectedEmpty')),
     }
-
 
 def _echo_summary(rows: list[dict]) -> dict:
     base = _summarize(rows)
@@ -97,22 +149,40 @@ def _echo_summary(rows: list[dict]) -> dict:
 
 def _evaluate_case(bridge: TsCoreBridge, case: dict, limit: int) -> dict:
     started = time.perf_counter()
-    data = bridge.request("search", {"query": case["query"], "limit": int(limit), "touch": False})
+    data = bridge.request('search', {'query': case['query'], 'limit': int(limit), 'touch': False})
     latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-    hits = data.get("hits") or []
-    ids = [str((h.get("item") or {}).get("id") or "") for h in hits]
-    expected = set(case["expectedIds"])
-    rank = next((i + 1 for i, item_id in enumerate(ids) if item_id in expected), None)
+    hits = data.get('hits') or []
+    ids = [str((h.get('item') or {}).get('id') or '') for h in hits]
+    top_ids = ids[: int(limit)]
+    expected = set(case['expectedIds'])
+    expected_empty = bool(case.get('expectedEmpty'))
+    forbidden = set(case.get('forbiddenItemIds') or [])
+    rank = None if expected_empty else next((i + 1 for i, item_id in enumerate(ids) if item_id in expected), None)
+    passed = (len(top_ids) == 0) if expected_empty else (rank is not None)
+    if forbidden and any(item_id in forbidden for item_id in top_ids):
+        passed = False
+    # Never persist raw memory text or the (possibly private) user query. Hashes and IDs are safe.
+    query_hash = hashlib.sha256(case['query'].encode('utf-8')).hexdigest()
     return {
-        "caseId": case["caseId"],
-        "kind": case["kind"],
-        "query": case["query"],
-        "expectedIds": list(case["expectedIds"]),
-        "rank": rank,
-        "topKIds": ids[: int(limit)],
-        "latencyMs": latency_ms,
-        "note": case.get("note", ""),
+        'caseId': case['caseId'],
+        'kind': case['kind'],
+        'caseType': case.get('caseType') or ('self' if case['kind'] == 'self' else ('negative' if expected_empty else 'positive')),
+        'querySha256': query_hash,
+        'expectedIds': [] if expected_empty else list(case['expectedIds']),
+        'expectedEmpty': expected_empty,
+        'forbiddenItemIds': list(case.get('forbiddenItemIds') or []),
+        'rank': rank,
+        'topKIds': top_ids,
+        'topKCount': len(top_ids),
+        'passed': passed,
+        'latencyMs': latency_ms,
     }
+
+def _by_case_type(rows: list[dict]) -> dict:
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(str(row.get('caseType') or 'positive'), []).append(row)
+    return {name: _summary_counts(group) for name, group in sorted(groups.items())}
 
 
 def run_retrieval_eval(
@@ -145,7 +215,7 @@ def run_retrieval_eval(
     finally:
         bridge.close()
     report = {
-        "schema": "retrieval-eval/v3",
+        "schema": "retrieval-eval/v4",
         "timestampUtc": eval_now,
         "statePath": str(state_path),
         "stateSha256": before,
@@ -154,6 +224,8 @@ def run_retrieval_eval(
         "limit": int(limit),
         "selfEcho": _echo_summary([r for r in rows if r["kind"] == "self"]),
         "golden": _summarize([r for r in rows if r["kind"] == "golden"]) if golden_cases else None,
+        "negative": _summarize([r for r in rows if r.get("expectedEmpty")]),
+        "byCaseType": _by_case_type(rows),
         "elapsedSec": round(time.perf_counter() - started, 2),
         "cases": rows,
     }

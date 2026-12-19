@@ -130,7 +130,7 @@ export function archiveExpiredHypotheses(
   const archived: string[] = [];
   for (const [id, item] of Object.entries(items)) {
     if (item.kind !== 'hypothesis') continue;
-    if (item.status === 'archived' || item.status === 'purged') continue;
+    if (item.status === 'archived' || item.status === 'purged' || item.status === 'superseded') continue;
     if (item.expiresAtUtc === undefined || item.expiresAtUtc <= nowUtc) {
       items[id] = { ...item, status: 'archived', updatedAtUtc: nowUtc };
       archived.push(id);

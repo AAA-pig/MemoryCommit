@@ -157,6 +157,29 @@ export async function commitProposal(
   }
 
   const evCtx = await deps.getEvidenceContext(proposal.runId);
+  const operation = proposal.operation ?? 'create';
+  if (operation !== 'create') {
+    const targetItemId = proposal.targetItemId as string;
+    if (evCtx.snapshotItemIds !== undefined && !evCtx.snapshotItemIds.has(targetItemId)) {
+      return reject('CAS_SNAPSHOT_MISMATCH', 'Update/supersede target was not part of the proposal input snapshot.', proposal.subject, proposal.topicSlot, proposal.runId, proposal.actorType);
+    }
+    const target = evCtx.getItemForLifecycle?.(targetItemId);
+    if (target === undefined) {
+      return reject('UPDATE_TARGET_NOT_FOUND', 'Update/supersede target does not exist.', proposal.subject, proposal.topicSlot, proposal.runId, proposal.actorType);
+    }
+    if (!['active', 'candidate', 'contested'].includes(target.status) || target.supersededBy !== undefined) {
+      return reject('UPDATE_TARGET_NOT_ACTIVE', 'Update/supersede target is not an active, candidate or contested memory.', proposal.subject, proposal.topicSlot, proposal.runId, proposal.actorType);
+    }
+    if (proposal.expectedRevision !== undefined && (target.revision ?? 1) !== proposal.expectedRevision) {
+      return reject('CAS_SNAPSHOT_MISMATCH', 'Update/supersede target revision changed; retry from a fresh snapshot.', proposal.subject, proposal.topicSlot, proposal.runId, proposal.actorType);
+    }
+    if (target.subject !== proposal.subject) {
+      return reject('UPDATE_TARGET_MISMATCH', 'Update/supersede target belongs to a different subject.', proposal.subject, proposal.topicSlot, proposal.runId, proposal.actorType);
+    }
+    if (operation === 'update' && target.topicSlot !== proposal.topicSlot) {
+      return reject('UPDATE_TARGET_MISMATCH', 'An update must keep the target topicSlot; use supersede to move the cognition.', proposal.subject, proposal.topicSlot, proposal.runId, proposal.actorType);
+    }
+  }
   const evidenceSources = [...new Set(proposal.evidenceSpans.map((s) => s.sourceId))]
     .map((id) => evCtx.sourcesById.get(id))
     .filter((s): s is MemorySource => s !== undefined);

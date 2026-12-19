@@ -114,7 +114,7 @@ import {
 } from '../migrate/importer.js';
 import type { MigrationAuditReport } from '../migrate/audit-report.js';
 import { validateProposalSchema } from './gate-write/schema-guard.js';
-import { aggregateTimeQuality, earliestValidFrom } from './dual-time.js';
+import { resolveDualTime } from './dual-time.js';
 import type { MemoryRelationship, RelationshipTraversalNode, RelationshipType } from './types/relationship.js';
 import type { ConversationArchive } from './archive/conversation-archive.js';
 import { traverseRelationships } from './relationship-graph.js';
@@ -677,6 +677,16 @@ export class MemoryCore {
             getTargetItemKind: (itemId: string) => draft.items[itemId]?.kind,
             getItemExists: (itemId: string) => draft.items[itemId] !== undefined && draft.items[itemId].migrationRunId === undefined,
             snapshotSourceIds: new Set(stored?.sourceIds ?? []),
+            snapshotItemIds: new Set(stored?.itemIds ?? []),
+            getItemForLifecycle: (itemId: string) => {
+              const item = draft.items[itemId];
+              if (item === undefined || item.migrationRunId !== undefined) return undefined;
+              return {
+                status: item.status, subject: item.subject, topicSlot: item.topicSlot,
+                ...(item.revision !== undefined ? { revision: item.revision } : {}),
+                ...(item.supersededBy !== undefined ? { supersededBy: item.supersededBy } : {}),
+              };
+            },
           };
         },
         checkTombstone: async (subject, topicSlot, content, ctx): Promise<TombstoneCheckResult> => {
@@ -726,7 +736,15 @@ export class MemoryCore {
   ): void {
     const parsed = validateProposalSchema(rawProposal);
     if (!parsed.ok || parsed.proposal === undefined) return;
-    for (const rel of parsed.proposal.proposedRelations ?? []) {
+    const proposed = [...(parsed.proposal.proposedRelations ?? [])];
+    if ((parsed.proposal.operation === 'update' || parsed.proposal.operation === 'supersede')
+      && parsed.proposal.targetItemId !== undefined) {
+      proposed.push({
+        targetItemId: parsed.proposal.targetItemId,
+        relationType: parsed.proposal.operation === 'update' ? 'updates' : 'supersedes',
+      });
+    }
+    for (const rel of proposed) {
       const exists = Object.values(draft.relationships).some(
         (stored) => stored.fromItemId === itemId && stored.toItemId === rel.targetItemId && stored.type === rel.relationType,
       );
@@ -776,6 +794,8 @@ export class MemoryCore {
   ): { itemId?: string; queueId?: string } {
     if (!params.proposal) throw new Error('MemoryCore persistItem requires the validated proposal.');
     const proposal = params.proposal;
+    const previous = proposal.operation !== undefined && proposal.operation !== 'create'
+      && proposal.targetItemId !== undefined ? draft.items[proposal.targetItemId] : undefined;
     const itemId = nextStateId(draft, 'item');
     const sources = params.sourceIds
       .map((id) => draft.sources[id])
@@ -783,9 +803,7 @@ export class MemoryCore {
 
     const highImpactDomain =
       params.highImpactDomain ?? detectHighImpactDomains(proposal.content)[0];
-    const validFromUtc = proposal.validFromUtc !== undefined ? proposal.validFromUtc : earliestValidFrom(sources);
-    const validToUtc = proposal.validToUtc !== undefined ? proposal.validToUtc : null;
-    const itemTimeQuality = proposal.timeQuality ?? aggregateTimeQuality(sources);
+    const { validFromUtc, validToUtc, timeQuality: itemTimeQuality } = resolveDualTime(proposal, sources);
     draft.eventSeq += 1;
     const createdSeq = draft.eventSeq;
     const item: MemoryItem = {
@@ -815,8 +833,20 @@ export class MemoryCore {
       lastAccessSeq: createdSeq,
       accessCount: 0,
       workingTier: 0,
+      revision: previous === undefined ? 1 : (previous.revision ?? 1) + 1,
+      ...(previous !== undefined ? { supersedes: previous.id } : {}),
     };
     draft.items[itemId] = item;
+    if (previous !== undefined) {
+      draft.items[previous.id] = {
+        ...previous,
+        status: 'superseded',
+        supersededBy: itemId,
+        supersededAtUtc: now,
+        revisedAtUtc: now,
+        updatedAtUtc: now,
+      };
+    }
 
     if (params.routeToConfirmQueue) {
       const queueId = nextStateId(draft, 'queue');
@@ -870,6 +900,31 @@ export class MemoryCore {
     return this.search(query, Math.max(20, n * 4))
       .filter((hit) => hit.item.status !== 'contested')
       .slice(0, n);
+  }
+
+  /** Read the retained revision lineage (oldest→newest) for an item, including superseded views. */
+  getRevisionHistory(itemId: string): readonly MemoryItem[] {
+    const items = this.store.read().items;
+    const start = items[itemId];
+    if (start === undefined) return [];
+    let oldest: MemoryItem = start;
+    const seen = new Set<string>();
+    while (oldest.supersedes !== undefined) {
+      if (seen.has(oldest.id)) break;
+      seen.add(oldest.id);
+      const previous = items[oldest.supersedes];
+      if (previous === undefined) break;
+      oldest = previous;
+    }
+    const history: MemoryItem[] = [];
+    const walked = new Set<string>();
+    let current: MemoryItem | undefined = oldest;
+    while (current !== undefined && !walked.has(current.id)) {
+      walked.add(current.id);
+      history.push(current);
+      current = current.supersededBy === undefined ? undefined : items[current.supersededBy];
+    }
+    return history;
   }
 
   /** Read persistent relationships; optional filter to one item's incident edges. */

@@ -75,4 +75,11 @@ export interface MemoryItem {
   readonly legacyUnanchored?: boolean;
   readonly unknownOrigin?: boolean;
   readonly migrationRunId?: string;
+  /** Version number within a supersede/update lineage (first version defaults to 1). */
+  readonly revision?: number;
+  /** The prior item this version replaces; the prior item remains as revised history. */
+  readonly supersedes?: string;
+  /** Set on a retained prior view after a later version supersedes it. */
+  readonly supersededBy?: string;
+  readonly supersededAtUtc?: string;
 }

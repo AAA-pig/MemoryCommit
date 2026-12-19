@@ -2,6 +2,14 @@ import type { ReasonCode } from '../types/constitution.js';
 import type { MemoryProposal, ProposedRelation } from '../types/proposal-receipt.js';
 import type { MemorySource } from '../types/source-item.js';
 
+export interface LifecycleItemView {
+  readonly status: string;
+  readonly subject: string;
+  readonly topicSlot: string;
+  readonly revision?: number;
+  readonly supersededBy?: string;
+}
+
 export interface EvidenceGuardContext {
   readonly sourcesById: ReadonlyMap<string, MemorySource>;
   readonly suppressedOrPurgedSourceIds: ReadonlySet<string>;
@@ -9,6 +17,8 @@ export interface EvidenceGuardContext {
   readonly getItemExists?: (itemId: string) => boolean;
   /** When present, evidence must come from the snapshot the proposal is based on. */
   readonly snapshotSourceIds?: ReadonlySet<string>;
+  readonly snapshotItemIds?: ReadonlySet<string>;
+  readonly getItemForLifecycle?: (itemId: string) => LifecycleItemView | undefined;
 }
 
 export interface EvidenceGuardResult {

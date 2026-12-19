@@ -4,6 +4,7 @@ import { isItemSuppressedByRules } from '../ledger/tombstone.js';
 import type { MemoryItem, MemorySource } from '../types/source-item.js';
 import { computeSnapshotDigest, computeSourceStateDigest } from '../ledger/cas.js';
 import type { StoredSnapshot } from '../store/db.js';
+import { isValidityInForce } from '../dual-time.js';
 
 export type DreamingCycle = 'small' | 'large' | 'manual';
 
@@ -43,6 +44,7 @@ export function isItemEligibleForDreaming(item: MemoryItem, nowUtc: string): boo
   // N5 anti-reinforcement lock: a hypothesis never re-enters Dreaming.
   if (item.kind === 'hypothesis') return false;
   if (item.expiresAtUtc !== undefined && item.expiresAtUtc <= nowUtc) return false;
+  if (!isValidityInForce(item, nowUtc)) return false;
   return true;
 }
 
