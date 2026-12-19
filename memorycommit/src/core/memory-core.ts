@@ -84,12 +84,12 @@ import type { EvidenceGuardContext } from './gate-write/evidence-guard.js';
 import {
   checkTombstones,
   isItemSuppressedByRules,
-  makeMinimalDeletionTombstone,
   type TombstoneCheckResult,
 } from './ledger/tombstone.js';
 import type {
   ConfirmDeletionRequestResult,
   DeletionConfirmActor,
+  DeletionPurgePlan,
   DeletionRequestRecord,
 } from './types/forget-request.js';
 import { createCoreStorageRegistry } from './store/storage-layers.js';
@@ -1859,10 +1859,16 @@ export class MemoryCore {
       if (existing !== undefined) return existing;
       const now = this.nowFn();
       const requestId = nextStateId(draft, 'delreq');
+      const saltedContentHash = computeSaltedContentHash(item.content, draft.salt);
+      const purgeIds = [...new Set([
+        itemId,
+        ...item.supportingSourceIds,
+        ...item.evidenceSpans.map((span) => span.sourceId),
+      ])].sort();
       const contentSuppression: SuppressionRecord = {
         suppressionId: nextStateId(draft, 'sup'),
         scope: 'content_hash',
-        saltedContentHash: computeSaltedContentHash(item.content, draft.salt),
+        saltedContentHash,
         originReason: 'user_forget_request',
         createdAtUtc: now,
         active: true,
@@ -1886,6 +1892,7 @@ export class MemoryCore {
         createdAtUtc: now,
         status: 'pending',
         suppressionIds: [contentSuppression.suppressionId, topicSuppression.suppressionId],
+        purgePlan: { saltedContentHash, topicSlot: item.topicSlot, purgeIds },
       };
       draft.deletionRequests[requestId] = request;
       return request;
@@ -1942,20 +1949,75 @@ export class MemoryCore {
         reasonCode: 'DELETION_REQUEST_NOT_PENDING', reasonSummary: 'Deletion request is no longer pending.',
       };
     }
-    const snapshotItem = state.items[request.itemId];
-    if (snapshotItem === undefined) {
+    // A pending request without a started confirmation keeps the historical
+    // fail-closed missing-target response. Once an owner confirmation has
+    // durably started a purge, its plan below is sufficient to resume.
+    if (request.purgeProgress === undefined && state.items[request.itemId] === undefined) {
       return { ok: false, requestId, itemId: request.itemId, reasonCode: 'DELETION_TARGET_MISSING', reasonSummary: 'Deletion target is missing.' };
     }
     const salt = state.salt;
-    const saltedContentHash = computeSaltedContentHash(snapshotItem.content, salt);
     const now = this.nowFn();
     const retainUntilUtc = this.policy.tombstone.permanentByDefault
       ? '9999-12-31T23:59:59.999Z'
       : new Date(Date.parse(now) + this.policy.tombstone.retainDays * 86_400_000).toISOString();
 
+    const started = await this.store.transact((draft): DeletionPurgePlan | 'not_pending' | 'missing_item' => {
+      const current = draft.deletionRequests[requestId];
+      if (current === undefined || current.status !== 'pending') return 'not_pending';
+      let plan = current.purgePlan;
+      if (plan === undefined) {
+        const item = draft.items[current.itemId];
+        if (item === undefined) return 'missing_item';
+        plan = {
+          saltedContentHash: computeSaltedContentHash(item.content, draft.salt),
+          topicSlot: item.topicSlot,
+          purgeIds: [...new Set([
+            current.itemId,
+            ...item.supportingSourceIds,
+            ...item.evidenceSpans.map((span) => span.sourceId),
+          ])].sort(),
+        };
+      }
+      const previous = current.purgeProgress;
+      draft.deletionRequests[requestId] = {
+        ...current,
+        purgePlan: plan,
+        purgeProgress: {
+          startedAtUtc: previous?.startedAtUtc ?? now,
+          attempts: (previous?.attempts ?? 0) + 1,
+          lastAttemptAtUtc: now,
+          completedLayers: previous?.completedLayers ?? [],
+          lastAttemptReports: [],
+        },
+      };
+      return plan;
+    });
+    if (started === 'not_pending' || started === 'missing_item') {
+      return started === 'missing_item'
+        ? { ok: false, requestId, itemId: request.itemId, reasonCode: 'DELETION_TARGET_MISSING', reasonSummary: 'Deletion target is missing.' }
+        : { ok: false, requestId, reasonCode: 'DELETION_REQUEST_NOT_PENDING', reasonSummary: 'Deletion request changed concurrently.' };
+    }
+
     let purgeReports: readonly PurgeLayerReport[];
     try {
-      purgeReports = await this.purgeByIds([request.itemId], [saltedContentHash]);
+      purgeReports = await this.purgeByIds(started.purgeIds, [started.saltedContentHash], async (report: PurgeLayerReport) => {
+        await this.store.transact((draft) => {
+          const current = draft.deletionRequests[requestId];
+          if (current === undefined || current.status !== 'pending' || current.purgeProgress === undefined) return;
+          const progress = current.purgeProgress;
+          const completedLayers = report.residualMatches === 0
+            ? [...new Set([...progress.completedLayers, report.layerName])]
+            : progress.completedLayers.filter((name) => name !== report.layerName);
+          draft.deletionRequests[requestId] = {
+            ...current,
+            purgeProgress: {
+              ...progress,
+              completedLayers,
+              lastAttemptReports: [...progress.lastAttemptReports, report],
+            },
+          };
+        });
+      });
     } catch (error) {
       return {
         ok: false, requestId, itemId: request.itemId, status: request.status,
@@ -1970,9 +2032,10 @@ export class MemoryCore {
         reasonSummary: 'A purge layer reported residual matches; the request remains pending.',
       };
     }
-    const postPurgeResidual = await createCoreStorageRegistry(this.store).countResidualHashes([saltedContentHash]);
-    const residualIds = new Set<string>([request.itemId, ...snapshotItem.supportingSourceIds, ...snapshotItem.evidenceSpans.map((span) => span.sourceId)]);
-    const archiveResidual = this.archive === undefined ? 0 : this.archive.countResiduals([...residualIds], [saltedContentHash], salt);
+    const postPurgeResidual = await createCoreStorageRegistry(this.store).countResidualHashes([started.saltedContentHash]);
+    const archiveResidual = this.archive === undefined
+      ? 0
+      : this.archive.countResiduals(started.purgeIds, [started.saltedContentHash], salt);
     if (postPurgeResidual > 0 || archiveResidual > 0) {
       return {
         ok: false, requestId, itemId: request.itemId, status: request.status,
@@ -1983,14 +2046,14 @@ export class MemoryCore {
     const tombstone = await this.store.transact((draft) => {
       const current = draft.deletionRequests[requestId];
       if (current === undefined || current.status !== 'pending') return undefined;
-      const built = makeMinimalDeletionTombstone({
+      const built: TombstoneRecord = {
         tombstoneId: nextStateId(draft, 'tomb'),
-        content: snapshotItem.content,
-        topicSlot: snapshotItem.topicSlot,
-        salt: draft.salt,
+        scope: 'topic_slot',
+        saltedContentHash: started.saltedContentHash,
+        topicSlot: started.topicSlot,
         createdAtUtc: now,
         retainUntilUtc,
-      });
+      };
       draft.tombstones.push(built);
       draft.deletionRequests[requestId] = {
         ...current,
@@ -2399,7 +2462,11 @@ export class MemoryCore {
     };
   }
 
-  async purgeByIds(ids: readonly string[], saltedHashes: readonly string[]): Promise<readonly PurgeLayerReport[]> {
+  async purgeByIds(
+    ids: readonly string[],
+    saltedHashes: readonly string[],
+    onLayerReport?: (report: PurgeLayerReport) => void | Promise<void>,
+  ): Promise<readonly PurgeLayerReport[]> {
     const before = this.store.read();
     const expandedIds = new Set(ids);
     for (const itemId of ids) {
@@ -2409,11 +2476,15 @@ export class MemoryCore {
       for (const span of item.evidenceSpans) expandedIds.add(span.sourceId);
     }
     const registry = createCoreStorageRegistry(this.store);
-    const reports: PurgeLayerReport[] = [...await registry.purgeByIds([...expandedIds], saltedHashes)];
+    const reports: PurgeLayerReport[] = [
+      ...await registry.purgeByIds([...expandedIds], saltedHashes, onLayerReport),
+    ];
     if (this.archive !== undefined) {
       const purgedCount = this.archive.purgeByIds([...expandedIds], saltedHashes, before.salt);
       const residualMatches = this.archive.countResiduals([...expandedIds], saltedHashes, before.salt);
-      reports.push({ layerName: 'conversation-archive', purgedCount, residualMatches });
+      const archiveReport: PurgeLayerReport = { layerName: 'conversation-archive', purgedCount, residualMatches };
+      reports.push(archiveReport);
+      if (onLayerReport !== undefined) await onLayerReport(archiveReport);
       if (residualMatches > 0) throw new PurgeResidualError(reports);
     }
     const residualAfter = await registry.countResidualHashes(saltedHashes);

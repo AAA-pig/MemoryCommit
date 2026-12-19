@@ -61,10 +61,13 @@ export class StorageRegistry {
   async purgeByIds(
     ids: readonly string[],
     saltedHashes: readonly string[],
+    onLayerReport?: (report: PurgeLayerReport) => void | Promise<void>,
   ): Promise<readonly PurgeLayerReport[]> {
     const reports: PurgeLayerReport[] = [];
     for (const layer of this.layers.values()) {
-      reports.push(await layer.purgeByIds(ids, saltedHashes));
+      const report = await layer.purgeByIds(ids, saltedHashes);
+      reports.push(report);
+      await onLayerReport?.(report);
     }
     if (reports.some((r) => r.residualMatches > 0)) {
       throw new PurgeResidualError(reports);
