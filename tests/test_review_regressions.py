@@ -90,6 +90,7 @@ def test_bridge_forget_deny_methods_exist_and_work_end_to_end(tmp_path):
         denied = asyncio.run(ti.run_memory_deny(plugin, event, item["id"], "用户说记错了"))
         assert "contested" in denied
         assert bridge.list_items()[0]["status"] == "contested"
+        pre_purge_backup = bridge.export_backup()
         forgotten = asyncio.run(ti.run_memory_request_forget(plugin, event, item["id"], "用户要求删"))
         assert "已创建清除请求" in forgotten
         assert bridge.list_items()[0]["status"] == "suppressed"
@@ -110,6 +111,14 @@ def test_bridge_forget_deny_methods_exist_and_work_end_to_end(tmp_path):
         assert bridge.request("archive_read_after", {"cursor": "0", "limit": 100})["records"] == []
         post_snapshot = bridge.capture_snapshot(run_id="post-purge-read", cycle="manual")
         assert post_snapshot["itemIds"] == [] and post_snapshot["sourceIds"] == []
+        restored = bridge.import_backup(pre_purge_backup)
+        assert restored["imported"] is True
+        assert restored["blockedByTombstone"] >= 1
+        assert bridge.list_items() == []
+        assert bridge.list_sources("tea", 5) == []
+        assert bridge.search("tea", 5) == []
+        restored_snapshot = bridge.capture_snapshot(run_id="post-restore-read", cycle="manual")
+        assert restored_snapshot["itemIds"] == [] and restored_snapshot["sourceIds"] == []
 
 
 @requires_node

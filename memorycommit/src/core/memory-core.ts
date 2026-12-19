@@ -1722,7 +1722,7 @@ export class MemoryCore {
     text: string,
   ): Promise<{ imported: boolean; exportedAtUtc: string; blockedByTombstone: number }> {
     const parsed = parseBackup(text);
-    return this.store.transact((draft) => {
+    const outcome = await this.store.transact((draft) => {
       const restored = structuredClone(parsed.state);
       // Restoring an old backup must never undo later deletions. Tombstones and
       // suppressions are monotonic: union current with restored, then filter.
@@ -1742,6 +1742,8 @@ export class MemoryCore {
       }
       const now = this.nowFn();
       let blockedByTombstone = 0;
+      const blockedPurgeIds = new Set<string>();
+      const blockedSaltedHashes = new Set<string>();
       for (const [id, item] of Object.entries(restored.items)) {
         const blocked = checkTombstones(
           { subject: item.subject, topicSlot: item.topicSlot, content: item.content },
@@ -1752,6 +1754,10 @@ export class MemoryCore {
         if (blocked.blocked) {
           delete restored.items[id];
           blockedByTombstone += 1;
+          blockedPurgeIds.add(id);
+          blockedSaltedHashes.add(computeSaltedContentHash(item.content, restored.salt));
+          for (const sourceId of item.supportingSourceIds) blockedPurgeIds.add(sourceId);
+          for (const span of item.evidenceSpans) blockedPurgeIds.add(span.sourceId);
         }
       }
       restored.confirmationQueue = restored.confirmationQueue.filter(
@@ -1761,8 +1767,22 @@ export class MemoryCore {
       const source = restored as unknown as Record<string, unknown>;
       for (const key of Object.keys(target)) delete target[key];
       for (const [key, value] of Object.entries(source)) target[key] = value;
-      return { imported: true, exportedAtUtc: parsed.exportedAtUtc, blockedByTombstone };
+      return {
+        imported: true, exportedAtUtc: parsed.exportedAtUtc, blockedByTombstone,
+        blockedPurgeIds: [...blockedPurgeIds], blockedSaltedHashes: [...blockedSaltedHashes],
+      };
     });
+    if (outcome.blockedPurgeIds.length > 0) {
+      // Apply the normal purge cascade to the restored source/derived state too.
+      // Filtering blocked items alone would leave their raw sources readable
+      // through list_sources/get_source and snapshots after a backup restore.
+      await this.purgeByIds(outcome.blockedPurgeIds, outcome.blockedSaltedHashes);
+    }
+    return {
+      imported: outcome.imported,
+      exportedAtUtc: outcome.exportedAtUtc,
+      blockedByTombstone: outcome.blockedByTombstone,
+    };
   }
 
   async purgeByIds(ids: readonly string[], saltedHashes: readonly string[]): Promise<readonly PurgeLayerReport[]> {
