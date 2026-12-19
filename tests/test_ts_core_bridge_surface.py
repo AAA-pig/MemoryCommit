@@ -195,3 +195,44 @@ def test_stderr_reader_appends_and_keeps_tail():
     b = tb.TsCoreBridge(state_path='x')
     b._read_stderr(_NormalErr())
     assert b._stderr_tail == ['line-a', 'line-b']
+
+
+def test_request_ignores_nonobject_json_and_rejects_protocol_mismatch_and_malformed_error():
+    b = tb.TsCoreBridge(state_path="x")
+    b._proc = _OkProc(); b._lines = queue.Queue()
+    b._lines.put("[]\n")
+    b._lines.put(json.dumps({"id": 1, "protocolVersion": tb.BRIDGE_PROTOCOL_VERSION, "ok": True, "result": {"ok": True}}) + "\n")
+    assert b.request("ping") == {"ok": True}
+
+    b = tb.TsCoreBridge(state_path="x"); b._proc = _OkProc(); b._lines = queue.Queue()
+    b._lines.put(json.dumps({"id": 1, "protocolVersion": 999, "ok": True, "result": {}}) + "\n")
+    with pytest.raises(tb.TsCoreBridgeError) as exc:
+        b.request("ping")
+    assert exc.value.code == "BRIDGE_PROTOCOL_MISMATCH"
+
+    b = tb.TsCoreBridge(state_path="x"); b._proc = _OkProc(); b._lines = queue.Queue()
+    b._lines.put(json.dumps({"id": 1, "ok": False, "error": "boom"}) + "\n")
+    with pytest.raises(tb.TsCoreBridgeError) as exc:
+        b.request("ping")
+    assert exc.value.code == "BRIDGE_ERROR"
+
+
+def test_timeout_drops_process_and_next_request_restarts_on_new_sequence():
+    b = tb.TsCoreBridge(state_path="x")
+    b._proc = _OkProc(); b.timeout = 0.0
+    with pytest.raises(tb.TsCoreBridgeError) as exc:
+        b.request("health")
+    assert exc.value.code == "BRIDGE_TIMEOUT"
+    assert b._proc is None
+    assert b._seq == 1
+
+    b._lines = queue.Queue(); b.timeout = 1.0
+    restarted = []
+    def fake_start():
+        restarted.append(True)
+        b._proc = _OkProc()
+        b._lines.put(json.dumps({"id": b._seq + 1, "protocolVersion": tb.BRIDGE_PROTOCOL_VERSION, "ok": True, "result": {"restarted": True}}) + "\n")
+    b._start = fake_start
+    assert b.request("health") == {"restarted": True}
+    assert restarted == [True]
+    assert b._seq == 2

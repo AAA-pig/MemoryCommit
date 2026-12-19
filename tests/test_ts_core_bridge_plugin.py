@@ -400,7 +400,7 @@ def test_bridge_failures_are_swallowed_and_do_not_break_chat(mod, tmp_path):
     out = _cmd(p, "/记忆")
     assert "记忆命令失败" in out
     assert asyncio.run(p.memory_search(_Event(), "x")).startswith("记忆搜索失败")
-    assert ("记忆提案失败" in asyncio.run(p.memory_propose(_Event(), "x", "x"))) or True
+    assert "记忆提案失败" in asyncio.run(p.memory_propose(_Event(), "x", "x"))
     asyncio.run(p.inject_memory(_Event(), _Req()))
     asyncio.run(p.record_reply(_Event(), _Resp()))
     asyncio.run(p.terminate())
@@ -651,6 +651,40 @@ def test_response_egress_exception_fails_closed_when_guard_active(plugin, monkey
     asyncio.run(plugin.record_reply(_Event("hello"), resp))
     assert resp.completion_text == "我现在不方便回答这个问题。"
 
+
+
+def test_response_guard_timeout_retries_safe_text_and_clears_guard(plugin):
+    plugin._pending_guard = {UMO: True}
+    payloads = []
+    def flaky(payload):
+        payloads.append(payload)
+        if len(payloads) == 1:
+            raise ti.TsCoreBridgeError("TS bridge 超时：op=conversation_response", "BRIDGE_TIMEOUT")
+        return {"text": payload.get("text", ""), "blocked": False, "degraded": False}
+    plugin.bridge.conversation_response = flaky
+    resp = _Resp()
+    resp.completion_text = "sensitive output"
+    asyncio.run(plugin.record_reply(_Event("hello"), resp))
+    assert resp.completion_text == "我现在不方便回答这个问题。"
+    assert len(payloads) == 2
+    assert payloads[1]["text"] == "我现在不方便回答这个问题。"
+    assert payloads[1]["source"]["rawText"] == "我现在不方便回答这个问题。"
+    assert "sensitive output" not in json.dumps(payloads[1], ensure_ascii=False)
+    assert not plugin._pending_guard
+
+
+def test_group_umo_guard_is_case_insensitive(mod, plugin, tmp_path, monkeypatch):
+    lower_group = "aiocqhttp:groupmessage:owner-configured:123"
+    (tmp_path / "owners.json").write_text(json.dumps({"owners": [UMO, lower_group]}), encoding="utf-8")
+    monkeypatch.setattr(ti, "OWNER_UMOS", frozenset({UMO, lower_group}))
+    monkeypatch.setattr(ti, "_OWNERS_CACHE", {"text": None, "umos": frozenset({UMO, lower_group})})
+    event = _Event("/记忆 状态", umo=lower_group)
+    assert ti.is_owner(event) is False
+    assert ti.is_group(event) is True
+    before = list(plugin.bridge.calls)
+    assert asyncio.run(ti.run_command(plugin, event)) == ti.OWNER_DENY_TEXT
+    assert asyncio.run(ti.memory_command(plugin, "状态", lower_group)) == ti.OWNER_DENY_TEXT
+    assert plugin.bridge.calls == before
 
 
 def test_new_host_commands_batch_review_legacy_and_roleplay(plugin, monkeypatch):

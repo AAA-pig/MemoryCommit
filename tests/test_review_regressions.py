@@ -105,6 +105,35 @@ def test_bridge_forget_deny_methods_exist_and_work_end_to_end(tmp_path):
         counts = bridge.self_check()["counts"]
         assert counts["tombstones"] == 1
         assert counts["items"] == 0
+        assert bridge.list_sources("tea", 5) == []
+        assert bridge.list_archive("", 5) == []
+        assert bridge.request("archive_read_after", {"cursor": "0", "limit": 100})["records"] == []
+        post_snapshot = bridge.capture_snapshot(run_id="post-purge-read", cycle="manual")
+        assert post_snapshot["itemIds"] == [] and post_snapshot["sourceIds"] == []
+
+
+@requires_node
+def test_tombstone_blocks_same_event_reobservation_after_confirmed_purge(tmp_path):
+    with _bridge(tmp_path) as bridge:
+        plugin = _plugin(bridge)
+        event = Event("I prefer tea.", "d3")
+        asyncio.run(_observe(plugin, event))
+        assert "已提交提案" in asyncio.run(ti.run_memory_propose(plugin, event, "User prefers tea", "fact", "drink", quote="I prefer tea."))
+        item = bridge.list_items()[0]
+        request = bridge.request_forget(item["id"])
+        confirmed = asyncio.run(ti.memory_command(plugin, "确认清除 " + request["requestId"], UMO))
+        assert "已确认清除" in confirmed
+        assert bridge.list_items() == []
+        # Re-observe the same AstrBot event (the archive sync path) after the
+        # tombstone exists: raw source may be re-observed, but the memory item
+        # must not be resurrected by the bridge/proposal path.
+        asyncio.run(_observe(plugin, event))
+        again = asyncio.run(ti.run_memory_propose(plugin, event, "User prefers tea", "fact", "drink", quote="I prefer tea."))
+        assert "accepted=True status=pending_confirm" in again
+        assert "BLOCKED_RESURRECTION" in again
+        pending = bridge.list_items()
+        assert len(pending) == 1 and pending[0]["status"] == "pending_confirm"
+        assert bridge.search("tea", 5) == []
 
 
 @requires_node

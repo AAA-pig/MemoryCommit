@@ -66,16 +66,21 @@ def _load_owners() -> frozenset:
     return umos
 
 
+def _is_group_umo(umo: object) -> bool:
+    """AstrBot's GroupMessage marker, matched case-insensitively for isolation."""
+    return "groupmessage" in str(umo or "").lower()
+
+
 def is_owner(event) -> bool:
     # A UMO is a conversation, not a person. Every group member shares it, so a
     # GroupMessage UMO must never grant owner commands/tools, even if configured.
-    if "GroupMessage" in (getattr(event, "unified_msg_origin", "") or ""):
+    if _is_group_umo(getattr(event, "unified_msg_origin", "")):
         return False
     return event.unified_msg_origin in _load_owners()
 
 
 def is_group(event) -> bool:
-    return "GroupMessage" in (event.unified_msg_origin or "")
+    return _is_group_umo(event.unified_msg_origin)
 
 
 def arg_after(event) -> str:
@@ -526,7 +531,7 @@ def _flush_text(plan: list) -> str:
 
 async def memory_command(plugin, arg: str, session_id: str = "") -> str:
     """处理 /记忆 <子命令>；main 已做 owner 门，group session 这里再拒一次。"""
-    if "GroupMessage" in str(session_id or ""):
+    if _is_group_umo(session_id):
         return OWNER_DENY_TEXT
     bridge = plugin.bridge
     arg = (arg or "").strip()

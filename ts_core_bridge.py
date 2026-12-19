@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import Any
 
 
+BRIDGE_PROTOCOL_VERSION = 1
+
+
 class TsCoreBridgeError(RuntimeError):
     """Node 桥返回 ok=false、超时或进程不可用。"""
 
@@ -273,10 +276,19 @@ class TsCoreBridge:
                     message = json.loads(line)
                 except Exception:
                     continue
+                if not isinstance(message, dict):
+                    continue
                 if message.get("id") != rid:
                     continue
+                if message.get("protocolVersion") not in (None, BRIDGE_PROTOCOL_VERSION):
+                    raise TsCoreBridgeError(
+                        "TS bridge 协议版本不匹配：%r" % (message.get("protocolVersion"),),
+                        "BRIDGE_PROTOCOL_MISMATCH",
+                    )
                 if not message.get("ok"):
-                    err = message.get("error") or {}
+                    err = message.get("error")
+                    if not isinstance(err, dict):
+                        err = {}
                     raise TsCoreBridgeError(
                         str(err.get("message") or "TS bridge 返回失败"),
                         str(err.get("code") or "BRIDGE_ERROR"),
