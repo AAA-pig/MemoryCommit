@@ -25,6 +25,7 @@ import type { ConversationSessionState } from '../types/conversation.js';
 import type { DeletionRequestRecord } from '../types/forget-request.js';
 import type { ModelRoutingAuditRecord } from '../../model/model-access-policy.js';
 import type { FollowUpPlan, FollowUpState } from '../types/follow-up.js';
+import { createEmptySupervisorLedger, type SupervisorLedgerState } from '../supervisor/supervisor-ledger.js';
 import { CURRENT_CORE_SCHEMA_VERSION, migrateCoreState } from './schema-migrations.js';
 
 export interface StoredSnapshot {
@@ -76,6 +77,8 @@ export interface CoreState {
   /** Explicit owner-authored time-bound follow-ups; never generated from ordinary memories. */
   followUpPlans: Record<string, FollowUpPlan>;
   followUpState: FollowUpState;
+  /** Bounded content-free supervision observations; never memory content or thresholds. */
+  supervisorLedger: SupervisorLedgerState;
   legacyClueGraph?: LegacyClueGraph;
   /** Audited owner promotions from candidate to active (batch confirm). */
   promotionAudits?: PromotionAuditEntry[];
@@ -117,6 +120,7 @@ export function createEmptyCoreState(salt: string = generateFingerprintSalt()): 
     modelRoutingAuditLog: [],
     followUpPlans: {},
     followUpState: { enabled: true, deliveredByUtcDay: {} },
+    supervisorLedger: createEmptySupervisorLedger(),
   };
 }
 

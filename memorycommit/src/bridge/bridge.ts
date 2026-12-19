@@ -11,6 +11,7 @@ import type { MemoryCore, RecordSourceInput } from '../core/memory-core.js';
 import { renderPromptMemoryBlock, type EgressPipelineResult } from '../core/gate-egress/egress-pipeline.js';
 import { listPersona } from '../core/persona/persona-manager.js';
 import { LegacyHistoryReader } from '../core/legacy-history/legacy-history-reader.js';
+import { isSupervisorEventKind } from '../core/supervisor/supervisor-ledger.js';
 
 export interface BridgeRequest {
   readonly id?: string | number | null;
@@ -254,6 +255,29 @@ export class BridgeDispatcher {
 
       case 'set_remote_archive_extraction':
         return { remoteArchiveExtractionEnabled: await this.core.setRemoteArchiveExtractionEnabled(args.enabled === true) };
+
+      case 'list_supervisor_events': {
+        const queryKeys = Object.keys(args);
+        const unknownKey = queryKeys.find((key) => key !== 'limit' && key !== 'kind' && key !== 'code');
+        if (unknownKey !== undefined) throw new BridgeInputError(`Unknown supervisor query field: ${unknownKey}.`);
+        if (args.limit !== undefined && (!Number.isInteger(args.limit) || (args.limit as number) < 1 || (args.limit as number) > 100)) {
+          throw new BridgeInputError('limit must be an integer between 1 and 100.');
+        }
+        if (args.kind !== undefined && !isSupervisorEventKind(args.kind)) throw new BridgeInputError('kind is not a known supervisor event kind.');
+        if (args.code !== undefined && (typeof args.code !== 'string' || !/^[A-Za-z0-9_.:-]{1,80}$/.test(args.code))) {
+          throw new BridgeInputError('code must be a machine code (letters, digits, underscore, dot, colon, hyphen).');
+        }
+        return this.core.listSupervisorEvents({
+          ...(args.limit !== undefined ? { limit: args.limit as number } : {}),
+          ...(args.kind !== undefined ? { kind: args.kind } : {}),
+          ...(args.code !== undefined ? { code: args.code as string } : {}),
+        });
+      }
+
+      case 'summarize_supervisor_ledger': {
+        if (Object.keys(args).length > 0) throw new BridgeInputError('summarize_supervisor_ledger takes no arguments.');
+        return this.core.summarizeSupervisorLedger();
+      }
 
       case 'follow_up_settings': {
         const sessionId = typeof args.sessionId === 'string' ? args.sessionId : undefined;

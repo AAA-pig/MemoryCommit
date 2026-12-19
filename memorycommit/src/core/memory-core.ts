@@ -22,6 +22,14 @@ import {
   type FollowUpClaimResult,
   type FollowUpPlan,
 } from './types/follow-up.js';
+import {
+  appendSupervisorEvent as appendSupervisorLedgerEvent,
+  listSupervisorEvents as listSupervisorEventsFromLedger,
+  summarizeSupervisorLedger as summarizeSupervisorLedgerState,
+  type SupervisorEventInput,
+  type SupervisorEventKind,
+  type SupervisorLedgerSummary,
+} from './supervisor/supervisor-ledger.js';
 import type { MemoryItem, MemorySource, SourceProvenance, EvidenceSpan } from './types/source-item.js';
 import type { PersonaEntry, SuppressionRecord, TombstoneRecord } from './types/ledger-egress.js';
 import type { StorageLayoutConfig } from './types/storage-layout.js';
@@ -312,6 +320,21 @@ export class MemoryCore {
     return this.store.read();
   }
 
+  /** Read-only content-free supervision view. Never mutates state, gates or thresholds. */
+  listSupervisorEvents(query: { limit?: number; kind?: SupervisorEventKind; code?: string } = {}) {
+    return listSupervisorEventsFromLedger(this.store.read().supervisorLedger, query);
+  }
+
+  summarizeSupervisorLedger(): SupervisorLedgerSummary {
+    return summarizeSupervisorLedgerState(this.store.read().supervisorLedger);
+  }
+
+  private async recordSupervisorEvent(input: SupervisorEventInput): Promise<void> {
+    await this.store.transact((draft) => {
+      draft.supervisorLedger = appendSupervisorLedgerEvent(draft.supervisorLedger, input);
+    });
+  }
+
   isLeakCheckerHealthy(): Promise<boolean> {
     if (!this.localModel) return Promise.resolve(false);
     return this.localModel.isHealthy().catch(() => false);
@@ -376,6 +399,7 @@ export class MemoryCore {
       const cursor = this.getArchiveCursor('dreaming-archive');
       const page = this.archive.readAfter(cursor, Math.min(1000, Math.max(1, maxItems)));
       if (page.records.length === 0) {
+        await this.recordSupervisorEvent({ atUtc: now, kind: 'archive_cursor_stall', code: 'no_new_records', ...(cursor !== undefined ? { cursor } : {}) });
         return { status: 'skipped_no_input', cycle, runId, reason: 'archive_no_new_records' };
       }
       const decision = this.decideDreamingModel('raw_archive_extraction', undefined, now);
@@ -386,6 +410,7 @@ export class MemoryCore {
         ...(decision.allowed ? { allowedSourceIds: recordIds } : { excludedSourceIds: recordIds }),
       });
       if (!decision.allowed) {
+        await this.recordSupervisorEvent({ atUtc: now, kind: 'archive_cursor_stall', code: decision.reason, ...(cursor !== undefined ? { cursor } : {}) });
         return { status: 'skipped_model_policy', cycle, runId, reason: decision.reason };
       }
       for (const record of page.records) {
@@ -394,6 +419,7 @@ export class MemoryCore {
       try {
         snapshot = await this.captureSnapshot({ runId, cycle, maxItems });
       } catch (error) {
+        await this.recordSupervisorEvent({ atUtc: now, kind: 'archive_cursor_stall', code: 'snapshot_error', ...(cursor !== undefined ? { cursor } : {}) });
         return { status: 'error', cycle, runId, reason: error instanceof Error ? error.message : String(error) };
       }
       archiveWindowCount = page.records.length;
@@ -493,6 +519,7 @@ export class MemoryCore {
     let result:
       | { readonly ok: true; readonly value: { readonly proposals: readonly DreamingProposalDraft[] } }
       | { readonly ok: false; readonly reason: string };
+    const modelStartedMs = Date.now();
     try {
       result = await model.runFencedJsonTask<{ proposals: DreamingProposalDraft[] }>({
         task,
@@ -500,10 +527,14 @@ export class MemoryCore {
         data: modelInput,
       });
     } catch (error) {
+      await this.recordModelLatency(runId, modelStartedMs, archiveNextCursor !== undefined);
+      if (archiveNextCursor !== undefined) await this.recordSupervisorEvent({ atUtc: this.nowFn(), kind: 'archive_cursor_stall', code: 'model_failed', cursor: archiveNextCursor });
       guard.closeCycle(runId);
       return { status: 'model_failed', cycle, runId, snapshotHash: snapshot.snapshotHash, reason: error instanceof Error ? error.message : String(error) };
     }
+    await this.recordModelLatency(runId, modelStartedMs, archiveNextCursor !== undefined);
     if (!result.ok) {
+      if (archiveNextCursor !== undefined) await this.recordSupervisorEvent({ atUtc: this.nowFn(), kind: 'archive_cursor_stall', code: 'model_failed', cursor: archiveNextCursor });
       guard.closeCycle(runId);
       return { status: 'model_failed', cycle, runId, snapshotHash: snapshot.snapshotHash, reason: result.reason };
     }
@@ -513,6 +544,7 @@ export class MemoryCore {
       guard.record(runId, { proposals: drafts.length, tokens: tokensEstimate }, Date.now());
     } catch (error) {
       if (error instanceof DreamingBudgetExceededError) {
+        if (archiveNextCursor !== undefined) await this.recordSupervisorEvent({ atUtc: this.nowFn(), kind: 'archive_cursor_stall', code: 'budget_exceeded', cursor: archiveNextCursor });
         return { status: 'budget_exceeded', cycle, runId, snapshotHash: snapshot.snapshotHash, proposalCount: drafts.length, acceptedCount: 0, rejectedCount: drafts.length, reason: error.message };
       }
       throw error;
@@ -534,12 +566,22 @@ export class MemoryCore {
       }
     }
     guard.closeCycle(runId);
-    if (archiveNextCursor !== undefined) await this.setArchiveCursor('dreaming-archive', archiveNextCursor);
+    if (archiveNextCursor !== undefined) {
+      await this.setArchiveCursor('dreaming-archive', archiveNextCursor);
+      await this.recordSupervisorEvent({ atUtc: this.nowFn(), kind: 'archive_cursor_advance', code: 'dreaming-archive', cursor: archiveNextCursor });
+    }
     return {
       status: 'completed', cycle, runId, snapshotHash: snapshot.snapshotHash, proposalCount: drafts.length, acceptedCount, rejectedCount,
       ...(archiveNextCursor !== undefined ? { archiveCursor: archiveNextCursor } : {}),
       ...(archiveWindowCount !== undefined ? { archiveWindowCount } : {}),
     };
+  }
+
+  private async recordModelLatency(runId: string, startedAtMs: number, archiveMode: boolean): Promise<void> {
+    await this.recordSupervisorEvent({
+      atUtc: this.nowFn(), kind: 'latency', code: archiveMode ? 'dreaming_archive_model' : 'dreaming_snapshot_model',
+      latencyMs: Date.now() - startedAtMs, refIds: [runId],
+    });
   }
 
   private dreamingProposalFromDraft(
@@ -725,6 +767,19 @@ export class MemoryCore {
       };
 
       const receipt = await runCommitPipeline(rawProposal, deps);
+      if (receipt.reasonCode !== undefined) {
+        const rejectionKind: SupervisorEventKind | undefined = receipt.reasonCode === 'CAS_SNAPSHOT_MISMATCH'
+          ? 'cas_block'
+          : (receipt.reasonCode === 'TOMBSTONE_HIT' || receipt.reasonCode === 'BLOCKED_RESURRECTION')
+            ? 'tombstone_block'
+            : (receipt.accepted ? undefined : 'gate_rejection');
+        if (rejectionKind !== undefined) {
+          draft.supervisorLedger = appendSupervisorLedgerEvent(draft.supervisorLedger, {
+            atUtc: now, kind: rejectionKind, code: receipt.reasonCode,
+            refIds: [receipt.proposalId, ...(receipt.itemId !== undefined ? [receipt.itemId] : [])],
+          });
+        }
+      }
       if (receipt.accepted && receipt.itemId !== undefined) {
         this.persistProposalRelationships(draft, receipt.itemId, receipt.proposalId, receipt.loggedAtUtc, rawProposal);
       }
@@ -1472,16 +1527,37 @@ export class MemoryCore {
       items: visibleItems,
       context: { ...input.context, remoteD1Enabled: this.isRemoteD1DisclosureEnabled() },
     };
+    const egressStartedMs = Date.now();
     const result = await runEgressPipeline(filteredInput, {
       leakChecker: this.leakChecker,
       nowUtc: () => this.nowFn(),
       idFactory: (prefix) => `${prefix}_${randomUUID()}`,
     });
-    if (result.leakLogEntry !== undefined) {
-      const entry = result.leakLogEntry;
+    const supervisorEvents: SupervisorEventInput[] = [];
+    if (result.candidateBlocked === true || result.checkerFailed === true || result.leakLogEntry !== undefined) {
+      supervisorEvents.push({
+        atUtc: this.nowFn(), kind: 'egress_block',
+        code: result.leakLogEntry?.action ?? (result.checkerFailed === true ? 'fail_closed' : 'blocked'),
+        ...(result.leakLogEntry?.itemIds !== undefined ? { refIds: result.leakLogEntry.itemIds }
+          : result.withheldItemIds !== undefined ? { refIds: result.withheldItemIds } : {}),
+      });
+    }
+    if (result.degraded === true) {
+      supervisorEvents.push({ atUtc: this.nowFn(), kind: 'degraded', code: 'egress_degraded' });
+    }
+    if (supervisorEvents.length > 0) {
+      supervisorEvents.push({ atUtc: this.nowFn(), kind: 'latency', code: 'egress_checked', latencyMs: Date.now() - egressStartedMs });
+    }
+    if (result.leakLogEntry !== undefined || supervisorEvents.length > 0) {
       await this.store.transact((draft) => {
-        draft.leakBlockLog.push(entry);
-        draft.leakBlockCounts[entry.passageKey] = (draft.leakBlockCounts[entry.passageKey] ?? 0) + 1;
+        if (result.leakLogEntry !== undefined) {
+          const entry = result.leakLogEntry;
+          draft.leakBlockLog.push(entry);
+          draft.leakBlockCounts[entry.passageKey] = (draft.leakBlockCounts[entry.passageKey] ?? 0) + 1;
+        }
+        for (const event of supervisorEvents) {
+          draft.supervisorLedger = appendSupervisorLedgerEvent(draft.supervisorLedger, event);
+        }
       });
     }
     return result;

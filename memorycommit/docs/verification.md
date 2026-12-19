@@ -256,3 +256,10 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 - Owner-confirmed purge: confirm_forget_request requires authenticated owner private-chat actor; failures use OWNER_CHANNEL_REQUIRED; pending request + full layer + conversation-archive residual verification; success receipt includes purgeReports with residualMatches 0, confirmedAtUtc/tombstoneId/purgeReports persisted; replay yields DELETION_REQUEST_NOT_PENDING.
 - Docs: README main.py line count and /记忆 计划 command were reconciled; see task-f3-legacy-retirement-contract.md. Task F3 contract test also asserts this section and README contract markers.
 - Completed since earlier baselines: Task A two-stage forgetting/model trust; Task B verified purge; Task C bridge contract; Task D backup replay drill; Task E archive cursor + deterministic routing; Task F1 dual-time + update/supersede + sanitized eval v4; Task F2 explicit owner follow-ups + bounded bridge backoff; Task F3 retirement guard + contract/doc reconciliation.
+
+## 2026-12-19 — Increment 1 Supervisor Ledger (current after Task F3)
+
+- Added bounded content-free CoreState.supervisorLedger (max 200 events; counters survive retention), internal instrumentation for gate/CAS/tombstone/egress blocks, degraded/latency counters, archive cursor advance/stall, and advisory-only offline recommendations.
+- Read-only bridge ops: list_supervisor_events (strict limit/kind/code validation, unknown args rejected) and summarize_supervisor_ledger (no args); Python wrappers are thin pass-throughs.
+- Gate: TS 235 passed, Python 69 passed; TS line 92.22%, branch 80.61%, function 88.92%; Python line 94.87%, branch 92.17%, combined 94.16%, main.py 100%; tools/check.py ALL PASSED (8 steps).
+- See docs/supervisor-ledger.md. No gate threshold, memory item, policy, historical archive, backup or frontend change was made.

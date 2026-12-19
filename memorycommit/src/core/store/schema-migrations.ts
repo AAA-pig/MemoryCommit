@@ -1,4 +1,5 @@
 import type { CoreState } from './db.js';
+import { createEmptySupervisorLedger, type SupervisorLedgerState } from '../supervisor/supervisor-ledger.js';
 
 export const CURRENT_CORE_SCHEMA_VERSION = 2 as const;
 
@@ -27,6 +28,7 @@ export function migrateCoreState(raw: unknown): CoreState {
     deletionRequests: isRecord(raw.deletionRequests) ? raw.deletionRequests : {},
     modelRoutingAuditLog: Array.isArray(raw.modelRoutingAuditLog) ? raw.modelRoutingAuditLog : [],
     followUpPlans: isRecord(raw.followUpPlans) ? raw.followUpPlans : {},
+    supervisorLedger: isRecord(raw.supervisorLedger) ? raw.supervisorLedger as unknown as SupervisorLedgerState : createEmptySupervisorLedger(),
     followUpState: isRecord(raw.followUpState)
       ? {
           enabled: raw.followUpState.enabled !== false,

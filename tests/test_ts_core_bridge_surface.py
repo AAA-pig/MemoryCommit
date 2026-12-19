@@ -309,3 +309,15 @@ def test_task_f2_real_bridge_reconnects_after_child_killed(tmp_path):
         assert b._proc is not None and b._proc.pid != first_pid
     finally:
         b.close()
+
+
+def test_supervisor_readonly_bridge_wrappers():
+    b = Recorder()
+    b.list_supervisor_events()
+    b.list_supervisor_events(limit=4, kind="gate_rejection", code="SCHEMA_INVALID")
+    b.summarize_supervisor_ledger()
+    assert b.calls == [
+        ("list_supervisor_events", {"limit": 50}),
+        ("list_supervisor_events", {"limit": 4, "kind": "gate_rejection", "code": "SCHEMA_INVALID"}),
+        ("summarize_supervisor_ledger", None),
+    ]

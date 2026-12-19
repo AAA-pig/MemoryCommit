@@ -509,6 +509,17 @@ class TsCoreBridge:
     def set_remote_archive_extraction(self, enabled: bool) -> dict:
         return self.request("set_remote_archive_extraction", {"enabled": bool(enabled)})
 
+    def list_supervisor_events(self, limit: int = 50, kind: str | None = None, code: str | None = None) -> dict:
+        args: dict = {"limit": int(limit)}
+        if kind is not None:
+            args["kind"] = kind
+        if code is not None:
+            args["code"] = code
+        return self.request("list_supervisor_events", args)
+
+    def summarize_supervisor_ledger(self) -> dict:
+        return self.request("summarize_supervisor_ledger")
+
     def follow_up_settings(self, session_id: str | None = None) -> dict:
         args = {"sessionId": session_id} if session_id is not None else {}
         return self.request("follow_up_settings", args)

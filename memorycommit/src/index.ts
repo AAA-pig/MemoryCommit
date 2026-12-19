@@ -58,3 +58,5 @@ export * from './core/types/forget-request.js';
 export * from './model/model-access-policy.js';
 
 export * from './core/types/follow-up.js';
+
+export * from './core/supervisor/supervisor-ledger.js';
