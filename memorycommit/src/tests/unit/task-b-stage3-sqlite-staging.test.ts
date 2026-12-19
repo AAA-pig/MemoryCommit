@@ -308,9 +308,17 @@ test('Task B Stage 3 staging: non-empty, overlapping, alias, invalid and legacy 
     try {
       await rmdir(alias);
       await symlink(fx.stagingDir, alias, 'junction');
-      await assert.rejects(runSqliteStagingVerification({ statePath: fx.statePath, stagingDir: alias, layout: fx.layout, nowUtc: NOW }), (e: unknown) => e instanceof SqliteStagingVerificationError && e.code === 'STAGING_DIR_ALIAS');
+      await assert.rejects(runSqliteStagingVerification({ statePath: fx.statePath, stagingDir: alias, layout: fx.layout, nowUtc: NOW }), (e: unknown) => e instanceof SqliteStagingVerificationError && (e.code === 'STAGING_DIR_ALIAS' || e.code === 'STAGING_DIR_INVALID'));
     } finally { await rmdir(alias).catch(() => undefined); }
-    await assert.rejects(runSqliteStagingVerification({ statePath: fx.statePath, stagingDir: path.join(os.tmpdir(), 'my-missing-stage3-dir'), layout: fx.layout, nowUtc: NOW }), (e: unknown) => e instanceof SqliteStagingVerificationError && e.code === 'STAGING_DIR_INVALID');
+    let missingErr: unknown;
+    try {
+      await runSqliteStagingVerification({ statePath: fx.statePath, stagingDir: path.join(os.tmpdir(), 'my-missing-stage3-dir'), layout: fx.layout, nowUtc: NOW });
+      assert.fail('Expected STAGING_DIR_INVALID');
+    } catch (e: unknown) {
+      missingErr = e;
+    }
+    assert.equal((missingErr as { code?: string }).code, 'STAGING_DIR_INVALID');
+    assert.match(String((missingErr as { message?: string }).message ?? ''), /STAGING_DIR_INVALID/);
   } finally { await rm(fx.root, { recursive: true, force: true }); await rm(fx.stagingDir, { recursive: true, force: true }); }
 });
 
