@@ -78,7 +78,7 @@ test('Task F3 documentation contract: README column matches main.py and links th
   const mainLines = main.replace(/\n$/, '').split('\n').length;
   assert.match(readme, new RegExp('main\\.py\\s+AstrBot 薄宿主（' + mainLines + ' 行）'));
   assert.ok(readme.includes('/记忆 计划'));
-  assert.ok(readme.includes('memorycommit/docs/task-f3-legacy-retirement-contract.md'));
+  assert.ok(readme.includes('memorycommit/docs/v1-core-release-summary.md'));
   const verification = readRepo('memorycommit/docs/verification.md');
   assert.ok(verification.includes('Task F3'));
   assert.ok(verification.includes('ConversationArchive'));

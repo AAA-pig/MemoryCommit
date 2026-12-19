@@ -29,16 +29,8 @@ cd ..
 
 覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.87%、TS 源 92.22%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
-第一轮目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
-第二轮优化（归档、检索、只读评测）：`memorycommit/docs/architecture-optimization-round2.md`。
-Task A 安全与模型信任加固：`memorycommit/docs/task-a-security-hardening.md`。
-Task B 真实 Purge：`memorycommit/docs/task-b-verified-purge.md`。
-Task C 桥接契约与门禁基线：`memorycommit/docs/task-c-bridge-contract-lock.md`。
-Task D 桥接恢复与备份重放演练：`memorycommit/docs/task-d-bridge-recovery-drill.md`。
-Task E Dreaming 增量 Archive 与确定性模型路由：`memorycommit/docs/task-e-dreaming-archive-routing.md`。
-Task F1 双时间、Proposal 修订链与检索评测负例：`memorycommit/docs/task-f1-dual-time-lifecycle-eval.md`。
-Task F2 owner 显式计划跟进与 bridge 边界：`memorycommit/docs/task-f2-followup-bridge-boundary.md`。
-Task F3 legacy archive retirement、owner-confirmed purge 契约与文档对账：`memorycommit/docs/task-f3-legacy-retirement-contract.md`。
+目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
+阶段汇总（A–F3 + 增量 1）：`memorycommit/docs/v1-core-release-summary.md`。
 Increment 1 Supervisor Ledger（content-free / bounded / advisory-only）：`memorycommit/docs/supervisor-ledger.md`。
 
 ## 质量门禁
@@ -95,7 +87,7 @@ python tools/check.py                # 全量：repo lint → TS lint/typecheck 
 ```
 
 LLM 工具（7 个）：`memory_search`、`memory_propose` + 旧五件 `memory_write`（同 proposal 闸）、`memory_request_forget`（只创建清除请求，不删除）、`memory_deny`、`memory_profile`、`memory_persona`（只读 list；模型无权改 self）。
-模型不能写 status/pinned 等；Core 决定 candidate/active/pending_confirm。注入预算实测见 `memorycommit/docs/injection-budget-tuning.md`：4 槽 / 420 字 / 每条 80 字，25min 冷却为未实测初值（env 可调）。
+模型不能写 status/pinned 等；Core 决定 candidate/active/pending_confirm。注入预算：4 槽 / 420 字 / 每条 80 字，25min 冷却为未实测初值（env 可调）。
 
 ## 配置
 
@@ -135,7 +127,7 @@ owner 名单也可写在 `DATA_DIR/owners.json`（字符串列表或 `{"owners":
   本地模型缺失只让候选回复检查 degraded（deterministic 规则照跑，不因此关闭注入）；fail-closed 只用于受限 audience 且有 withheld items 的候选检查。
   部署接口：`memorycommit/docs/local-model-deploy.md`、`config/local-model.env.example`、`npm run local-model:check`；`health.leakCheckerConfigured` 区分“未配置”和“已配置但不健康”。
 - 所有记忆逻辑都在 TS Core；Python 只做 AstrBot 必需 I/O。没有旧引擎代码。
-- Task A：两阶段遗忘（`memory_request_forget` → `/记忆 待清除` → owner `/记忆 确认清除`）；Task B 已实现真实 Purge：仅当所有已注册存储层与 conversation archive 的残差为 0 后才写最小 tombstone 并确认成功，否则 `PURGE_INCOMPLETE`、请求仍 pending、目标继续 suppressed。旧 `/记忆 删除 <原文>` 只创建清除请求，不能直接写墓碑。D0 只允许经服务端 allowlist + endpoint 元数据验证的 trusted_local；AstrBot 当前为 remote，默认 D0 不注入。详见 `memorycommit/docs/task-a-security-hardening.md` 与 `memorycommit/docs/task-b-verified-purge.md`。
+- 两阶段遗忘与真实 Purge：`memory_request_forget` → `/记忆 待清除` → owner `/记忆 确认清除`。仅当所有已注册存储层与 conversation archive 的残差为 0 后才写最小 tombstone 并确认成功，否则 `PURGE_INCOMPLETE`、请求仍 pending、目标继续 suppressed。旧 `/记忆 删除 <原文>` 只创建清除请求，不能直接写墓碑。D0 只允许经服务端 allowlist + endpoint 元数据验证的 trusted_local；AstrBot 当前为 remote，默认 D0 不注入。详见 `memorycommit/docs/v1-core-release-summary.md` 与 `memorycommit/docs/verification.md`。
 - 旧档案 `D:\jingjingMemory\legacy-archive` 只读。2026-12-18 架构轮把 Legacy History 与 Active Memory 隔离：
   bridge 的旧档查询改走只读 `LegacyHistoryReader`（不分类、不写回）；默认 Active 检索、Dreaming、
   新 evidence 与关系目标都排除 migrationRunId/legacy_import；MemoryCore.search 不再使用 legacyClueGraph。
@@ -145,7 +137,7 @@ owner 名单也可写在 `DATA_DIR/owners.json`（字符串列表或 `{"owners":
   `memorycommit/src/core/backup.ts` JSONL 备份（header/state/eof + sha256）。
 - 升级前快照：`backups/pre_ts_convergence_20261217_1930.zip`（源文件备份，供回滚）。
 - 完整工程方案：`memorycommit/docs/harness-engineering-spec.md`；
-  验证记录：`memorycommit/docs/verification.md`；长期检索评测：`memorycommit/docs/retrieval-eval.md`。
+  验证记录：`memorycommit/docs/verification.md`；阶段汇总：`memorycommit/docs/v1-core-release-summary.md`。
 
 ## 迁移/回滚
 
