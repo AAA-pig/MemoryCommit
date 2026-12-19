@@ -153,7 +153,9 @@ class FakeBridge:
 
     def confirm_forget_request(self, request_id, actor):
         self.calls.append(("confirm_forget_request", request_id, actor))
-        return {"ok": False, "requestId": request_id, "reasonCode": "PURGE_INCOMPLETE", "reasonSummary": "not verified"}
+        return {"ok": True, "requestId": request_id, "status": "confirmed", "tombstoneId": "tomb-9",
+                "purgeReports": [{"layerName": "primary-state", "purgedCount": 1, "residualMatches": 0},
+                                 {"layerName": "conversation-archive", "purgedCount": 1, "residualMatches": 0}]}
 
     def list_deletion_requests(self):
         self.calls.append(("list_deletion_requests",))
@@ -787,7 +789,8 @@ def test_inject_passes_filtered_history_to_ts_and_uses_returned_window(plugin, m
 def test_confirm_forget_command_and_model_trust_switches_are_owner_only(plugin):
     calls = plugin.bridge.calls
     out = _cmd(plugin, "/记忆 确认清除 delreq_1")
-    assert "不能报告清除成功" in out
+    assert "已确认清除 requestId=delreq_1" in out and "tombstoneId=tomb-9" in out
+    assert "已核验 2 个存储层" in out
     confirm_calls = [c for c in calls if c[0] == "confirm_forget_request"]
     assert len(confirm_calls) == 1
     assert confirm_calls[0][1] == "delreq_1"

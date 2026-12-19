@@ -8,6 +8,7 @@ export interface DeletionRequestRecord {
   readonly suppressionIds: readonly string[];
   readonly confirmedAtUtc?: string;
   readonly tombstoneId?: string;
+  readonly purgeReports?: readonly import('./ledger-egress.js').PurgeLayerReport[];
 }
 
 /** A deletion confirmation must come from the authenticated owner private-chat command path. */
@@ -26,17 +27,5 @@ export interface ConfirmDeletionRequestResult {
   readonly reasonCode?: string;
   readonly reasonSummary?: string;
   readonly tombstoneId?: string;
-}
-
-/**
- * Task B integration point. A verifier may confirm that every storage layer
- * covered this deletion. No verifier is configured by the production bridge or
- * CLI, so confirmation keeps refusing until the real purge exists.
- */
-export interface PurgeCoverageVerifier {
-  verify(input: {
-    readonly requestId: string;
-    readonly itemId: string;
-    readonly saltedContentHash: string;
-  }): boolean | Promise<boolean>;
+  readonly purgeReports?: readonly import('./ledger-egress.js').PurgeLayerReport[];
 }

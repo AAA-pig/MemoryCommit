@@ -684,10 +684,12 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
             return "用法：/记忆 确认清除 <request_id>"
         res = await asyncio.to_thread(bridge.confirm_forget_request, rest, OWNER_DELETION_ACTOR)
         if res.get("ok"):
-            return "已确认清除 requestId=%s（tombstoneId=%s）" % (res.get("requestId"), res.get("tombstoneId"))
+            reports = res.get("purgeReports") or []
+            return "已确认清除 requestId=%s（tombstoneId=%s；已核验 %d 个存储层，残差 0）" % (
+                res.get("requestId"), res.get("tombstoneId"), len(reports))
         code = str(res.get("reasonCode") or "UNKNOWN")
         if code == "PURGE_INCOMPLETE":
-            return "不能报告清除成功：Purge 覆盖尚不完整（Task B），请求 %s 仍保持压制、未删除。%s" % (
+            return "未确认清除：PURGE_INCOMPLETE，Purge 覆盖验证失败；请求 %s 仍保持压制，不能报告清除成功。%s" % (
                 rest, res.get("reasonSummary") or "")
         return "未确认清除：%s %s" % (code, res.get("reasonSummary") or "")
     if sub == "删除":

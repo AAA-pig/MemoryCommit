@@ -69,8 +69,7 @@ test('applyInjectionBudget persists recency so the same item is not immediately 
 });
 
 test('denyItem marks contested and lowers search score; forgetItem tombstones and retires the item', async () => {
-  let purgeCoverageVerified = false;
-  const core = makeCore({ purgeCoverageVerifier: { verify: () => purgeCoverageVerified } });
+  const core = makeCore();
   const seeded = await seedTwoDayFact(core);
   const id = seeded.receipt.itemId as string;
   const before = core.search('apples', 5)[0]?.score ?? 0;
@@ -86,13 +85,9 @@ test('denyItem marks contested and lowers search score; forgetItem tombstones an
   assert.equal(core.readState().items[id]?.status, 'suppressed');
   assert.equal(core.search('apples', 5).length, 0);
   assert.equal(core.readState().tombstones.length, 0);
-  const pending = await core.confirmForgetRequest(request.requestId, OWNER_DELETION_ACTOR);
-  assert.equal(pending.ok, false);
-  assert.equal(pending.reasonCode, 'PURGE_INCOMPLETE');
-  assert.equal(core.readState().items[id]?.status, 'suppressed');
-
-  purgeCoverageVerified = true;
   const confirmed = await core.confirmForgetRequest(request.requestId, OWNER_DELETION_ACTOR);
+  assert.ok((confirmed.purgeReports?.length ?? 0) >= 6);
+  assert.equal(confirmed.purgeReports?.every((report) => report.residualMatches === 0), true);
   assert.equal(confirmed.ok, true);
   assert.equal(core.readState().items[id], undefined);
   assert.equal(core.search('apples', 5).length, 0);

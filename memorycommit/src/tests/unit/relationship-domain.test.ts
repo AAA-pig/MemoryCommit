@@ -5,7 +5,7 @@ import { aggregateTimeQuality, earliestValidFrom, isValidityExpired } from '../.
 import { traverseRelationships } from '../../core/relationship-graph.js';
 import type { MemoryRelationship } from '../../core/types/relationship.js';
 import type { MemorySource } from '../../core/types/source-item.js';
-import { addSource, commitOnSnapshot, FIXED_NOW, forgetAfterVerifiedPurge, makeCore, makePurgeVerifiedCore, seedTwoDayFact, spanOf } from '../helpers.js';
+import { addSource, commitOnSnapshot, FIXED_NOW, forgetAfterVerifiedPurge, makeCore, seedTwoDayFact, spanOf } from '../helpers.js';
 
 function fakeSource(over: Partial<MemorySource> = {}): MemorySource {
   return {
@@ -143,7 +143,7 @@ test('relationships: duplicate relation entries in one proposal collapse to one 
 });
 
 test('relationships: forgetting an endpoint removes incident edges from the active store', async () => {
-  const core = makePurgeVerifiedCore();
+  const core = makeCore();
   const seeded = await seedTwoDayFact(core);
   const targetId = seeded.receipt.itemId as string;
   const src = await addSource(core, { rawText: 'Another relation to forget.' });

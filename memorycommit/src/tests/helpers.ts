@@ -5,7 +5,6 @@ import type {
   MemoryCoreOptions,
   MemoryProposal,
   MemorySource,
-  PurgeCoverageVerifier,
   RecordSourceInput,
   TombstoneRecord,
 } from '../index.js';
@@ -126,14 +125,7 @@ export const OWNER_DELETION_ACTOR = {
   channelType: 'owner_dm',
 } as const;
 
-/** Explicit test injection for Task B's future purge verifier; ordinary cores have none and refuse. */
-export const TEST_PURGE_COVERAGE_VERIFIER: PurgeCoverageVerifier = { verify: () => true };
-
-export function makePurgeVerifiedCore(options: Partial<MemoryCoreOptions> = {}): MemoryCore {
-  return makeCore({ ...options, purgeCoverageVerifier: TEST_PURGE_COVERAGE_VERIFIER });
-}
-
-/** Exercises the future successful path on a core explicitly given a verifier fake. */
+/** Requests and confirms a deletion through the real verified purge path. */
 export async function forgetAfterVerifiedPurge(
   core: MemoryCore,
   itemId: string,

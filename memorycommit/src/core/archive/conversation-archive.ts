@@ -116,4 +116,22 @@ export class ConversationArchive {
     }
     return removed;
   }
+
+  countResidualHashes(saltedHashes: readonly string[], salt: string): number {
+    if (saltedHashes.length === 0) return 0;
+    const wanted = new Set(saltedHashes);
+    let residual = 0;
+    for (const record of this.records) {
+      if (wanted.has(computeSaltedContentHash(record.rawText, salt))) residual += 1;
+    }
+    return residual;
+  }
+
+  countResiduals(ids: readonly string[], saltedHashes: readonly string[], salt: string): number {
+    const idSet = new Set(ids);
+    const hashSet = new Set(saltedHashes);
+    return this.records.filter((record) =>
+      idSet.has(record.id) || hashSet.has(computeSaltedContentHash(record.rawText, salt)),
+    ).length;
+  }
 }

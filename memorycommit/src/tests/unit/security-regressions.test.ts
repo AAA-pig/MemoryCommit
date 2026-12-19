@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { createCoreStorageRegistry, openMemoryCore } from '../../index.js';
 import { computeSaltedContentHash } from '../../core/ledger/fingerprint.js';
-import { addSource, commitOnSnapshot, forgetAfterVerifiedPurge, makePurgeVerifiedCore, OWNER, seedTwoDayFact, spanOf } from '../helpers.js';
+import { addSource, commitOnSnapshot, forgetAfterVerifiedPurge, makeCore, OWNER, seedTwoDayFact, spanOf } from '../helpers.js';
 
 test('deletion safety: confirmed two-stage deletion retires an existing matching item', async () => {
-  const core = makePurgeVerifiedCore();
+  const core = makeCore();
   const seeded = await seedTwoDayFact(core);
   const id = seeded.receipt.itemId as string;
   await forgetAfterVerifiedPurge(core, id);
@@ -18,7 +18,7 @@ test('deletion safety: confirmed two-stage deletion retires an existing matching
 });
 
 test('deletion safety: forgetItem removes all derived graph/access/recency state', async () => {
-  const core = makePurgeVerifiedCore();
+  const core = makeCore();
   const seeded = await seedTwoDayFact(core);
   const id = seeded.receipt.itemId as string;
   await core.recordAccess([id], 'search');
@@ -41,7 +41,7 @@ test('deletion safety: forgetItem removes all derived graph/access/recency state
 });
 
 test('deletion safety: forgetting a pending confirmation prevents old approval from reviving it', async () => {
-  const core = makePurgeVerifiedCore();
+  const core = makeCore();
   const src = await addSource(core, { rawText: '我确诊了抑郁症' });
   const snapshot = await core.captureSnapshot({ runId: 'forget-confirm', cycle: 'manual' });
   const receipt = await commitOnSnapshot(core, snapshot, [spanOf(src)], {
@@ -62,7 +62,7 @@ test('deletion safety: forgetting a pending confirmation prevents old approval f
 });
 
 test('backup restore cannot resurrect items deleted after the backup was taken', async () => {
-  const core = makePurgeVerifiedCore();
+  const core = makeCore();
   const seeded = await seedTwoDayFact(core);
   const id = seeded.receipt.itemId as string;
   const oldBackup = core.exportBackup();

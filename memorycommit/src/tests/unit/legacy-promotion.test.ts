@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { makeTombstoneFromContent, openMemoryCore, selectLegacyImportCandidateIds } from '../../index.js';
 import type { MemoryItem } from '../../index.js';
-import { addSource, commitOnSnapshot, forgetAfterVerifiedPurge, makeCore, makePurgeVerifiedCore, seedTwoDayFact, spanOf } from '../helpers.js';
+import { addSource, commitOnSnapshot, forgetAfterVerifiedPurge, makeCore, seedTwoDayFact, spanOf } from '../helpers.js';
 
 function item(id: string, status: 'candidate' | 'active', sourceIds: string[]): MemoryItem {
   return {
@@ -114,7 +114,7 @@ test('corePinned does not block a later commitProposal', async () => {
 });
 
 test('corePinned does not block forgetItem; the pinned item still produces a tombstone', async () => {
-  const core = makePurgeVerifiedCore();
+  const core = makeCore();
   const seeded = await seedTwoDayFact(core);
   const pinnedId = seeded.receipt.itemId as string;
   await core.store.transact((draft) => { draft.items[pinnedId] = { ...draft.items[pinnedId]!, corePinned: true }; });

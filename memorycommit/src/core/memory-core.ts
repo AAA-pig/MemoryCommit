@@ -57,9 +57,9 @@ import type {
   ConfirmDeletionRequestResult,
   DeletionConfirmActor,
   DeletionRequestRecord,
-  PurgeCoverageVerifier,
 } from './types/forget-request.js';
 import { createCoreStorageRegistry } from './store/storage-layers.js';
+import { PurgeResidualError } from './store/storage-registry.js';
 import type { PurgeLayerReport } from './types/ledger-egress.js';
 import { computeSourceStateDigest } from './ledger/cas.js';
 import { computeSaltedContentHash, sha256Hex } from './ledger/fingerprint.js';
@@ -126,8 +126,6 @@ export interface MemoryCoreOptions {
   readonly leakChecker?: LeakChecker;
   /** Optional raw conversation archive; purge cascades into it when configured. */
   readonly archive?: ConversationArchive;
-  /** Task B verifier; absent by default, which makes confirmation refuse with PURGE_INCOMPLETE. */
-  readonly purgeCoverageVerifier?: PurgeCoverageVerifier;
 }
 
 export interface RecordSourceInput {
@@ -274,7 +272,6 @@ export class MemoryCore {
   private readonly nowFn: () => string;
   private readonly localModel: LocalModelLeakDetector | undefined;
   private readonly archive: ConversationArchive | undefined;
-  private readonly purgeCoverageVerifier: PurgeCoverageVerifier | undefined;
 
   constructor(options: MemoryCoreOptions) {
     this.store = options.store;
@@ -282,7 +279,6 @@ export class MemoryCore {
     this.nowFn = options.nowUtc ?? (() => new Date().toISOString());
     this.localModel = options.localModel;
     this.archive = options.archive;
-    this.purgeCoverageVerifier = options.purgeCoverageVerifier;
     this.leakChecker =
       options.leakChecker ??
       (options.localModel ? new LeakChecker({ localModel: options.localModel }) : new LeakChecker());
@@ -1305,9 +1301,9 @@ export class MemoryCore {
   }
 
   /**
-   * Stage 2: owner-only confirmation. Until the complete storage-level Purge
-   * backend exists (Task B), the command refuses to claim deletion success and
-   * leaves the pending request + suppression untouched.
+   * Stage 2: owner-only confirmation. The destructive path runs only after
+   * every known purge layer has been exercised and reports zero residuals.
+   * The request stays pending (and suppression stays active) on any failure.
    */
   async confirmForgetRequest(
     requestId: string,
@@ -1336,74 +1332,71 @@ export class MemoryCore {
     if (snapshotItem === undefined) {
       return { ok: false, requestId, itemId: request.itemId, reasonCode: 'DELETION_TARGET_MISSING', reasonSummary: 'Deletion target is missing.' };
     }
-    if (this.purgeCoverageVerifier === undefined) {
-      return {
-        ok: false, requestId, itemId: request.itemId, status: request.status,
-        reasonCode: 'PURGE_INCOMPLETE',
-        reasonSummary: 'Storage-level purge coverage is not yet verified (Task B). Target remains suppressed.',
-      };
-    }
-    let purgeCoverageVerified = false;
-    try {
-      purgeCoverageVerified = await this.purgeCoverageVerifier.verify({
-        requestId,
-        itemId: request.itemId,
-        saltedContentHash: computeSaltedContentHash(snapshotItem.content, state.salt),
-      });
-    } catch {
-      purgeCoverageVerified = false;
-    }
-    if (!purgeCoverageVerified) {
-      return {
-        ok: false, requestId, itemId: request.itemId, status: request.status,
-        reasonCode: 'PURGE_INCOMPLETE',
-        reasonSummary: 'Storage-level purge coverage was not verified. Target remains suppressed.',
-      };
-    }
+    const salt = state.salt;
+    const saltedContentHash = computeSaltedContentHash(snapshotItem.content, salt);
     const now = this.nowFn();
     const retainUntilUtc = this.policy.tombstone.permanentByDefault
       ? '9999-12-31T23:59:59.999Z'
       : new Date(Date.parse(now) + this.policy.tombstone.retainDays * 86_400_000).toISOString();
-    const finalization = await this.store.transact((draft) => {
-      const current = draft.deletionRequests[requestId];
-      const item = draft.items[request.itemId];
-      if (current === undefined || current.status !== 'pending' || item === undefined) {
-        return { tombstone: undefined, tombstoneId: undefined as string | undefined };
-      }
-      const tombstone = makeMinimalDeletionTombstone({
-        tombstoneId: nextStateId(draft, 'tomb'),
-        content: item.content,
-        topicSlot: item.topicSlot,
-        salt: draft.salt,
-        createdAtUtc: now,
-        retainUntilUtc,
-      });
-      draft.tombstones.push(tombstone);
-      draft.deletionRequests[requestId] = {
-        ...current,
-        status: 'confirmed',
-        confirmedAtUtc: now,
-        tombstoneId: tombstone.tombstoneId,
-      };
-      for (const key of Object.keys(draft.meta)) {
-        if (key.endsWith(`:${request.itemId}`)) delete draft.meta[key];
-      }
-      return { tombstone, tombstoneId: tombstone.tombstoneId };
-    });
-    if (finalization.tombstone === undefined) {
-      return { ok: false, requestId, reasonCode: 'DELETION_REQUEST_NOT_PENDING', reasonSummary: 'Deletion request changed concurrently.' };
-    }
-    const tombstone = finalization.tombstone;
+
+    let purgeReports: readonly PurgeLayerReport[];
     try {
-      await this.purgeByIds([request.itemId], tombstone.saltedContentHash ? [tombstone.saltedContentHash] : []);
+      purgeReports = await this.purgeByIds([request.itemId], [saltedContentHash]);
     } catch (error) {
       return {
-        ok: false, requestId, itemId: request.itemId, status: 'confirmed',
+        ok: false, requestId, itemId: request.itemId, status: request.status,
         reasonCode: 'PURGE_INCOMPLETE',
         reasonSummary: error instanceof Error ? error.message : String(error),
       };
     }
-    return { ok: true, requestId, itemId: request.itemId, status: 'confirmed', tombstoneId: tombstone.tombstoneId };
+    if (purgeReports.some((report) => report.residualMatches > 0)) {
+      return {
+        ok: false, requestId, itemId: request.itemId, status: request.status,
+        reasonCode: 'PURGE_INCOMPLETE',
+        reasonSummary: 'A purge layer reported residual matches; the request remains pending.',
+      };
+    }
+    const postPurgeResidual = await createCoreStorageRegistry(this.store).countResidualHashes([saltedContentHash]);
+    const residualIds = new Set<string>([request.itemId, ...snapshotItem.supportingSourceIds, ...snapshotItem.evidenceSpans.map((span) => span.sourceId)]);
+    const archiveResidual = this.archive === undefined ? 0 : this.archive.countResiduals([...residualIds], [saltedContentHash], salt);
+    if (postPurgeResidual > 0 || archiveResidual > 0) {
+      return {
+        ok: false, requestId, itemId: request.itemId, status: request.status,
+        reasonCode: 'PURGE_INCOMPLETE',
+        reasonSummary: 'Post-purge coverage verification found residual content; the request remains pending.',
+      };
+    }
+    const tombstone = await this.store.transact((draft) => {
+      const current = draft.deletionRequests[requestId];
+      if (current === undefined || current.status !== 'pending') return undefined;
+      const built = makeMinimalDeletionTombstone({
+        tombstoneId: nextStateId(draft, 'tomb'),
+        content: snapshotItem.content,
+        topicSlot: snapshotItem.topicSlot,
+        salt: draft.salt,
+        createdAtUtc: now,
+        retainUntilUtc,
+      });
+      draft.tombstones.push(built);
+      draft.deletionRequests[requestId] = {
+        ...current,
+        status: 'confirmed',
+        confirmedAtUtc: now,
+        tombstoneId: built.tombstoneId,
+        purgeReports,
+      };
+      for (const key of Object.keys(draft.meta)) {
+        if (key.endsWith(':' + request.itemId)) delete draft.meta[key];
+      }
+      return built;
+    });
+    if (tombstone === undefined) {
+      return { ok: false, requestId, reasonCode: 'DELETION_REQUEST_NOT_PENDING', reasonSummary: 'Deletion request changed concurrently.' };
+    }
+    return {
+      ok: true, requestId, itemId: request.itemId, status: 'confirmed',
+      tombstoneId: tombstone.tombstoneId, purgeReports,
+    };
   }
 
   /** Legacy memory_deny: mark contested only; do not delete or tombstone. */
@@ -1782,8 +1775,15 @@ export class MemoryCore {
       for (const span of item.evidenceSpans) expandedIds.add(span.sourceId);
     }
     const registry = createCoreStorageRegistry(this.store);
-    const reports = await registry.purgeByIds([...expandedIds], saltedHashes);
-    this.archive?.purgeByIds([...expandedIds], saltedHashes, before.salt);
+    const reports: PurgeLayerReport[] = [...await registry.purgeByIds([...expandedIds], saltedHashes)];
+    if (this.archive !== undefined) {
+      const purgedCount = this.archive.purgeByIds([...expandedIds], saltedHashes, before.salt);
+      const residualMatches = this.archive.countResiduals([...expandedIds], saltedHashes, before.salt);
+      reports.push({ layerName: 'conversation-archive', purgedCount, residualMatches });
+      if (residualMatches > 0) throw new PurgeResidualError(reports);
+    }
+    const residualAfter = await registry.countResidualHashes(saltedHashes);
+    if (residualAfter > 0) throw new PurgeResidualError(reports);
     return reports;
   }
 }

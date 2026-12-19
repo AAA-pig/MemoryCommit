@@ -96,10 +96,15 @@ def test_bridge_forget_deny_methods_exist_and_work_end_to_end(tmp_path):
         assert bridge.search("tea", 5) == []
         pending = bridge.list_deletion_requests()
         assert len(pending) == 1 and pending[0]["status"] == "pending"
-        refusal = asyncio.run(ti.memory_command(plugin, "确认清除 " + pending[0]["requestId"], UMO))
-        assert "不能报告清除成功" in refusal
-        assert bridge.list_items()[0]["status"] == "suppressed"
+        confirmed = asyncio.run(ti.memory_command(plugin, "确认清除 " + pending[0]["requestId"], UMO))
+        assert "已确认清除" in confirmed
+        assert bridge.list_items() == []
         assert bridge.search("tea", 5) == []
+        assert bridge.list_deletion_requests()[0]["status"] == "confirmed"
+        assert bridge.list_archive("tea", 5) == []
+        counts = bridge.self_check()["counts"]
+        assert counts["tombstones"] == 1
+        assert counts["items"] == 0
 
 
 @requires_node

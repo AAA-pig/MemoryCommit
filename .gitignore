@@ -40,3 +40,6 @@ memorycommit/dist/
 memorycommit/.npm-cache/
 *.tsbuildinfo
 .test-tmp-*/
+
+# Local uv lockfile drift (project gate/CI use .venv + npm; current lock is stale vs pyproject)
+uv.lock

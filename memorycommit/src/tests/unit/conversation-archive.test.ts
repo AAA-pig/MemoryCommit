@@ -7,7 +7,7 @@ import { ConversationArchive } from '../../core/archive/conversation-archive.js'
 import { computeSaltedContentHash } from '../../core/ledger/fingerprint.js';
 import type { MemorySource } from '../../core/types/source-item.js';
 import { ConversationRuntime } from '../../application/conversation/conversation-runtime.js';
-import { FIXED_NOW, forgetAfterVerifiedPurge, makePurgeVerifiedCore } from '../helpers.js';
+import { FIXED_NOW, forgetAfterVerifiedPurge, makeCore } from '../helpers.js';
 
 function src(id: string, text: string, speaker = 'owner'): MemorySource {
   return {
@@ -100,7 +100,7 @@ test('conversation archive: corrupt JSON and duplicate ids fail loudly on load',
 
 test('conversation archive: Core cursor state persists and purge cascades through archived sources', async () => {
   const archive = new ConversationArchive();
-  const core = makePurgeVerifiedCore({ archive });
+  const core = makeCore({ archive });
   const runtime = new ConversationRuntime(core, archive);
   const text = 'I like apples.';
   const source = {

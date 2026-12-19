@@ -41,9 +41,8 @@ test('two-stage forgetting: requestForget suppresses without deleting, is idempo
   assert.equal(core.readState().items[id]?.status, 'suppressed');
 });
 
-test('two-stage forgetting: confirmation requires authenticated owner private-chat actor and refuses incomplete purge', async () => {
-  let purgeCoverageVerified = false;
-  const core = makeCore({ purgeCoverageVerifier: { verify: () => purgeCoverageVerified } });
+test('two-stage forgetting: confirmation requires authenticated owner private-chat actor and performs verified purge', async () => {
+  const core = makeCore();
   const seeded = await seedTwoDayFact(core);
   const id = seeded.receipt.itemId as string;
   await core.denyItem(id, 'deny reason that must be scrubbed');
@@ -54,14 +53,12 @@ test('two-stage forgetting: confirmation requires authenticated owner private-ch
     assert.equal(denied.reasonCode, 'OWNER_CHANNEL_REQUIRED');
   }
   assert.equal((await core.confirmForgetRequest('missing', OWNER_DELETION_ACTOR)).reasonCode, 'DELETION_REQUEST_NOT_FOUND');
-  const refused = await core.confirmForgetRequest(request.requestId, OWNER_DELETION_ACTOR);
-  assert.equal(refused.ok, false);
-  assert.equal(refused.reasonCode, 'PURGE_INCOMPLETE');
   assert.equal(core.readState().items[id]?.status, 'suppressed');
   assert.equal(core.readState().tombstones.length, 0);
-  purgeCoverageVerified = true;
   const confirmed = await core.confirmForgetRequest(request.requestId, OWNER_DELETION_ACTOR);
   assert.equal(confirmed.ok, true);
+  assert.ok((confirmed.purgeReports?.length ?? 0) >= 6);
+  assert.equal(confirmed.purgeReports?.every((report) => report.residualMatches === 0), true);
   const state = core.readState();
   assert.equal(state.items[id], undefined);
   assert.equal(state.deletionRequests[request.requestId]?.status, 'confirmed');
@@ -95,7 +92,7 @@ test('two-stage forgetting: pending request survives Core restart and stays supp
   }
 });
 
-test('two-stage forgetting: bridge forget_item is gone; request/list/confirm exist and default confirm refuses', async () => {
+test('two-stage forgetting: bridge forget_item is gone; request/list/confirm complete the verified purge', async () => {
   const core = makeCore();
   const seeded = await seedTwoDayFact(core);
   const id = seeded.receipt.itemId as string;
@@ -109,9 +106,10 @@ test('two-stage forgetting: bridge forget_item is gone; request/list/confirm exi
   const listed = await dispatcher.handle({ id: 3, op: 'list_deletion_requests' });
   assert.equal((listed.result as { requests: unknown[] }).requests.length, 1);
   const confirm = await dispatcher.handle({ id: 4, op: 'confirm_forget_request', args: { requestId: request.requestId, actor: OWNER_DELETION_ACTOR } });
-  assert.equal((confirm.result as { ok: boolean }).ok, false);
-  assert.equal((confirm.result as { reasonCode: string }).reasonCode, 'PURGE_INCOMPLETE');
-  assert.equal(core.readState().items[id]?.status, 'suppressed');
+  assert.equal((confirm.result as { ok: boolean }).ok, true);
+  assert.equal(core.readState().items[id], undefined);
+  assert.equal(core.listDeletionRequests()[0]?.status, 'confirmed');
+  assert.equal(core.readState().tombstones.length, 1);
 });
 
 test('two-stage forgetting: old backup cannot erase a pending deletion request or un-suppress its target', async () => {
@@ -129,30 +127,31 @@ test('two-stage forgetting: old backup cannot erase a pending deletion request o
   assert.equal((await core.confirmForgetRequest(request.requestId, OWNER_DELETION_ACTOR)).reasonCode, 'DELETION_TARGET_MISSING');
 });
 
-test('two-stage forgetting: no confirm-time boolean bypass; failed or missing verification refuses', async () => {
+test('two-stage forgetting: old boolean cannot bypass owner auth; a purge failure leaves the request pending', async () => {
   const core = makeCore();
   const seeded = await seedTwoDayFact(core);
   const id = seeded.receipt.itemId as string;
   const request = await core.requestForget(id);
   const legacyCall = core.confirmForgetRequest.bind(core) as unknown as (
     requestId: string,
-    actor: typeof OWNER_DELETION_ACTOR,
+    actor: { id: string; isOwner: boolean; authenticated: boolean; channelType: string },
     options: { purgeCoverageVerified: boolean },
   ) => Promise<{ ok: boolean; reasonCode?: string }>;
-  const spurious = await legacyCall(request.requestId, OWNER_DELETION_ACTOR, { purgeCoverageVerified: true });
-  assert.equal(spurious.ok, false);
-  assert.equal(spurious.reasonCode, 'PURGE_INCOMPLETE');
+  const spoofedAuth = await legacyCall(request.requestId, badActor, { purgeCoverageVerified: true });
+  assert.equal(spoofedAuth.ok, false);
+  assert.equal(spoofedAuth.reasonCode, 'OWNER_CHANNEL_REQUIRED');
   assert.equal(core.readState().items[id]?.status, 'suppressed');
-  assert.equal(core.readState().tombstones.length, 0);
-
-  const failedCore = makeCore({ purgeCoverageVerifier: { verify: () => false } });
-  const failedSeeded = await seedTwoDayFact(failedCore);
-  const failedId = failedSeeded.receipt.itemId as string;
-  const failedRequest = await failedCore.requestForget(failedId);
-  const failed = await failedCore.confirmForgetRequest(failedRequest.requestId, OWNER_DELETION_ACTOR);
+  const originalPurge = core.purgeByIds.bind(core);
+  core.purgeByIds = async () => { throw new Error('simulated purge layer failure'); };
+  const failed = await core.confirmForgetRequest(request.requestId, OWNER_DELETION_ACTOR);
   assert.equal(failed.ok, false);
   assert.equal(failed.reasonCode, 'PURGE_INCOMPLETE');
-  assert.equal(failedCore.readState().items[failedId]?.status, 'suppressed');
+  assert.match(failed.reasonSummary ?? '', /simulated purge layer failure/);
+  assert.equal(core.readState().deletionRequests[request.requestId]?.status, 'pending');
+  assert.equal(core.readState().items[id]?.status, 'suppressed');
+  assert.equal(core.readState().tombstones.length, 0);
+  assert.equal(core.search('apples', 5).length, 0);
+  core.purgeByIds = originalPurge;
 });
 
 test('legacy content delete is request-only: exact match suppresses, never writes a tombstone or deletes', async () => {

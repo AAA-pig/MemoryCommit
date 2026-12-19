@@ -2,6 +2,8 @@
 
 Date: 2026-12-18; A2 close-out: 2026-12-19. Scope: security hardening only (two-stage forgetting, frame/evidence restrictions, endpoint-based model trust, deterministic model-access policy, tests/docs). No Task B work is included.
 
+> Task B status note (2026-12-19): this file is the frozen Task A/A2 checkpoint report. The physical-Purge and verifier-seam limitations below were closed after this checkpoint by [task-b-verified-purge.md](task-b-verified-purge.md). Read those entries as historical Task-A state.
+
 ## A2 close-out (2026-12-19)
 
 - A2.1 removed the legacy direct-delete bypass: bridge op add_tombstone, TsCoreBridge.add_tombstone and MemoryCore.addTombstone are gone. /记忆 删除 <原文> now calls request_forget_by_content / MemoryCore.requestForgetByContent, which only creates pending deletion requests for exact content matches and never writes a tombstone or purges. Tests cover the real command end to end and the absence of the old op.
@@ -156,7 +158,7 @@ Added/expanded TS tests:
 
 Python tests updated for the new contract: legacy delete command makes a request only and writes no tombstone; old backup cannot revive a request-suppressed item; FakeBridge/model trust switch tests retained. Existing tests were neither deleted nor skipped; call sites and expected reason codes were adapted to the new two-stage contract.
 
-## 6. Known limitations / Task B (not started)
+## 6. Known limitations at Task A commit (physical Purge superseded by Task B)
 
 - Physical Purge is NOT implemented. No production verifier is injected: confirmForgetRequest returns ok=false reasonCode=PURGE_INCOMPLETE and leaves the request pending and the target suppressed. The purgeCoverageVerifier injection is the future contract seam only (tests use makePurgeVerifiedCore); bridge/CLI never pass one. The verified path uses purgeByIds and makeMinimalDeletionTombstone; it is not available to ordinary production callers.
 - A2 removed the old direct-delete surfaces: no add_tombstone bridge op, no TsCoreBridge.add_tombstone and no MemoryCore.addTombstone. /记忆 删除 <原文> now only calls request_forget_by_content and reports 未删除. Existing persisted tombstones are untouched; old data is not purged.
