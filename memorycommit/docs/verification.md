@@ -263,3 +263,11 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 - Read-only bridge ops: list_supervisor_events (strict limit/kind/code validation, unknown args rejected) and summarize_supervisor_ledger (no args); Python wrappers are thin pass-throughs.
 - Gate: TS 235 passed, Python 69 passed; TS line 92.22%, branch 80.61%, function 88.92%; Python line 94.87%, branch 92.17%, combined 94.16%, main.py 100%; tools/check.py ALL PASSED (8 steps).
 - See docs/supervisor-ledger.md. No gate threshold, memory item, policy, historical archive, backup or frontend change was made.
+
+## 2026-12-19 — Increment 2 Scoped EvolutionRequest Protocol
+
+- CoreState.evolutionRequests + statuses proposed/declined/approved/executed/expired/rejected; scope {kind,targets} with sha256 canonical digest; approve and execute must present exact scopeDigest and owner private-chat actor.
+- Scope mismatch marks request rejected (EVOLUTION_SCOPE_MISMATCH); admin natural-language replies are never authorization; requestIds are single-use and non-inheritable. Explicit model refusal (modelObjection submit flag or model-actor decline) results in declined/MODEL_OBJECTION.
+- Five bridge ops submit/approve/execute/decline/list with allowlisted args and actor parsing; Python wrappers are thin pass-throughs. Supervisor Ledger records content-free kind=evolution_request events (IDs/codes only) and evolutionEvents/evolutionDecisionCodes counters.
+- Gate: TS 239 passed, Python 70 passed; TS line 91.77%, branch 80.06%, function 88.90%; Python line 94.86%, branch 91.59%, combined 94.01%, main.py 100%; tools/check.py ALL PASSED (8 steps).
+- See docs/evolution-request.md. Local Deploy Interface remains Increment 3; no gate, threshold, memory item or historical archive change.

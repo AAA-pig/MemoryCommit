@@ -321,3 +321,21 @@ def test_supervisor_readonly_bridge_wrappers():
         ("list_supervisor_events", {"limit": 4, "kind": "gate_rejection", "code": "SCHEMA_INVALID"}),
         ("summarize_supervisor_ledger", None),
     ]
+
+
+def test_evolution_request_bridge_wrappers():
+    b = Recorder()
+    actor = {"id": "owner", "isOwner": True, "authenticated": True, "channelType": "owner_dm"}
+    scope = {"kind": "supervisor_review", "targets": ["recommendation-code"]}
+    b.submit_evolution_request(actor, title="Review", rationale_code="code", scope=scope, expires_at_utc="2026-12-20T11:00:00Z", requested_by="model")
+    b.approve_evolution_request("evo_1", actor, "digest")
+    b.execute_evolution_request("evo_1", actor, "digest")
+    b.decline_evolution_request("evo_1", actor)
+    b.list_evolution_requests(actor, status="proposed", limit=5)
+    assert b.calls == [
+        ("submit_evolution_request", {"actor": actor, "title": "Review", "rationaleCode": "code", "scope": scope, "expiresAtUtc": "2026-12-20T11:00:00Z", "requestedBy": "model"}),
+        ("approve_evolution_request", {"requestId": "evo_1", "actor": actor, "scopeDigest": "digest"}),
+        ("execute_evolution_request", {"requestId": "evo_1", "actor": actor, "scopeDigest": "digest"}),
+        ("decline_evolution_request", {"requestId": "evo_1", "actor": actor}),
+        ("list_evolution_requests", {"actor": actor, "limit": 5, "status": "proposed"}),
+    ]

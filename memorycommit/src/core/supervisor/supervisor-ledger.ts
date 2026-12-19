@@ -8,11 +8,12 @@ export type SupervisorEventKind =
   | 'archive_cursor_advance'
   | 'archive_cursor_stall'
   | 'latency'
-  | 'degraded';
+  | 'degraded'
+  | 'evolution_request';
 
 export const SUPERVISOR_EVENT_KINDS: readonly SupervisorEventKind[] = [
   'gate_rejection', 'cas_block', 'tombstone_block', 'egress_block',
-  'archive_cursor_advance', 'archive_cursor_stall', 'latency', 'degraded',
+  'archive_cursor_advance', 'archive_cursor_stall', 'latency', 'degraded', 'evolution_request',
 ];
 
 export function isSupervisorEventKind(value: unknown): value is SupervisorEventKind {
@@ -41,6 +42,8 @@ export interface SupervisorLedgerCounts {
   readonly latencyTotalMs: number;
   readonly latencyMaxMs: number;
   readonly degradedEvents: number;
+  readonly evolutionEvents: number;
+  readonly evolutionDecisionCodes: Readonly<Record<string, number>>;
   readonly rejectionCodes: Readonly<Record<string, number>>;
   readonly egressBlockActions: Readonly<Record<string, number>>;
   readonly archiveStallReasons: Readonly<Record<string, number>>;
@@ -77,6 +80,7 @@ export function createEmptySupervisorLedger(): SupervisorLedgerState {
       gateRejections: 0, casBlocks: 0, tombstoneBlocks: 0, egressBlocks: 0,
       archiveCursorAdvances: 0, archiveCursorStalls: 0,
       latencySamples: 0, latencyTotalMs: 0, latencyMaxMs: 0, degradedEvents: 0,
+      evolutionEvents: 0, evolutionDecisionCodes: {},
       rejectionCodes: {}, egressBlockActions: {}, archiveStallReasons: {},
     },
   };
@@ -124,6 +128,8 @@ export function appendSupervisorEvent(
     latencyTotalMs: c.latencyTotalMs + (input.kind === 'latency' && latency !== undefined ? latency : 0),
     latencyMaxMs: input.kind === 'latency' && latency !== undefined ? Math.max(c.latencyMaxMs, latency) : c.latencyMaxMs,
     degradedEvents: c.degradedEvents + (input.kind === 'degraded' ? 1 : 0),
+    evolutionEvents: c.evolutionEvents + (input.kind === 'evolution_request' ? 1 : 0),
+    evolutionDecisionCodes: input.kind === 'evolution_request' ? increment(c.evolutionDecisionCodes, code) : c.evolutionDecisionCodes,
     rejectionCodes: input.kind === 'gate_rejection' || input.kind === 'cas_block' || input.kind === 'tombstone_block'
       ? increment(c.rejectionCodes, code) : c.rejectionCodes,
     egressBlockActions: input.kind === 'egress_block' ? increment(c.egressBlockActions, code) : c.egressBlockActions,
@@ -147,8 +153,10 @@ export interface SupervisorLedgerSummary {
     readonly archiveCursorStalls: number;
     readonly latencySamples: number;
     readonly degradedEvents: number;
+    readonly evolutionEvents: number;
   };
   readonly rejectionCodes: Readonly<Record<string, number>>;
+  readonly evolutionDecisionCodes: Readonly<Record<string, number>>;
   readonly egressBlockActions: Readonly<Record<string, number>>;
   readonly archiveStallReasons: Readonly<Record<string, number>>;
   readonly latency: { readonly samples: number; readonly totalMs: number; readonly averageMs: number; readonly maxMs: number };
@@ -166,6 +174,7 @@ export function generateSupervisorRecommendations(counters: SupervisorLedgerCoun
   if (counters.tombstoneBlocks > 0) add('review_tombstone_pressure', 'Review tombstone/suppression hits and owner confirmation flow offline; no threshold was changed.', counters.tombstoneBlocks);
   if (counters.egressBlocks > 0) add('review_egress_blocks', 'Review egress block rules and false-positive reviews offline; no audience gate was changed.', counters.egressBlocks);
   if (counters.archiveCursorStalls > 0) add('review_archive_cursor_stalls', 'Inspect archive cursor stalls by machine reason; no cursor was moved automatically.', counters.archiveCursorStalls);
+  if (counters.evolutionEvents > 0) add('review_evolution_requests', 'Review EvolutionRequest history and scope approvals offline; no request is approved or executed automatically.', counters.evolutionEvents);
   if (counters.degradedEvents > 0) add('review_degraded_paths', 'Review degraded-mode observations and model/checker health offline; no gate was relaxed.', counters.degradedEvents);
   if (counters.latencySamples > 0 && counters.latencyTotalMs / counters.latencySamples >= 1000) {
     add('review_latency_budget', 'Review slow-operation latency offline; no timeout or threshold was changed.', counters.latencySamples);
@@ -183,8 +192,9 @@ export function summarizeSupervisorLedger(state: SupervisorLedgerState): Supervi
       gateRejections: c.gateRejections, casBlocks: c.casBlocks, tombstoneBlocks: c.tombstoneBlocks,
       egressBlocks: c.egressBlocks, archiveCursorAdvances: c.archiveCursorAdvances,
       archiveCursorStalls: c.archiveCursorStalls, latencySamples: c.latencySamples, degradedEvents: c.degradedEvents,
+      evolutionEvents: c.evolutionEvents,
     },
-    rejectionCodes: { ...c.rejectionCodes }, egressBlockActions: { ...c.egressBlockActions },
+    rejectionCodes: { ...c.rejectionCodes }, evolutionDecisionCodes: { ...c.evolutionDecisionCodes }, egressBlockActions: { ...c.egressBlockActions },
     archiveStallReasons: { ...c.archiveStallReasons },
     latency: { samples: c.latencySamples, totalMs: c.latencyTotalMs, averageMs, maxMs: c.latencyMaxMs },
     recommendations: generateSupervisorRecommendations(c),

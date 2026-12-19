@@ -509,6 +509,29 @@ class TsCoreBridge:
     def set_remote_archive_extraction(self, enabled: bool) -> dict:
         return self.request("set_remote_archive_extraction", {"enabled": bool(enabled)})
 
+    def submit_evolution_request(self, actor: dict, *, title: str, rationale_code: str, scope: dict, expires_at_utc: str, requested_by: str | None = None, model_objection: bool | None = None) -> dict:
+        args: dict = {"actor": actor, "title": title, "rationaleCode": rationale_code, "scope": scope, "expiresAtUtc": expires_at_utc}
+        if requested_by is not None:
+            args["requestedBy"] = requested_by
+        if model_objection is not None:
+            args["modelObjection"] = bool(model_objection)
+        return self.request("submit_evolution_request", args)
+
+    def approve_evolution_request(self, request_id: str, actor: dict, scope_digest: str) -> dict:
+        return self.request("approve_evolution_request", {"requestId": request_id, "actor": actor, "scopeDigest": scope_digest})
+
+    def execute_evolution_request(self, request_id: str, actor: dict, scope_digest: str) -> dict:
+        return self.request("execute_evolution_request", {"requestId": request_id, "actor": actor, "scopeDigest": scope_digest})
+
+    def decline_evolution_request(self, request_id: str, actor: dict) -> dict:
+        return self.request("decline_evolution_request", {"requestId": request_id, "actor": actor})
+
+    def list_evolution_requests(self, actor: dict, status: str | None = None, limit: int = 100) -> dict:
+        args: dict = {"actor": actor, "limit": int(limit)}
+        if status is not None:
+            args["status"] = status
+        return self.request("list_evolution_requests", args)
+
     def list_supervisor_events(self, limit: int = 50, kind: str | None = None, code: str | None = None) -> dict:
         args: dict = {"limit": int(limit)}
         if kind is not None:

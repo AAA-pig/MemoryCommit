@@ -22,16 +22,17 @@ memorycommit/dist/bridge/cli.js → BridgeDispatcher → ConversationRuntime →
 cd memorycommit
 npm install
 npm run build
-npm test                       # 235 passed
+npm test                       # 239 passed
 cd ..
-.\.venv\Scripts\python.exe -m pytest -q       # 69 passed
+.\.venv\Scripts\python.exe -m pytest -q       # 70 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.87%、TS 源 92.22%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.86%、TS 源 91.77%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
 阶段汇总（A–F3 + 增量 1）：`memorycommit/docs/v1-core-release-summary.md`。
 Increment 1 Supervisor Ledger（content-free / bounded / advisory-only）：`memorycommit/docs/supervisor-ledger.md`。
+Increment 2 Scoped EvolutionRequest 协议（request → approve → execute）：`memorycommit/docs/evolution-request.md`。
 
 ## 质量门禁
 

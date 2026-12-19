@@ -26,6 +26,7 @@ import type { DeletionRequestRecord } from '../types/forget-request.js';
 import type { ModelRoutingAuditRecord } from '../../model/model-access-policy.js';
 import type { FollowUpPlan, FollowUpState } from '../types/follow-up.js';
 import { createEmptySupervisorLedger, type SupervisorLedgerState } from '../supervisor/supervisor-ledger.js';
+import type { EvolutionRequest } from '../types/evolution-request.js';
 import { CURRENT_CORE_SCHEMA_VERSION, migrateCoreState } from './schema-migrations.js';
 
 export interface StoredSnapshot {
@@ -79,6 +80,8 @@ export interface CoreState {
   followUpState: FollowUpState;
   /** Bounded content-free supervision observations; never memory content or thresholds. */
   supervisorLedger: SupervisorLedgerState;
+  /** Scoped owner-authorised EvolutionRequests; protocol records only, not deployment. */
+  evolutionRequests: Record<string, EvolutionRequest>;
   legacyClueGraph?: LegacyClueGraph;
   /** Audited owner promotions from candidate to active (batch confirm). */
   promotionAudits?: PromotionAuditEntry[];
@@ -121,6 +124,7 @@ export function createEmptyCoreState(salt: string = generateFingerprintSalt()): 
     followUpPlans: {},
     followUpState: { enabled: true, deliveredByUtcDay: {} },
     supervisorLedger: createEmptySupervisorLedger(),
+    evolutionRequests: {},
   };
 }
 

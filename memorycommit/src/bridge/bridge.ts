@@ -12,6 +12,7 @@ import { renderPromptMemoryBlock, type EgressPipelineResult } from '../core/gate
 import { listPersona } from '../core/persona/persona-manager.js';
 import { LegacyHistoryReader } from '../core/legacy-history/legacy-history-reader.js';
 import { isSupervisorEventKind } from '../core/supervisor/supervisor-ledger.js';
+import { EVOLUTION_REQUEST_STATUSES, type EvolutionActor } from '../core/types/evolution-request.js';
 
 export interface BridgeRequest {
   readonly id?: string | number | null;
@@ -66,6 +67,28 @@ function asStringArray(record: Record<string, unknown>, key: string): string[] {
 export interface BridgeTrustConfig {
   /** Server-side allowlist (from env/CLI config), never from a bridge request. */
   readonly trustedModelEndpoints?: readonly string[];
+}
+
+function evolutionActorFromArgs(args: Record<string, unknown>): EvolutionActor {
+  const raw = asRecord(args.actor, 'actor');
+  const id = asString(raw, 'id');
+  const channelType = raw.channelType === undefined ? '' : raw.channelType;
+  if (typeof channelType !== 'string') throw new BridgeInputError('actor.channelType must be a string.');
+  const actorType = raw.actorType;
+  if (actorType !== undefined && actorType !== 'owner' && actorType !== 'model' && actorType !== 'supervisor') {
+    throw new BridgeInputError('actor.actorType is invalid.');
+  }
+  if (raw.isOwner !== undefined && typeof raw.isOwner !== 'boolean') throw new BridgeInputError('actor.isOwner must be boolean.');
+  if (raw.authenticated !== undefined && typeof raw.authenticated !== 'boolean') throw new BridgeInputError('actor.authenticated must be boolean.');
+  return {
+    id, isOwner: raw.isOwner === true, authenticated: raw.authenticated === true, channelType,
+    ...(actorType !== undefined ? { actorType } : {}),
+  };
+}
+
+function rejectUnknownBridgeArgs(args: Record<string, unknown>, allowed: readonly string[], op: string): void {
+  const bad = Object.keys(args).find((key) => !allowed.includes(key));
+  if (bad !== undefined) throw new BridgeInputError(`Unknown field for ${op}: ${bad}.`);
 }
 
 function contextFromArgs(args: Record<string, unknown>, trustedModelEndpoints: readonly string[] = []): EgressContext {
@@ -255,6 +278,49 @@ export class BridgeDispatcher {
 
       case 'set_remote_archive_extraction':
         return { remoteArchiveExtractionEnabled: await this.core.setRemoteArchiveExtractionEnabled(args.enabled === true) };
+
+      case 'submit_evolution_request': {
+        rejectUnknownBridgeArgs(args, ['actor', 'requestedBy', 'title', 'rationaleCode', 'scope', 'expiresAtUtc', 'modelObjection'], 'submit_evolution_request');
+        if (args.requestedBy !== undefined && args.requestedBy !== 'owner' && args.requestedBy !== 'model' && args.requestedBy !== 'supervisor') {
+          throw new BridgeInputError('requestedBy is invalid.');
+        }
+        if (args.modelObjection !== undefined && typeof args.modelObjection !== 'boolean') throw new BridgeInputError('modelObjection must be boolean.');
+        return this.core.submitEvolutionRequest({
+          ...(args.requestedBy !== undefined ? { requestedBy: args.requestedBy as 'owner' | 'model' | 'supervisor' } : {}),
+          title: asString(args, 'title'), rationaleCode: asString(args, 'rationaleCode'),
+          scope: args.scope, expiresAtUtc: asString(args, 'expiresAtUtc'),
+          ...(args.modelObjection !== undefined ? { modelObjection: args.modelObjection } : {}),
+        }, evolutionActorFromArgs(args));
+      }
+
+      case 'approve_evolution_request': {
+        rejectUnknownBridgeArgs(args, ['actor', 'requestId', 'scopeDigest'], 'approve_evolution_request');
+        return this.core.approveEvolutionRequest(asString(args, 'requestId'), evolutionActorFromArgs(args), asString(args, 'scopeDigest'));
+      }
+
+      case 'execute_evolution_request': {
+        rejectUnknownBridgeArgs(args, ['actor', 'requestId', 'scopeDigest'], 'execute_evolution_request');
+        return this.core.executeEvolutionRequest(asString(args, 'requestId'), evolutionActorFromArgs(args), asString(args, 'scopeDigest'));
+      }
+
+      case 'decline_evolution_request': {
+        rejectUnknownBridgeArgs(args, ['actor', 'requestId'], 'decline_evolution_request');
+        return this.core.declineEvolutionRequest(asString(args, 'requestId'), evolutionActorFromArgs(args));
+      }
+
+      case 'list_evolution_requests': {
+        rejectUnknownBridgeArgs(args, ['actor', 'status', 'limit'], 'list_evolution_requests');
+        if (args.status !== undefined && !(EVOLUTION_REQUEST_STATUSES as readonly string[]).includes(args.status as string)) {
+          throw new BridgeInputError('status is not a known EvolutionRequest status.');
+        }
+        if (args.limit !== undefined && (!Number.isInteger(args.limit) || (args.limit as number) < 1 || (args.limit as number) > 100)) {
+          throw new BridgeInputError('limit must be an integer between 1 and 100.');
+        }
+        return this.core.listEvolutionRequests(evolutionActorFromArgs(args), {
+          ...(args.status !== undefined ? { status: args.status as typeof EVOLUTION_REQUEST_STATUSES[number] } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit as number } : {}),
+        });
+      }
 
       case 'list_supervisor_events': {
         const queryKeys = Object.keys(args);

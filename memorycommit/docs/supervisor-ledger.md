@@ -1,5 +1,7 @@
 # Increment 1 — Supervisor Ledger
 
+> Increment 2 update: Supervisor Ledger also records content-free `evolution_request` events and evolution counters; see `evolution-request.md`.
+
 Base: d20ef200c6869748138290d484c287a8170ba94f. Scope: bounded content-free observability and advisory-only recommendations; no gate, threshold or policy change.
 
 ## Contract

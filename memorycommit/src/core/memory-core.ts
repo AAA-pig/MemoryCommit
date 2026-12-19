@@ -30,6 +30,24 @@ import {
   type SupervisorEventKind,
   type SupervisorLedgerSummary,
 } from './supervisor/supervisor-ledger.js';
+import {
+  EVOLUTION_MAX_EXPIRY_DAYS,
+  EVOLUTION_MAX_TITLE_CHARS,
+  evolutionScopeDigest,
+  isEvolutionMachineCode,
+  isModelEvolutionActor,
+  isOwnerEvolutionActor,
+  validateEvolutionScope,
+} from './evolution/evolution-request.js';
+import { EVOLUTION_REQUEST_STATUSES } from './types/evolution-request.js';
+import type {
+  EvolutionActor,
+  EvolutionRequest,
+  EvolutionRequestListOutcome,
+  EvolutionRequestOrigin,
+  EvolutionRequestOutcome,
+  EvolutionRequestStatus,
+} from './types/evolution-request.js';
 import type { MemoryItem, MemorySource, SourceProvenance, EvidenceSpan } from './types/source-item.js';
 import type { PersonaEntry, SuppressionRecord, TombstoneRecord } from './types/ledger-egress.js';
 import type { StorageLayoutConfig } from './types/storage-layout.js';
@@ -1512,6 +1530,215 @@ export class MemoryCore {
         ...nextDue(),
       };
     });
+  }
+
+
+  private appendEvolutionAudit(draft: CoreState, requestId: string, code: string, now: string): void {
+    draft.supervisorLedger = appendSupervisorLedgerEvent(draft.supervisorLedger, {
+      atUtc: now, kind: 'evolution_request', code, refIds: [requestId],
+    });
+  }
+
+  private async denyEvolutionAccess(requestId: string | undefined, now: string): Promise<void> {
+    await this.recordSupervisorEvent({
+      atUtc: now, kind: 'evolution_request', code: 'owner_required',
+      ...(requestId !== undefined ? { refIds: [requestId] } : {}),
+    });
+  }
+
+  async submitEvolutionRequest(
+    input: {
+      readonly requestedBy?: EvolutionRequestOrigin;
+      readonly title: string;
+      readonly rationaleCode: string;
+      readonly scope: unknown;
+      readonly expiresAtUtc: string;
+      readonly modelObjection?: boolean;
+    },
+    actor: EvolutionActor,
+  ): Promise<EvolutionRequestOutcome> {
+    const now = this.nowFn();
+    if (!isOwnerEvolutionActor(actor)) {
+      await this.denyEvolutionAccess(undefined, now);
+      return { ok: false, reasonCode: 'OWNER_CHANNEL_REQUIRED', reasonSummary: 'Only the authenticated owner private-chat actor may submit an EvolutionRequest.' };
+    }
+    const title = (input.title ?? '').trim();
+    if (title.length === 0 || title.length > EVOLUTION_MAX_TITLE_CHARS) {
+      return { ok: false, reasonCode: 'EVOLUTION_INPUT_INVALID', reasonSummary: 'title must be 1..200 chars.' };
+    }
+    if (!isEvolutionMachineCode(input.rationaleCode)) {
+      return { ok: false, reasonCode: 'EVOLUTION_INPUT_INVALID', reasonSummary: 'rationaleCode must be a machine code.' };
+    }
+    const requestedBy = input.requestedBy ?? 'owner';
+    if (requestedBy !== 'owner' && requestedBy !== 'model' && requestedBy !== 'supervisor') {
+      return { ok: false, reasonCode: 'EVOLUTION_INPUT_INVALID', reasonSummary: 'requestedBy must be owner, model or supervisor.' };
+    }
+    const normalized = validateEvolutionScope(input.scope);
+    if (!normalized.ok || normalized.scope === undefined) {
+      return { ok: false, reasonCode: 'EVOLUTION_INPUT_INVALID', reasonSummary: 'Evolution scope is invalid: ' + normalized.reason };
+    }
+    const normalizedScope = normalized.scope;
+    const nowMs = Date.parse(now);
+    const expiresMs = Date.parse(input.expiresAtUtc);
+    if (!Number.isFinite(nowMs) || !Number.isFinite(expiresMs) || expiresMs <= nowMs) {
+      return { ok: false, reasonCode: 'EVOLUTION_INPUT_INVALID', reasonSummary: 'expiresAtUtc must be a future ISO instant.' };
+    }
+    if (expiresMs - nowMs > EVOLUTION_MAX_EXPIRY_DAYS * 86_400_000) {
+      return { ok: false, reasonCode: 'EVOLUTION_INPUT_INVALID', reasonSummary: 'EvolutionRequest expiry is limited to 30 days.' };
+    }
+    return this.store.transact((draft) => {
+      const requestId = nextStateId(draft, 'evo');
+      const scope = normalizedScope;
+      const digest = evolutionScopeDigest(scope);
+      const modelObjection = input.modelObjection === true;
+      const request: EvolutionRequest = {
+        requestId, createdAtUtc: now, expiresAtUtc: new Date(expiresMs).toISOString(),
+        requestedBy, title, rationaleCode: input.rationaleCode, scope, scopeDigest: digest,
+        status: modelObjection ? 'declined' : 'proposed',
+        ...(modelObjection ? { decidedAtUtc: now, decidedBy: actor.id, decisionCode: 'MODEL_OBJECTION' } : {}),
+      };
+      draft.evolutionRequests[requestId] = request;
+      this.appendEvolutionAudit(draft, requestId, modelObjection ? 'model_objection_submitted' : 'submitted', now);
+      return { ok: true, requestId, status: request.status, request };
+    });
+  }
+
+  async approveEvolutionRequest(requestId: string, actor: EvolutionActor, scopeDigest: string): Promise<EvolutionRequestOutcome> {
+    const now = this.nowFn();
+    if (!isOwnerEvolutionActor(actor)) {
+      await this.denyEvolutionAccess(requestId, now);
+      return { ok: false, requestId, reasonCode: 'OWNER_CHANNEL_REQUIRED', reasonSummary: 'Only the authenticated owner private-chat actor may approve an EvolutionRequest.' };
+    }
+    return this.store.transact((draft) => {
+      const current = draft.evolutionRequests[requestId];
+      if (current === undefined) return { ok: false, requestId, reasonCode: 'EVOLUTION_REQUEST_NOT_FOUND', reasonSummary: 'EvolutionRequest was not found.' };
+      if (current.status === 'expired' || ((current.status === 'proposed' || current.status === 'approved') && Date.parse(current.expiresAtUtc) <= Date.parse(now))) {
+        if (current.status !== 'expired') {
+          draft.evolutionRequests[requestId] = { ...current, status: 'expired', decidedAtUtc: now, decisionCode: 'TTL_EXPIRED' };
+          this.appendEvolutionAudit(draft, requestId, 'expired', now);
+        }
+        return { ok: false, requestId, status: 'expired', reasonCode: 'EVOLUTION_EXPIRED', reasonSummary: 'EvolutionRequest has expired.' };
+      }
+      if (current.status !== 'proposed') {
+        this.appendEvolutionAudit(draft, requestId, 'invalid_transition', now);
+        return { ok: false, requestId, status: current.status, reasonCode: 'EVOLUTION_INVALID_TRANSITION', reasonSummary: 'Only a proposed EvolutionRequest can be approved.' };
+      }
+      if (scopeDigest !== current.scopeDigest) {
+        const rejected: EvolutionRequest = { ...current, status: 'rejected', rejectedAtUtc: now, rejectionCode: 'EVOLUTION_SCOPE_MISMATCH' };
+        draft.evolutionRequests[requestId] = rejected;
+        this.appendEvolutionAudit(draft, requestId, 'scope_mismatch', now);
+        return { ok: false, requestId, status: 'rejected', reasonCode: 'EVOLUTION_SCOPE_MISMATCH', reasonSummary: 'The approval scope does not match the declared request scope.' };
+      }
+      const approved: EvolutionRequest = { ...current, status: 'approved', decidedAtUtc: now, decidedBy: actor.id, decisionCode: 'OWNER_APPROVED' };
+      draft.evolutionRequests[requestId] = approved;
+      this.appendEvolutionAudit(draft, requestId, 'approved', now);
+      return { ok: true, requestId, status: 'approved', request: approved };
+    });
+  }
+
+  async executeEvolutionRequest(requestId: string, actor: EvolutionActor, scopeDigest: string): Promise<EvolutionRequestOutcome> {
+    const now = this.nowFn();
+    if (!isOwnerEvolutionActor(actor)) {
+      await this.denyEvolutionAccess(requestId, now);
+      return { ok: false, requestId, reasonCode: 'OWNER_CHANNEL_REQUIRED', reasonSummary: 'Only the authenticated owner private-chat actor may execute an EvolutionRequest.' };
+    }
+    return this.store.transact((draft) => {
+      const current = draft.evolutionRequests[requestId];
+      if (current === undefined) return { ok: false, requestId, reasonCode: 'EVOLUTION_REQUEST_NOT_FOUND', reasonSummary: 'EvolutionRequest was not found.' };
+      if (current.status === 'executed') {
+        this.appendEvolutionAudit(draft, requestId, 'already_executed', now);
+        return { ok: false, requestId, status: 'executed', reasonCode: 'EVOLUTION_ALREADY_EXECUTED', reasonSummary: 'An executed EvolutionRequest is single-use and cannot run again.' };
+      }
+      if (current.status === 'expired' || ((current.status === 'proposed' || current.status === 'approved') && Date.parse(current.expiresAtUtc) <= Date.parse(now))) {
+        if (current.status !== 'expired') {
+          draft.evolutionRequests[requestId] = { ...current, status: 'expired', decidedAtUtc: now, decisionCode: 'TTL_EXPIRED' };
+          this.appendEvolutionAudit(draft, requestId, 'expired', now);
+        }
+        return { ok: false, requestId, status: 'expired', reasonCode: 'EVOLUTION_EXPIRED', reasonSummary: 'EvolutionRequest has expired.' };
+      }
+      if (current.status !== 'approved') {
+        this.appendEvolutionAudit(draft, requestId, 'invalid_transition', now);
+        return { ok: false, requestId, status: current.status, reasonCode: 'EVOLUTION_INVALID_TRANSITION', reasonSummary: 'Only an approved EvolutionRequest can be executed.' };
+      }
+      if (scopeDigest !== current.scopeDigest) {
+        const rejected: EvolutionRequest = { ...current, status: 'rejected', rejectedAtUtc: now, rejectionCode: 'EVOLUTION_SCOPE_MISMATCH' };
+        draft.evolutionRequests[requestId] = rejected;
+        this.appendEvolutionAudit(draft, requestId, 'scope_mismatch', now);
+        return { ok: false, requestId, status: 'rejected', reasonCode: 'EVOLUTION_SCOPE_MISMATCH', reasonSummary: 'Execution scope does not match the approved requestId scope.' };
+      }
+      const executed: EvolutionRequest = {
+        ...current, status: 'executed', executedAtUtc: now, executedBy: actor.id,
+        executionCount: (current.executionCount ?? 0) + 1,
+      };
+      draft.evolutionRequests[requestId] = executed;
+      this.appendEvolutionAudit(draft, requestId, 'executed', now);
+      return { ok: true, requestId, status: 'executed', request: executed };
+    });
+  }
+
+  async declineEvolutionRequest(requestId: string, actor: EvolutionActor): Promise<EvolutionRequestOutcome> {
+    const now = this.nowFn();
+    const owner = isOwnerEvolutionActor(actor);
+    const model = isModelEvolutionActor(actor);
+    if (!owner && !model) {
+      await this.denyEvolutionAccess(requestId, now);
+      return { ok: false, requestId, reasonCode: 'OWNER_CHANNEL_REQUIRED', reasonSummary: 'Only the authenticated owner or an authenticated model objection may decline an EvolutionRequest.' };
+    }
+    return this.store.transact((draft) => {
+      const current = draft.evolutionRequests[requestId];
+      if (current === undefined) return { ok: false, requestId, reasonCode: 'EVOLUTION_REQUEST_NOT_FOUND', reasonSummary: 'EvolutionRequest was not found.' };
+      if (['declined', 'executed', 'expired', 'rejected'].includes(current.status)) {
+        this.appendEvolutionAudit(draft, requestId, 'invalid_transition', now);
+        return { ok: false, requestId, status: current.status, reasonCode: 'EVOLUTION_INVALID_TRANSITION', reasonSummary: 'Only a proposed or approved EvolutionRequest can be declined.' };
+      }
+      if (Date.parse(current.expiresAtUtc) <= Date.parse(now)) {
+        draft.evolutionRequests[requestId] = { ...current, status: 'expired', decidedAtUtc: now, decisionCode: 'TTL_EXPIRED' };
+        this.appendEvolutionAudit(draft, requestId, 'expired', now);
+        return { ok: false, requestId, status: 'expired', reasonCode: 'EVOLUTION_EXPIRED', reasonSummary: 'EvolutionRequest has expired.' };
+      }
+      const decisionCode = owner ? 'OWNER_DECLINED' : 'MODEL_OBJECTION';
+      const declined: EvolutionRequest = { ...current, status: 'declined', decidedAtUtc: now, decidedBy: actor.id, decisionCode };
+      draft.evolutionRequests[requestId] = declined;
+      this.appendEvolutionAudit(draft, requestId, owner ? 'declined_owner' : 'declined_model_objection', now);
+      return { ok: true, requestId, status: 'declined', request: declined };
+    });
+  }
+
+  async expireEvolutionRequests(now = this.nowFn()): Promise<string[]> {
+    const nowMs = Date.parse(now);
+    const state = this.store.read();
+    if (!Object.values(state.evolutionRequests).some((request) =>
+      (request.status === 'proposed' || request.status === 'approved') && Date.parse(request.expiresAtUtc) <= nowMs)) return [];
+    return this.store.transact((draft) => {
+      const expired: string[] = [];
+      for (const [id, request] of Object.entries(draft.evolutionRequests)) {
+        if ((request.status === 'proposed' || request.status === 'approved') && Date.parse(request.expiresAtUtc) <= nowMs) {
+          draft.evolutionRequests[id] = { ...request, status: 'expired', decidedAtUtc: now, decisionCode: 'TTL_EXPIRED' };
+          this.appendEvolutionAudit(draft, id, 'expired', now);
+          expired.push(id);
+        }
+      }
+      return expired.sort();
+    });
+  }
+
+  async listEvolutionRequests(
+    actor: EvolutionActor,
+    filter: { readonly status?: EvolutionRequestStatus; readonly limit?: number } = {},
+  ): Promise<EvolutionRequestListOutcome> {
+    if (!isOwnerEvolutionActor(actor)) {
+      await this.denyEvolutionAccess(undefined, this.nowFn());
+      return { ok: false, reasonCode: 'OWNER_CHANNEL_REQUIRED' };
+    }
+    if (filter.status !== undefined && !(EVOLUTION_REQUEST_STATUSES as readonly string[]).includes(filter.status)) return { ok: false, reasonCode: 'EVOLUTION_INPUT_INVALID' };
+    if (filter.limit !== undefined && (!Number.isInteger(filter.limit) || filter.limit < 1 || filter.limit > 100)) return { ok: false, reasonCode: 'EVOLUTION_INPUT_INVALID' };
+    await this.expireEvolutionRequests();
+    const limit = filter.limit === undefined ? 100 : filter.limit;
+    const requests = Object.values(this.store.read().evolutionRequests)
+      .filter((request) => filter.status === undefined || request.status === filter.status)
+      .sort((a, b) => a.createdAtUtc.localeCompare(b.createdAtUtc) || a.requestId.localeCompare(b.requestId))
+      .slice(-limit);
+    return { ok: true, requests };
   }
 
   async runEgress(input: EgressPipelineInput): Promise<EgressPipelineResult> {

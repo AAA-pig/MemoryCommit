@@ -29,6 +29,7 @@ export function migrateCoreState(raw: unknown): CoreState {
     modelRoutingAuditLog: Array.isArray(raw.modelRoutingAuditLog) ? raw.modelRoutingAuditLog : [],
     followUpPlans: isRecord(raw.followUpPlans) ? raw.followUpPlans : {},
     supervisorLedger: isRecord(raw.supervisorLedger) ? raw.supervisorLedger as unknown as SupervisorLedgerState : createEmptySupervisorLedger(),
+    evolutionRequests: isRecord(raw.evolutionRequests) ? raw.evolutionRequests : {},
     followUpState: isRecord(raw.followUpState)
       ? {
           enabled: raw.followUpState.enabled !== false,
