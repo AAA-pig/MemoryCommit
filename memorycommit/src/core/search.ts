@@ -23,6 +23,11 @@ export interface SearchMemoryOptions {
   readonly suppressions?: readonly SuppressionRecord[];
   readonly salt?: string;
   readonly clueGraph?: LegacyClueGraph;
+  /** Tuned retrieval knobs; omitted values retain the frozen v1 defaults. */
+  readonly minScoreThreshold?: number;
+  readonly halfLifeDays?: number;
+  readonly halfLifeAccessBoost?: number;
+  readonly maxHalfLifeFactor?: number;
 }
 
 export const HALF_LIFE_DAYS = 30;
@@ -96,20 +101,38 @@ export function bm25Scores(
   return scores;
 }
 
-export function effectiveHalfLife(baseHalfLife: number = HALF_LIFE_DAYS, accessCount = 0): number {
+export function effectiveHalfLife(
+  baseHalfLife: number = HALF_LIFE_DAYS,
+  accessCount = 0,
+  accessBoost: number = HALF_LIFE_ACCESS_BOOST,
+  maxFactor: number = MAX_HALF_LIFE_FACTOR,
+): number {
   const base = Math.max(1e-6, Number.isFinite(baseHalfLife) ? baseHalfLife : HALF_LIFE_DAYS);
   const n = Math.max(0, Math.trunc(Number.isFinite(accessCount) ? accessCount : 0));
-  const factor = 1 + Math.log2(1 + n) * HALF_LIFE_ACCESS_BOOST;
-  return Math.min(base * factor, base * MAX_HALF_LIFE_FACTOR);
+  const boost = Number.isFinite(accessBoost) ? Math.max(0, accessBoost) : HALF_LIFE_ACCESS_BOOST;
+  const cap = Number.isFinite(maxFactor) ? Math.max(1, maxFactor) : MAX_HALF_LIFE_FACTOR;
+  const factor = 1 + Math.log2(1 + n) * boost;
+  return Math.min(base * factor, base * cap);
 }
 
 /** 30-day half-life; access count stretches the half-life logarithmically (capped 5x). */
-export function timeDecay(createdAtUtc: string, nowUtc: string, accessCount = 0): number {
+export function timeDecay(
+  createdAtUtc: string,
+  nowUtc: string,
+  accessCount = 0,
+  tuning: { readonly halfLifeDays?: number; readonly halfLifeAccessBoost?: number; readonly maxHalfLifeFactor?: number } = {},
+): number {
   const created = Date.parse(createdAtUtc);
   const now = Date.parse(nowUtc);
   if (Number.isNaN(created) || Number.isNaN(now)) return 1;
   const ageDays = Math.max(0, (now - created) / 86_400_000);
-  return Math.pow(0.5, ageDays / Math.max(1e-6, effectiveHalfLife(HALF_LIFE_DAYS, accessCount)));
+  const halfLife = effectiveHalfLife(
+    tuning.halfLifeDays ?? HALF_LIFE_DAYS,
+    accessCount,
+    tuning.halfLifeAccessBoost ?? HALF_LIFE_ACCESS_BOOST,
+    tuning.maxHalfLifeFactor ?? MAX_HALF_LIFE_FACTOR,
+  );
+  return Math.pow(0.5, ageDays / Math.max(1e-6, halfLife));
 }
 
 const SEARCHABLE_STATUSES: ReadonlySet<string> = new Set(['active', 'candidate', 'contested']);
@@ -159,7 +182,7 @@ export function searchMemoryItems(
     }
     const clueHit = clueHits.get(item.id);
     if (s <= 0 && clueHit === undefined) continue;
-    const decay = timeDecay(item.createdAtUtc, options.nowUtc, item.accessCount ?? 0);
+    const decay = timeDecay(item.createdAtUtc, options.nowUtc, item.accessCount ?? 0, options);
     const workingBoost = item.workingTier === 1 ? 1 : 0;
     const importance = Math.max(0, Math.min(1, item.importanceHint ?? 0.5));
     let score = s * decay + decay * 0.05 * (1 + workingBoost) + importance * 0.02;
@@ -194,7 +217,7 @@ export function searchMemoryItems(
         for (const link of adjacency.get(seed.item.id) ?? []) {
           const neighbor = eligibleById.get(link.to);
           if (neighbor === undefined) continue;
-          const decay = timeDecay(neighbor.createdAtUtc, options.nowUtc, neighbor.accessCount ?? 0);
+          const decay = timeDecay(neighbor.createdAtUtc, options.nowUtc, neighbor.accessCount ?? 0, options);
           const candidateScore = seed.score * 0.35 * link.strength * decay * (depth === 1 ? 1 : 0.5)
             * (neighbor.status === 'contested' ? 0.3 : 1);
           if (!Number.isFinite(candidateScore) || candidateScore <= 0) continue;
@@ -213,10 +236,12 @@ export function searchMemoryItems(
     }
   }
 
-  return [...byId.values()]
+  const threshold = options.minScoreThreshold ?? 0;
+  const hits = [...byId.values()]
     .map(({ item, score, match, clue }): MemorySearchHit => ({
       item, score, ...(match !== undefined ? { match } : {}), ...(clue !== undefined ? { clue } : {}),
-    }))
+    }));
+  return (threshold > 0 ? hits.filter((hit) => hit.score >= threshold) : hits)
     .sort((a, b) => b.score - a.score || b.item.updatedAtUtc.localeCompare(a.item.updatedAtUtc))
     .slice(0, options.limit ?? 10);
 }

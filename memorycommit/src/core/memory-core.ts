@@ -156,6 +156,7 @@ import { resolveDualTime } from './dual-time.js';
 import type { MemoryRelationship, RelationshipTraversalNode, RelationshipType } from './types/relationship.js';
 import type { ConversationArchive } from './archive/conversation-archive.js';
 import { traverseRelationships } from './relationship-graph.js';
+import { resolveRetrievalConfig, type RetrievalInjectionConfigV1 } from './retrieval-config.js';
 
 export interface MemoryCoreOptions {
   readonly store: TransactionalStore;
@@ -171,6 +172,8 @@ export interface MemoryCoreOptions {
   readonly storageLayout?: StorageLayoutConfig;
   /** Server-side candidate routes + endpoint allowlist for deterministic Dreaming model routing. */
   readonly dreamingModelRouting?: DreamingModelRoutingConfig;
+  /** Frozen versioned retrieval/injection defaults; omitted values resolve from the v1 config file. */
+  readonly retrievalConfig?: RetrievalInjectionConfigV1;
 }
 
 export interface RecordSourceInput {
@@ -322,10 +325,12 @@ export class MemoryCore {
   private readonly archive: ConversationArchive | undefined;
   private readonly managedArtifacts: ManagedArtifactPurge | undefined;
   private readonly storageLayout: StorageLayoutConfig;
+  private readonly retrievalConfig: RetrievalInjectionConfigV1;
   private readonly dreamingModelRouting: DreamingModelRoutingConfig | undefined;
 
   constructor(options: MemoryCoreOptions) {
     this.store = options.store;
+    this.retrievalConfig = options.retrievalConfig ?? resolveRetrievalConfig();
     this.policy = options.policy ?? DEFAULT_POLICY;
     this.nowFn = options.nowUtc ?? (() => new Date().toISOString());
     this.localModel = options.localModel;
@@ -997,11 +1002,16 @@ export class MemoryCore {
    */
   search(query: string, limit = 10): MemorySearchHit[] {
     const state = this.store.read();
+    const tuning = this.retrievalConfig.retrieval;
     return searchMemoryItems(Object.values(state.items), query, {
       nowUtc: this.nowFn(),
       limit,
       suppressions: state.suppressions,
       salt: state.salt,
+      minScoreThreshold: tuning.min_score_threshold,
+      halfLifeDays: tuning.half_life_days,
+      halfLifeAccessBoost: tuning.half_life_access_boost,
+      maxHalfLifeFactor: tuning.max_half_life_factor,
     });
   }
 
@@ -1069,7 +1079,13 @@ export class MemoryCore {
   ): Promise<{ result: EgressPipelineResult; selectedIds: string[]; stats: InjectionBudgetStats }> {
     const now = this.nowFn();
     const state = this.store.read();
-    const outcome = budgetInjectionResult(result, state.injectionRecency ?? {}, now, options);
+    const defaults = this.retrievalConfig.injection;
+    const outcome = budgetInjectionResult(result, state.injectionRecency ?? {}, now, {
+      slots: options.slots ?? defaults.slots,
+      maxChars: options.maxChars ?? defaults.max_chars,
+      cooldownMinutes: options.cooldownMinutes ?? defaults.cooldown_minutes,
+      maxItemChars: options.maxItemChars ?? defaults.max_item_chars,
+    });
     if (recordInjection && outcome.selectedIds.length > 0) {
       await this.store.transact((draft) => {
         const rec = { ...(draft.injectionRecency ?? {}) };

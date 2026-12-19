@@ -32,14 +32,34 @@ EXPORT_DIR = DATA_DIR / "exports"
 OWNER_UMOS = frozenset(x.strip() for x in os.environ.get("JJ_MEMORY_OWNERS", "").split(",") if x.strip())
 _OWNERS_CACHE: dict = {"text": None, "umos": OWNER_UMOS}
 OWNER_DENY_TEXT = "不可用：记忆账本只在用户和助手的私聊里开放。"
-# Measured on 200 real historical user messages (see docs/injection-budget-tuning.md).
-# Cooldown is still a configurable provisional default — it was not part of that sweep.
+# Frozen v1 config defaults; JJ_MEMORY_* env overrides remain highest precedence.
+def _load_injection_defaults() -> tuple[int, int, float]:
+    fallback = (4, 420, 25)
+    configured = os.environ.get("JJ_MEMORY_RETRIEVAL_CONFIG", "").strip()
+    path = Path(configured) if configured else Path(__file__).resolve().parent / "memorycommit" / "config" / "retrieval-injection.v1.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 4, 420, 25.0
+    try:
+        if raw.get("schema") != "memorycommit-retrieval-injection/v1" or raw.get("version") != 1:
+            return 4, 420, 25.0
+        injection = raw.get("injection") or {}
+        slots, max_chars, cooldown = int(injection["slots"]), int(injection["max_chars"]), float(injection["cooldown_minutes"])
+        if slots < 1 or max_chars < 1 or cooldown < 0:
+            return 4, 420, 25.0
+        return slots, max_chars, cooldown
+    except (KeyError, TypeError, ValueError):
+        return 4, 420, 25.0
+
+
+_DEFAULT_INJECT = _load_injection_defaults()
 try:
-    INJECT_SLOTS = max(1, int(os.environ.get("JJ_MEMORY_INJECT_SLOTS", "4") or 4))
-    INJECT_MAX_CHARS = max(80, int(os.environ.get("JJ_MEMORY_INJECT_MAX_CHARS", "420") or 420))
-    INJECT_COOLDOWN_MINUTES = max(0.0, float(os.environ.get("JJ_MEMORY_INJECT_COOLDOWN_MINUTES", "25") or 25))
+    INJECT_SLOTS = max(1, int(os.environ.get("JJ_MEMORY_INJECT_SLOTS", str(_DEFAULT_INJECT[0])) or _DEFAULT_INJECT[0]))
+    INJECT_MAX_CHARS = max(80, int(os.environ.get("JJ_MEMORY_INJECT_MAX_CHARS", str(_DEFAULT_INJECT[1])) or _DEFAULT_INJECT[1]))
+    INJECT_COOLDOWN_MINUTES = max(0.0, float(os.environ.get("JJ_MEMORY_INJECT_COOLDOWN_MINUTES", str(_DEFAULT_INJECT[2])) or _DEFAULT_INJECT[2]))
 except ValueError:
-    INJECT_SLOTS, INJECT_MAX_CHARS, INJECT_COOLDOWN_MINUTES = 4, 420, 25
+    INJECT_SLOTS, INJECT_MAX_CHARS, INJECT_COOLDOWN_MINUTES = _DEFAULT_INJECT
 
 
 def _load_owners() -> frozenset:

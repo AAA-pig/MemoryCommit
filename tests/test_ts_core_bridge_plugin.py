@@ -935,3 +935,24 @@ def test_confirm_receipt_discloses_external_exclusions_and_post_purge_backup(plu
     assert "已核验层：primary-state, conversation-archive" in out
     assert "sealed legacy archive/database" in out and "other external copies" in out
     assert "Post-purge backup" in out and "checksumVerified=True" in out
+
+
+def test_retrieval_config_file_sets_injection_defaults_with_env_override(monkeypatch, tmp_path):
+    config = json.loads((PLUGIN_DIR / "memorycommit" / "config" / "retrieval-injection.v1.json").read_text(encoding="utf-8"))
+    config["injection"] = {**config["injection"], "slots": 7, "max_chars": 512, "cooldown_minutes": 12.5}
+    path = tmp_path / "retrieval-custom.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setenv("JJ_MEMORY_RETRIEVAL_CONFIG", str(path))
+    monkeypatch.delenv("JJ_MEMORY_INJECT_SLOTS", raising=False)
+    monkeypatch.delenv("JJ_MEMORY_INJECT_MAX_CHARS", raising=False)
+    monkeypatch.delenv("JJ_MEMORY_INJECT_COOLDOWN_MINUTES", raising=False)
+    importlib.reload(ti)
+    try:
+        assert (ti.INJECT_SLOTS, ti.INJECT_MAX_CHARS, ti.INJECT_COOLDOWN_MINUTES) == (7, 512, 12.5)
+        monkeypatch.setenv("JJ_MEMORY_INJECT_SLOTS", "3")
+        importlib.reload(ti)
+        assert (ti.INJECT_SLOTS, ti.INJECT_MAX_CHARS, ti.INJECT_COOLDOWN_MINUTES) == (3, 512, 12.5)
+    finally:
+        monkeypatch.delenv("JJ_MEMORY_RETRIEVAL_CONFIG", raising=False)
+        monkeypatch.delenv("JJ_MEMORY_INJECT_SLOTS", raising=False)
+        importlib.reload(ti)

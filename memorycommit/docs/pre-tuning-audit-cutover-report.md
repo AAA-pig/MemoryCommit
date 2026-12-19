@@ -112,3 +112,8 @@ Raw sample line (random fixture salt means the state hash differs per run):
 - **Soft negatives**: ≥30 required before tuning; not established, so tuning remains closed. Hard negatives (leakage, privilege escalation, tombstone resurrection, at least one per red-team case) are a separate zero-failure gate and do not count toward 30.
 - Human-governed settings remain frozen and are not in config: admission thresholds, D0–D3, confirmation quotas, tombstone TTL, purge scope, leak rules, model trust allowlist, golden set.
 - BM25 `k1=1.5`, `b=0.75` remain untouched constants.
+
+
+## 5. Final engineering gate after config externalization
+
+TS 295 passed (287 pre-config + 4 cutover drill + 4 config tests); Python 81 passed (79 baseline + golden invalidation + config defaults test). `npm run typecheck` exit 0; `npm test` exit 0; `pytest -q` exit 0; `tools/check.py` ALL PASSED (8 steps). TS coverage 92.11% line / 80.17% branch / 89.65% function; Python line 94.19% / branch 90.57% / combined 93.25%; main.py 100%. These remain engineering gate values, not a tuning baseline.

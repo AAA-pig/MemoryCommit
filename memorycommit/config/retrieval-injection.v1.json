@@ -1,0 +1,17 @@
+{
+  "schema": "memorycommit-retrieval-injection/v1",
+  "version": 1,
+  "status": "frozen",
+  "retrieval": {
+    "min_score_threshold": 0,
+    "half_life_days": 30,
+    "half_life_access_boost": 0.5,
+    "max_half_life_factor": 5
+  },
+  "injection": {
+    "slots": 4,
+    "max_chars": 420,
+    "max_item_chars": 80,
+    "cooldown_minutes": 25
+  }
+}
