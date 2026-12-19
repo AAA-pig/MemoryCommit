@@ -24,6 +24,7 @@ import type { MemoryRelationship } from '../types/relationship.js';
 import type { ConversationSessionState } from '../types/conversation.js';
 import type { DeletionRequestRecord } from '../types/forget-request.js';
 import type { ModelRoutingAuditRecord } from '../../model/model-access-policy.js';
+import type { FollowUpPlan, FollowUpState } from '../types/follow-up.js';
 import { CURRENT_CORE_SCHEMA_VERSION, migrateCoreState } from './schema-migrations.js';
 
 export interface StoredSnapshot {
@@ -72,6 +73,9 @@ export interface CoreState {
   deletionRequests: Record<string, DeletionRequestRecord>;
   /** Content-free model-routing decisions recorded by Dreaming runs. */
   modelRoutingAuditLog: ModelRoutingAuditRecord[];
+  /** Explicit owner-authored time-bound follow-ups; never generated from ordinary memories. */
+  followUpPlans: Record<string, FollowUpPlan>;
+  followUpState: FollowUpState;
   legacyClueGraph?: LegacyClueGraph;
   /** Audited owner promotions from candidate to active (batch confirm). */
   promotionAudits?: PromotionAuditEntry[];
@@ -111,6 +115,8 @@ export function createEmptyCoreState(salt: string = generateFingerprintSalt()): 
     archiveCursors: {},
     deletionRequests: {},
     modelRoutingAuditLog: [],
+    followUpPlans: {},
+    followUpState: { enabled: true, deliveredByUtcDay: {} },
   };
 }
 

@@ -26,6 +26,14 @@ export function migrateCoreState(raw: unknown): CoreState {
     archiveCursors: isRecord(raw.archiveCursors) ? raw.archiveCursors : {},
     deletionRequests: isRecord(raw.deletionRequests) ? raw.deletionRequests : {},
     modelRoutingAuditLog: Array.isArray(raw.modelRoutingAuditLog) ? raw.modelRoutingAuditLog : [],
+    followUpPlans: isRecord(raw.followUpPlans) ? raw.followUpPlans : {},
+    followUpState: isRecord(raw.followUpState)
+      ? {
+          enabled: raw.followUpState.enabled !== false,
+          ...(typeof raw.followUpState.lastDeliveredAtUtc === 'string' ? { lastDeliveredAtUtc: raw.followUpState.lastDeliveredAtUtc } : {}),
+          deliveredByUtcDay: isRecord(raw.followUpState.deliveredByUtcDay) ? raw.followUpState.deliveredByUtcDay : {},
+        }
+      : { enabled: true, deliveredByUtcDay: {} },
   } as unknown as CoreState;
   if (version === 1) {
     return migrated;

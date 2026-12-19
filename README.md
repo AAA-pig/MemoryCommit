@@ -22,12 +22,12 @@ memorycommit/dist/bridge/cli.js → BridgeDispatcher → ConversationRuntime →
 cd memorycommit
 npm install
 npm run build
-npm test                       # 225 passed
+npm test                       # 228 passed
 cd ..
-.\.venv\Scripts\python.exe -m pytest -q       # 63 passed
+.\.venv\Scripts\python.exe -m pytest -q       # 68 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 95.00%、TS 源 92.25%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.83%、TS 源 92.08%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 第一轮目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
 第二轮优化（归档、检索、只读评测）：`memorycommit/docs/architecture-optimization-round2.md`。
@@ -37,6 +37,7 @@ Task C 桥接契约与门禁基线：`memorycommit/docs/task-c-bridge-contract-l
 Task D 桥接恢复与备份重放演练：`memorycommit/docs/task-d-bridge-recovery-drill.md`。
 Task E Dreaming 增量 Archive 与确定性模型路由：`memorycommit/docs/task-e-dreaming-archive-routing.md`。
 Task F1 双时间、Proposal 修订链与检索评测负例：`memorycommit/docs/task-f1-dual-time-lifecycle-eval.md`。
+Task F2 owner 显式计划跟进与 bridge 边界：`memorycommit/docs/task-f2-followup-bridge-boundary.md`。
 
 ## 质量门禁
 
@@ -105,6 +106,7 @@ LLM 工具（7 个）：`memory_search`、`memory_propose` + 旧五件 `memory_w
 | `JJ_MEMORY_TS_NODE` | `node` | Node 可执行文件 |
 | `JJ_MEMORY_TS_SCRIPT` | `memorycommit/dist/bridge/cli.js` | bridge CLI |
 | `JJ_MEMORY_TS_TIMEOUT` | `20` | 单次 bridge 请求超时（秒） |
+| `JJ_MEMORY_TS_RETRY_BACKOFF_SECONDS` | `0.25` | bridge timeout/exit 连续失败退避基数（指数增长，封顶 5s） |
 | `JJ_MEMORY_TS_LOCAL_ENDPOINT` | 空（当前未部署） | 本地 Qwen endpoint（OpenAI compatible） |
 | `JJ_MEMORY_TS_LOCAL_MODEL` | `qwen2.5-3b-instruct` | 本地模型名 |
 | `JJ_MEMORY_TS_TRUSTED_MODEL_ENDPOINTS` | 空 | 服务端 endpoint allowlist（逗号分隔）；仅字面 127.0.0.1 + allowlist + 实际 destination 一致 + 无 redirect 才可 trusted_local（D0）；默认为空时 fail-closed |

@@ -95,7 +95,7 @@ def sender_of(event) -> tuple:
     return sid[:64], name[:64]
 USAGE = (
     "用法：/记忆 [状态|搜索 <关键词>|待确认|看 <queueId>|确认 <queueId>|批量确认 <id1,id2>|"
-    "拒绝 <queueId> [原因]|误报 [passageKey] [说明]|旧档 <关键词>|压制 <topicSlot>|删除 <原文>(=清除请求)|待清除|确认清除 <request_id>|远程D1 [开|关]|远程提取 [开|关]|原话 [关键词]|人格 ...|"
+    "拒绝 <queueId> [原因]|误报 [passageKey] [说明]|旧档 <关键词>|压制 <topicSlot>|删除 <原文>(=清除请求)|待清除|确认清除 <request_id>|远程D1 [开|关]|远程提取 [开|关]|计划 [加 <dueISO> <expiresISO> <内容>|取消 <id>|开|关]|原话 [关键词]|人格 ...|"
     "容量 [N|确认]|冲刷 [确认]|沉淀|做梦 [small|large]|备份 [文件名]|导入 <文件名>|链 [N]|访问 [N]|导出 [文件名]|唤起 <关键词>|自检|帮助]"
 )
 
@@ -302,6 +302,21 @@ async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> d
     if block:
         base = getattr(req, "system_prompt", "") or ""
         req.system_prompt = (base + "\n\n" + block) if base else block
+    if not is_group(event) and is_owner(event) and umo:
+        try:
+            due = await asyncio.to_thread(bridge.claim_due_follow_ups, umo)
+        except Exception as e:
+            _LOG.warning("[记忆账本 TS] claim_due_follow_ups 失败: %r", e)
+            due = {}
+        claimed = due.get("claimed") or []
+        if claimed:
+            follow_block = "\n".join(
+                "[owner 显式计划 %s · due %s] %s" % (
+                    plan.get("id"), plan.get("dueAtUtc"), str(plan.get("content") or ""))
+                for plan in claimed
+            )
+            base = getattr(req, "system_prompt", "") or ""
+            req.system_prompt = (base + "\n\n" + follow_block) if base else follow_block
     window = result.get("window") or {}
     messages = window.get("messages")
     if isinstance(messages, list) and hasattr(req, "contexts"):
@@ -674,6 +689,39 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
         current = await asyncio.to_thread(bridge.model_access_settings)
         return "remote archive extraction = %s（用法：/记忆 远程提取 开|关）" % (
             "开启" if current.get("remoteArchiveExtractionEnabled") else "关闭")
+    if sub == "计划":
+        if rest in ("关", "关闭", "off", "0"):
+            await asyncio.to_thread(bridge.set_follow_up_enabled, False)
+            return "已关闭 owner 计划跟进；已存计划保留但不会触发，可再用 /记忆 计划 开 恢复。"
+        if rest in ("开", "开启", "on", "1"):
+            await asyncio.to_thread(bridge.set_follow_up_enabled, True)
+            return "已开启 owner 计划跟进（仅本会话显式计划；仍受到期/冷却/每日上限约束）。"
+        if rest.startswith("加 ") or rest == "加":
+            parts = rest.split(None, 3)
+            if len(parts) < 4:
+                return "用法：/记忆 计划 加 <dueISO> <expiresISO> <内容>（时间为 UTC ISO，如 2026-12-20T01:00:00Z）"
+            result = await asyncio.to_thread(bridge.create_follow_up, session_id, parts[3], parts[1], parts[2])
+            if not result.get("ok"):
+                return "未创建计划：%s（需 due<expires，且 expires 尚未过期；每会话最多 20 条待触发）" % result.get("reason")
+            plan = result.get("plan") or {}
+            return "已创建显式计划 %s：due=%s expires=%s" % (plan.get("id"), plan.get("dueAtUtc"), plan.get("expiresAtUtc"))
+        if rest.startswith("取消 ") or rest == "取消":
+            parts = rest.split(None, 1)
+            if len(parts) < 2:
+                return "用法：/记忆 计划 取消 <id>"
+            res = await asyncio.to_thread(bridge.cancel_follow_up, parts[1], session_id)
+            return "已取消计划 %s" % parts[1] if res.get("ok") else "未取消：%s" % (res.get("reason") or "unknown")
+        state = await asyncio.to_thread(bridge.follow_up_settings, session_id)
+        plans = state.get("plans") or []
+        lines = ["owner 计划跟进=%s；冷却=%s 分钟；每日上限=%s" % (
+            "开" if state.get("enabled") else "关", state.get("cooldownMinutes"), state.get("maxPerUtcDay"))]
+        if not plans:
+            lines.append("（本会话没有显式计划）")
+        for plan in plans[:20]:
+            lines.append("%s · %s · due=%s · expires=%s" % (
+                plan.get("id"), plan.get("status"), plan.get("dueAtUtc"), plan.get("expiresAtUtc")))
+            lines.append("  %s" % str(plan.get("content") or "").replace("\n", " ")[:200])
+        return "\n".join(lines)
     if sub == "待清除":
         requests = await asyncio.to_thread(bridge.list_deletion_requests)
         pending = [r for r in requests if r.get("status") == "pending"]

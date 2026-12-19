@@ -255,6 +255,28 @@ export class BridgeDispatcher {
       case 'set_remote_archive_extraction':
         return { remoteArchiveExtractionEnabled: await this.core.setRemoteArchiveExtractionEnabled(args.enabled === true) };
 
+      case 'follow_up_settings': {
+        const sessionId = typeof args.sessionId === 'string' ? args.sessionId : undefined;
+        return { ...this.core.getFollowUpSettings(), plans: this.core.listFollowUpPlans(sessionId) };
+      }
+
+      case 'set_follow_up_enabled':
+        return { followUpsEnabled: await this.core.setFollowUpEnabled(args.enabled === true) };
+
+      case 'create_follow_up':
+        return this.core.createFollowUpPlan({
+          sessionId: asString(args, 'sessionId'), content: asString(args, 'content'),
+          dueAtUtc: asString(args, 'dueAtUtc'), expiresAtUtc: asString(args, 'expiresAtUtc'),
+        });
+
+      case 'cancel_follow_up': {
+        const sessionId = typeof args.sessionId === 'string' ? args.sessionId : undefined;
+        return this.core.cancelFollowUpPlan(asString(args, 'id'), sessionId);
+      }
+
+      case 'claim_due_follow_ups':
+        return this.core.claimDueFollowUps(asString(args, 'sessionId'));
+
       case 'record_source':
         return this.core.recordSource(asRecord(args.source, 'source') as unknown as RecordSourceInput);
 

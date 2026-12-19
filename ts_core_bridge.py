@@ -153,6 +153,13 @@ class TsCoreBridge:
         self._stderr_tail: list[str] = []
         self._lock = threading.RLock()
         self._seq = 0
+        self._consecutive_failures = 0
+        self._retry_not_before = 0.0
+        try:
+            self._retry_backoff_base = max(0.0, float(env.get("JJ_MEMORY_TS_RETRY_BACKOFF_SECONDS", "0.25") or 0.25))
+        except (TypeError, ValueError):
+            self._retry_backoff_base = 0.25
+        self._retry_backoff_max = 5.0
 
     @classmethod
     def from_env(cls, data_dir: Any = None) -> "TsCoreBridge":
@@ -229,6 +236,8 @@ class TsCoreBridge:
     def close(self) -> None:
         with self._lock:
             self._drop_process()
+            self._consecutive_failures = 0
+            self._retry_not_before = 0.0
 
     def __enter__(self) -> "TsCoreBridge":
         return self
@@ -239,61 +248,78 @@ class TsCoreBridge:
     # -- protocol ----------------------------------------------------------
 
     def request(self, op: str, args: dict | None = None) -> Any:
-        """发送一个 JSON 行 op，返回 result；ok=false 抛 TsCoreBridgeError。"""
+        """Send one op with a bounded reconnect backoff; successful calls reset it."""
         with self._lock:
-            if not self._alive():
-                self._drop_process()
-                self._start()
-            assert self._proc is not None and self._proc.stdin is not None
-            self._seq += 1
-            rid = self._seq
-            payload = {"id": rid, "op": op, "args": args or {}}
+            wait = self._retry_not_before - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
             try:
-                self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                self._proc.stdin.flush()
-            except Exception as exc:
-                self._drop_process()
-                raise TsCoreBridgeError("写 TS bridge 失败：%r" % (exc,), "BRIDGE_IO") from exc
+                result = self._request_locked(op, args)
+            except TsCoreBridgeError as exc:
+                if exc.code in ("BRIDGE_IO", "BRIDGE_TIMEOUT", "BRIDGE_EXITED", "BRIDGE_NOT_BUILT"):
+                    self._consecutive_failures += 1
+                    delay = min(self._retry_backoff_max, self._retry_backoff_base * (2 ** (self._consecutive_failures - 1)))
+                    self._retry_not_before = time.monotonic() + delay
+                raise
+            self._consecutive_failures = 0
+            self._retry_not_before = 0.0
+            return result
 
-            deadline = time.monotonic() + self.timeout
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    self._drop_process()
-                    raise TsCoreBridgeError("TS bridge 超时：op=%s" % op, "BRIDGE_TIMEOUT")
-                try:
-                    line = self._lines.get(timeout=remaining)
-                except queue.Empty:
-                    self._drop_process()
-                    raise TsCoreBridgeError("TS bridge 超时：op=%s" % op, "BRIDGE_TIMEOUT")
-                if line is None:
-                    tail = " | ".join(self._stderr_tail[-3:])
-                    self._drop_process()
-                    raise TsCoreBridgeError(
-                        "TS bridge 进程退出（op=%s）：%s" % (op, tail), "BRIDGE_EXITED"
-                    )
-                try:
-                    message = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(message, dict):
-                    continue
-                if message.get("id") != rid:
-                    continue
-                if message.get("protocolVersion") not in (None, BRIDGE_PROTOCOL_VERSION):
-                    raise TsCoreBridgeError(
-                        "TS bridge 协议版本不匹配：%r" % (message.get("protocolVersion"),),
-                        "BRIDGE_PROTOCOL_MISMATCH",
-                    )
-                if not message.get("ok"):
-                    err = message.get("error")
-                    if not isinstance(err, dict):
-                        err = {}
-                    raise TsCoreBridgeError(
-                        str(err.get("message") or "TS bridge 返回失败"),
-                        str(err.get("code") or "BRIDGE_ERROR"),
-                    )
-                return message.get("result")
+    def _request_locked(self, op: str, args: dict | None = None) -> Any:
+        """发送一个 JSON 行 op，返回 result；ok=false 抛 TsCoreBridgeError。"""
+        if not self._alive():
+            self._drop_process()
+            self._start()
+        assert self._proc is not None and self._proc.stdin is not None
+        self._seq += 1
+        rid = self._seq
+        payload = {"id": rid, "op": op, "args": args or {}}
+        try:
+            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self._proc.stdin.flush()
+        except Exception as exc:
+            self._drop_process()
+            raise TsCoreBridgeError("写 TS bridge 失败：%r" % (exc,), "BRIDGE_IO") from exc
+
+        deadline = time.monotonic() + self.timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._drop_process()
+                raise TsCoreBridgeError("TS bridge 超时：op=%s" % op, "BRIDGE_TIMEOUT")
+            try:
+                line = self._lines.get(timeout=remaining)
+            except queue.Empty:
+                self._drop_process()
+                raise TsCoreBridgeError("TS bridge 超时：op=%s" % op, "BRIDGE_TIMEOUT")
+            if line is None:
+                tail = " | ".join(self._stderr_tail[-3:])
+                self._drop_process()
+                raise TsCoreBridgeError(
+                    "TS bridge 进程退出（op=%s）：%s" % (op, tail), "BRIDGE_EXITED"
+                )
+            try:
+                message = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(message, dict):
+                continue
+            if message.get("id") != rid:
+                continue
+            if message.get("protocolVersion") not in (None, BRIDGE_PROTOCOL_VERSION):
+                raise TsCoreBridgeError(
+                    "TS bridge 协议版本不匹配：%r" % (message.get("protocolVersion"),),
+                    "BRIDGE_PROTOCOL_MISMATCH",
+                )
+            if not message.get("ok"):
+                err = message.get("error")
+                if not isinstance(err, dict):
+                    err = {}
+                raise TsCoreBridgeError(
+                    str(err.get("message") or "TS bridge 返回失败"),
+                    str(err.get("code") or "BRIDGE_ERROR"),
+                )
+            return message.get("result")
 
     # -- convenience ops ---------------------------------------------------
 
@@ -482,6 +508,28 @@ class TsCoreBridge:
 
     def set_remote_archive_extraction(self, enabled: bool) -> dict:
         return self.request("set_remote_archive_extraction", {"enabled": bool(enabled)})
+
+    def follow_up_settings(self, session_id: str | None = None) -> dict:
+        args = {"sessionId": session_id} if session_id is not None else {}
+        return self.request("follow_up_settings", args)
+
+    def create_follow_up(self, session_id: str, content: str, due_at_utc: str, expires_at_utc: str) -> dict:
+        return self.request("create_follow_up", {
+            "sessionId": session_id, "content": content,
+            "dueAtUtc": due_at_utc, "expiresAtUtc": expires_at_utc,
+        })
+
+    def cancel_follow_up(self, followup_id: str, session_id: str | None = None) -> dict:
+        args: dict = {"id": followup_id}
+        if session_id is not None:
+            args["sessionId"] = session_id
+        return self.request("cancel_follow_up", args)
+
+    def set_follow_up_enabled(self, enabled: bool) -> dict:
+        return self.request("set_follow_up_enabled", {"enabled": bool(enabled)})
+
+    def claim_due_follow_ups(self, session_id: str) -> dict:
+        return self.request("claim_due_follow_ups", {"sessionId": session_id})
 
 
     def deny_item(self, item_id: str, why: str = "") -> dict:

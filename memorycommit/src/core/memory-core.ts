@@ -14,6 +14,14 @@ import type {
 } from './types/proposal-receipt.js';
 import { ITEM_KINDS, isItemKind } from './types/constitution.js';
 import type { JsonSchema } from '../adapters/local-model-client.js';
+import {
+  FOLLOW_UP_COOLDOWN_MINUTES,
+  FOLLOW_UP_MAX_CONTENT_CHARS,
+  FOLLOW_UP_MAX_PENDING_PER_SESSION,
+  FOLLOW_UP_MAX_PER_UTC_DAY,
+  type FollowUpClaimResult,
+  type FollowUpPlan,
+} from './types/follow-up.js';
 import type { MemoryItem, MemorySource, SourceProvenance, EvidenceSpan } from './types/source-item.js';
 import type { PersonaEntry, SuppressionRecord, TombstoneRecord } from './types/ledger-egress.js';
 import type { StorageLayoutConfig } from './types/storage-layout.js';
@@ -1310,6 +1318,145 @@ export class MemoryCore {
       remoteD1Enabled: this.isRemoteD1DisclosureEnabled(),
       remoteArchiveExtractionEnabled: this.isRemoteArchiveExtractionEnabled(),
     };
+  }
+
+
+  /** Owner-authored, time-bound follow-up state. Only these explicit plans are eligible. */
+  isFollowUpEnabled(): boolean {
+    return this.store.read().followUpState.enabled !== false;
+  }
+
+  async setFollowUpEnabled(enabled: boolean): Promise<boolean> {
+    await this.store.transact((draft) => {
+      draft.followUpState = { ...draft.followUpState, enabled };
+    });
+    return enabled;
+  }
+
+  listFollowUpPlans(sessionId?: string): readonly FollowUpPlan[] {
+    return Object.values(this.store.read().followUpPlans)
+      .filter((plan) => sessionId === undefined || plan.sessionId === sessionId)
+      .sort((a, b) => Date.parse(a.createdAtUtc) - Date.parse(b.createdAtUtc) || a.id.localeCompare(b.id));
+  }
+
+  getFollowUpSettings(): { enabled: boolean; cooldownMinutes: number; maxPerUtcDay: number; pendingCount: number } {
+    return {
+      enabled: this.isFollowUpEnabled(),
+      cooldownMinutes: FOLLOW_UP_COOLDOWN_MINUTES,
+      maxPerUtcDay: FOLLOW_UP_MAX_PER_UTC_DAY,
+      pendingCount: Object.values(this.store.read().followUpPlans).filter((plan) => plan.status === 'pending').length,
+    };
+  }
+
+  async createFollowUpPlan(input: {
+    readonly sessionId: string;
+    readonly content: string;
+    readonly dueAtUtc: string;
+    readonly expiresAtUtc: string;
+  }): Promise<{ readonly ok: true; readonly plan: FollowUpPlan } | { readonly ok: false; readonly reason: string }> {
+    const sessionId = input.sessionId.trim();
+    const content = input.content.trim();
+    const now = this.nowFn();
+    const nowMs = Date.parse(now);
+    const dueMs = Date.parse(input.dueAtUtc);
+    const expiresMs = Date.parse(input.expiresAtUtc);
+    if (!sessionId) return { ok: false, reason: 'session_required' };
+    if (content.length === 0 || content.length > FOLLOW_UP_MAX_CONTENT_CHARS) return { ok: false, reason: 'content_invalid' };
+    if (!Number.isFinite(nowMs) || !Number.isFinite(dueMs) || !Number.isFinite(expiresMs)) return { ok: false, reason: 'time_invalid' };
+    if (expiresMs <= nowMs) return { ok: false, reason: 'already_expired' };
+    if (expiresMs <= dueMs) return { ok: false, reason: 'invalid_range' };
+    return this.store.transact((draft) => {
+      const pending = Object.values(draft.followUpPlans).filter((plan) => plan.sessionId === sessionId && plan.status === 'pending').length;
+      if (pending >= FOLLOW_UP_MAX_PENDING_PER_SESSION) return { ok: false as const, reason: 'pending_cap_reached' };
+      const id = nextStateId(draft, 'fu');
+      const plan: FollowUpPlan = {
+        id, sessionId, content,
+        dueAtUtc: new Date(dueMs).toISOString(),
+        expiresAtUtc: new Date(expiresMs).toISOString(),
+        createdAtUtc: now,
+        status: 'pending',
+      };
+      draft.followUpPlans[id] = plan;
+      return { ok: true as const, plan };
+    });
+  }
+
+  async cancelFollowUpPlan(itemId: string, sessionId?: string): Promise<{ ok: boolean; reason?: string }> {
+    const now = this.nowFn();
+    return this.store.transact((draft) => {
+      const plan = draft.followUpPlans[itemId];
+      if (plan === undefined || (sessionId !== undefined && plan.sessionId !== sessionId)) return { ok: false, reason: 'not_found' };
+      if (plan.status !== 'pending') return { ok: false, reason: 'not_pending' };
+      draft.followUpPlans[itemId] = { ...plan, status: 'cancelled', cancelledAtUtc: now };
+      return { ok: true };
+    });
+  }
+
+  /**
+   * Deterministically claim at most one due follow-up for this owner session.
+   * Expiry/cooldown/rate limit/disable are enforced here, not by the host.
+   */
+  async claimDueFollowUps(sessionId: string): Promise<FollowUpClaimResult> {
+    const now = this.nowFn();
+    const nowMs = Date.parse(now);
+    const state = this.store.read();
+    const pending = Object.values(state.followUpPlans)
+      .filter((plan) => plan.sessionId === sessionId && plan.status === 'pending');
+    const expired = pending.filter((plan) => Date.parse(plan.expiresAtUtc) <= nowMs);
+    const due = pending
+      .filter((plan) => Date.parse(plan.expiresAtUtc) > nowMs && Date.parse(plan.dueAtUtc) <= nowMs)
+      .sort((a, b) => Date.parse(a.dueAtUtc) - Date.parse(b.dueAtUtc) || a.id.localeCompare(b.id));
+    const future = pending.filter((plan) => Date.parse(plan.expiresAtUtc) > nowMs && Date.parse(plan.dueAtUtc) > nowMs)
+      .sort((a, b) => Date.parse(a.dueAtUtc) - Date.parse(b.dueAtUtc) || a.id.localeCompare(b.id));
+    const pendingAfterExpiry = pending.length - expired.length;
+    const nextDue = () => (future[0] === undefined ? {} : { nextDueAtUtc: future[0].dueAtUtc });
+    if (!state.followUpState.enabled) {
+      return { enabled: false, claimed: [], reason: 'disabled', pendingCount: pendingAfterExpiry, ...nextDue() };
+    }
+    if (due.length === 0) {
+      if (expired.length > 0) {
+        await this.store.transact((draft) => {
+          for (const plan of expired) {
+            if (draft.followUpPlans[plan.id]?.status === 'pending') {
+              draft.followUpPlans[plan.id] = { ...plan, status: 'expired', expiredAtUtc: now };
+            }
+          }
+        });
+      }
+      return { enabled: true, claimed: [], reason: 'no_due_plans', pendingCount: pendingAfterExpiry, ...nextDue() };
+    }
+    const lastDeliveredMs = state.followUpState.lastDeliveredAtUtc === undefined
+      ? null : Date.parse(state.followUpState.lastDeliveredAtUtc);
+    if (lastDeliveredMs !== null && Number.isFinite(lastDeliveredMs) && nowMs - lastDeliveredMs < FOLLOW_UP_COOLDOWN_MINUTES * 60_000) {
+      return { enabled: true, claimed: [], reason: 'cooldown_active', pendingCount: pendingAfterExpiry, ...nextDue() };
+    }
+    const utcDay = new Date(nowMs).toISOString().slice(0, 10);
+    const deliveredToday = state.followUpState.deliveredByUtcDay[utcDay] ?? 0;
+    if (deliveredToday >= FOLLOW_UP_MAX_PER_UTC_DAY) {
+      return { enabled: true, claimed: [], reason: 'rate_cap_reached', pendingCount: pendingAfterExpiry, ...nextDue() };
+    }
+    const chosen = due[0] as FollowUpPlan;
+    return this.store.transact((draft) => {
+      const live = draft.followUpPlans[chosen.id];
+      if (live === undefined || live.status !== 'pending') {
+        return { enabled: true, claimed: [], reason: 'no_due_plans', pendingCount: pendingAfterExpiry, ...nextDue() };
+      }
+      for (const plan of expired) {
+        const current = draft.followUpPlans[plan.id];
+        if (current?.status === 'pending') draft.followUpPlans[plan.id] = { ...current, status: 'expired', expiredAtUtc: now };
+      }
+      const delivered: FollowUpPlan = { ...live, status: 'delivered', deliveredAtUtc: now };
+      draft.followUpPlans[chosen.id] = delivered;
+      draft.followUpState = {
+        ...draft.followUpState,
+        lastDeliveredAtUtc: now,
+        deliveredByUtcDay: { ...draft.followUpState.deliveredByUtcDay, [utcDay]: deliveredToday + 1 },
+      };
+      return {
+        enabled: true, claimed: [delivered], reason: 'claimed', pendingCount: Math.max(0, pendingAfterExpiry - 1),
+        ...nextDue(),
+      };
+    });
   }
 
   async runEgress(input: EgressPipelineInput): Promise<EgressPipelineResult> {

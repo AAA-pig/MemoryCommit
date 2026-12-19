@@ -851,3 +851,50 @@ def test_confirm_forget_command_and_model_trust_switches_are_owner_only(plugin):
     assert not hasattr(plugin, "memory_confirm_clear")
     assert not hasattr(plugin, "memory_forget")
     assert hasattr(plugin, "memory_request_forget")
+
+
+def test_task_f2_followup_command_is_thin_and_owner_controlled(plugin):
+    calls = []
+    plugin.bridge.follow_up_settings = lambda sid=None: {
+        "enabled": True, "cooldownMinutes": 60, "maxPerUtcDay": 3,
+        "plans": [{"id": "fu_1", "status": "pending", "dueAtUtc": "2026-12-20T01:00:00.000Z",
+                   "expiresAtUtc": "2026-12-20T02:00:00.000Z", "content": "取快递"}],
+    }
+    def create(sid, content, due, expires):
+        calls.append(("create", sid, content, due, expires))
+        return {"ok": True, "plan": {"id": "fu_2", "dueAtUtc": due, "expiresAtUtc": expires}}
+    plugin.bridge.create_follow_up = create
+    plugin.bridge.cancel_follow_up = lambda fid, sid=None: calls.append(("cancel", fid, sid)) or {"ok": True}
+    plugin.bridge.set_follow_up_enabled = lambda enabled: calls.append(("toggle", enabled)) or {"followUpsEnabled": enabled}
+    out = _cmd(plugin, "/记忆 计划 加 2026-12-20T01:00:00Z 2026-12-20T02:00:00Z 取快递")
+    assert "已创建显式计划 fu_2" in out
+    assert calls[-1] == ("create", UMO, "取快递", "2026-12-20T01:00:00Z", "2026-12-20T02:00:00Z")
+    assert "fu_1" in _cmd(plugin, "/记忆 计划")
+    assert "已取消计划 fu_1" in _cmd(plugin, "/记忆 计划 取消 fu_1")
+    assert "已关闭 owner 计划跟进" in _cmd(plugin, "/记忆 计划 关")
+    assert calls[-2][0] == "cancel" and calls[-1] == ("toggle", False)
+    assert "开启" in _cmd(plugin, "/记忆 计划 开")
+
+
+def test_task_f2_followup_block_only_for_owner_private_chat(plugin, monkeypatch):
+    calls = []
+    async def noop(*_a, **_k):
+        return None
+    monkeypatch.setattr(ti, "_housekeeping", noop)
+    plugin.bridge.claim_due_follow_ups = lambda sid: calls.append(sid) or {
+        "claimed": [{"id": "fu_1", "dueAtUtc": "2026-12-20T01:00:00.000Z", "content": "记得喝水"}]
+    }
+    req = _Req(system_prompt="base")
+    asyncio.run(ti.handle_request_safe(plugin, _Event("hi"), req))
+    assert calls == [UMO]
+    assert "base" in req.system_prompt and "[owner 显式计划 fu_1" in req.system_prompt and "记得喝水" in req.system_prompt
+    calls.clear()
+    group = _Event("hi", umo="123:GroupMessage:1")
+    req2 = _Req(system_prompt="base")
+    asyncio.run(ti.handle_request_safe(plugin, group, req2))
+    assert calls == []
+    assert "owner 显式计划" not in req2.system_prompt
+    req3 = _Req(system_prompt="base")
+    asyncio.run(ti.handle_request_safe(plugin, _Event("hi", umo="999:FriendMessage:9"), req3))
+    assert calls == []
+    assert "owner 显式计划" not in req3.system_prompt

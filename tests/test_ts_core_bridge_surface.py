@@ -2,6 +2,7 @@
 """Coverage-oriented unit tests for the thin Python bridge client (no Node spawn)."""
 import json
 import queue
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -236,3 +237,75 @@ def test_timeout_drops_process_and_next_request_restarts_on_new_sequence():
     assert b.request("health") == {"restarted": True}
     assert restarted == [True]
     assert b._seq == 2
+
+
+def test_task_f2_bridge_followup_wrappers():
+    b = Recorder()
+    b.follow_up_settings()
+    b.follow_up_settings("s1")
+    b.create_follow_up("s1", "drink water", "2026-12-20T01:00:00Z", "2026-12-20T02:00:00Z")
+    b.cancel_follow_up("fu_1")
+    b.cancel_follow_up("fu_1", "s1")
+    b.set_follow_up_enabled(False)
+    b.claim_due_follow_ups("s1")
+    assert b.calls == [
+        ("follow_up_settings", {}),
+        ("follow_up_settings", {"sessionId": "s1"}),
+        ("create_follow_up", {"sessionId": "s1", "content": "drink water",
+                              "dueAtUtc": "2026-12-20T01:00:00Z", "expiresAtUtc": "2026-12-20T02:00:00Z"}),
+        ("cancel_follow_up", {"id": "fu_1"}),
+        ("cancel_follow_up", {"id": "fu_1", "sessionId": "s1"}),
+        ("set_follow_up_enabled", {"enabled": False}),
+        ("claim_due_follow_ups", {"sessionId": "s1"}),
+    ]
+
+
+def test_task_f2_retry_backoff_grows_and_resets(monkeypatch):
+    now = [0.0]
+    sleeps = []
+    monkeypatch.setattr(tb.time, "monotonic", lambda: now[0])
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+    monkeypatch.setattr(tb.time, "sleep", fake_sleep)
+    b = tb.TsCoreBridge(state_path="x")
+    b.timeout = 0.0
+    b._proc = _OkProc()
+    with pytest.raises(tb.TsCoreBridgeError) as first:
+        b.request("health")
+    assert first.value.code == "BRIDGE_TIMEOUT"
+    assert b._consecutive_failures == 1 and b._retry_not_before == pytest.approx(0.25)
+    b._proc = _OkProc()
+    with pytest.raises(tb.TsCoreBridgeError) as second:
+        b.request("health")
+    assert second.value.code == "BRIDGE_TIMEOUT"
+    assert b._consecutive_failures == 2
+    assert sleeps == [0.25]
+    b._lines = queue.Queue()
+    b._lines.put(json.dumps({"id": 3, "protocolVersion": tb.BRIDGE_PROTOCOL_VERSION,
+                             "ok": True, "result": {"ok": True}}) + "\n")
+    b._proc = _OkProc()
+    b.timeout = 1.0
+    assert b.request("health") == {"ok": True}
+    assert sleeps == [0.25, 0.5]
+    assert b._consecutive_failures == 0 and b._retry_not_before == 0.0
+    b.close()
+
+
+def test_task_f2_real_bridge_reconnects_after_child_killed(tmp_path):
+    node = shutil.which("node")
+    cli = ROOT / "memorycommit" / "dist" / "bridge" / "cli.js"
+    if not node or not cli.is_file():
+        pytest.skip("Node bridge unavailable")
+    b = tb.TsCoreBridge(state_path=str(tmp_path / "state.json"), timeout=20)
+    try:
+        assert b.health().get("tombstoneReplayCompleted") is True
+        first = b._proc
+        assert first is not None
+        first_pid = first.pid
+        first.kill()
+        first.wait(timeout=5)
+        assert b.health().get("tombstoneReplayCompleted") is True
+        assert b._proc is not None and b._proc.pid != first_pid
+    finally:
+        b.close()
