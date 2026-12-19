@@ -9,12 +9,14 @@ import { JsonFileStore } from '../core/store/db.js';
 import { resolveStorageLayout } from '../core/storage/layout-resolver.js';
 import { DEFAULT_POLICY } from '../core/policy.js';
 import { DEFAULT_LOCAL_MODEL_TIMEOUT_MS, QwenLocalModelClient } from '../adapters/local-model-client.js';
+import { parseTrustedModelEndpointAllowlist } from '../model/model-access-policy.js';
 
 export interface BridgeCliOptions {
   readonly statePath: string;
   readonly endpoint?: string;
   readonly model?: string;
   readonly localTimeoutMs?: number;
+  readonly trustedModelEndpoints: readonly string[];
 }
 
 export function parseBridgeArgs(
@@ -32,6 +34,7 @@ export function parseBridgeArgs(
   const localTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0
     ? Math.floor(parsedTimeout)
     : DEFAULT_LOCAL_MODEL_TIMEOUT_MS;
+  const trustedModelEndpoints = parseTrustedModelEndpointAllowlist(env.JJ_MEMORY_TS_TRUSTED_MODEL_ENDPOINTS);
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -59,6 +62,7 @@ export function parseBridgeArgs(
     ...(endpoint !== undefined ? { endpoint } : {}),
     ...(model !== undefined ? { model } : {}),
     localTimeoutMs,
+    trustedModelEndpoints,
   };
 }
 
@@ -78,7 +82,7 @@ async function main(): Promise<void> {
     archive,
     ...(localModel !== undefined ? { localModel } : {}),
   });
-  const dispatcher = new BridgeDispatcher(core, options.statePath, archive);
+  const dispatcher = new BridgeDispatcher(core, options.statePath, archive, { trustedModelEndpoints: options.trustedModelEndpoints });
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of rl) {

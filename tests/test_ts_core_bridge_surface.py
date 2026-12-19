@@ -41,7 +41,8 @@ def test_all_bridge_convenience_wrappers_build_their_arguments():
     b.reject_confirmation("q", {"id": "o"}, note="why")
     b.expire_confirmations(); b.expire_confirmations("2026-12-01T00:00:00.000Z")
     b.suppress_topic("t"); b.suppress_topic("t", subject="u")
-    b.add_tombstone("c"); b.add_tombstone("c", subject="u", topic_slot="t")
+    b.request_forget("i1"); b.request_forget_by_content("c"); b.list_deletion_requests()
+    b.confirm_forget_request("delreq_1", {"id": "owner-1"})
     b.lift_suppression("sp"); b.list_suppressions(); b.get_rejections(3)
     b.observe_astrbot_event(SimpleNamespace(unified_msg_origin="umo", message_id="m1", sender_id="u"), "hello")
     b.approve_confirmations(["q1", "q2"], {"isOwner": True})
@@ -54,8 +55,9 @@ def test_all_bridge_convenience_wrappers_build_their_arguments():
     assert egress_args["candidateOutput"] == "candidate" and egress_args["recordInjection"] is False
     assert egress_args["slots"] == 2 and egress_args["maxChars"] == 300 and egress_args["cooldownMinutes"] == 1.5
     assert egress_args["itemIds"] == ["i1"]
-    tomb = [a for (op, a) in b.calls if op == "add_tombstone"][-1]
-    assert tomb == {"content": "c", "subject": "u", "topicSlot": "t"}
+    assert [a for (op, a) in b.calls if op == "request_forget"][-1] == {"itemId": "i1"}
+    assert [a for (op, a) in b.calls if op == "request_forget_by_content"][-1] == {"content": "c"}
+    assert [a for (op, a) in b.calls if op == "confirm_forget_request"][-1]["requestId"] == "delreq_1"
     assert [a for (op, a) in b.calls if op == "reject_confirmation"][-1]["note"] == "why"
     assert [a for (op, a) in b.calls if op == "approve_confirmations"][-1]["queueIds"] == ["q1", "q2"]
     assert [a for (op, a) in b.calls if op == "request_false_positive_review"][-1] == {"passageKey": "pk", "note": "note"}
@@ -67,7 +69,7 @@ def test_all_bridge_convenience_wrappers_build_their_arguments():
     assert {"health", "record_source", "commit_proposal", "search", "get_source", "persona_list",
             "working_set", "flush_plan", "backup_export", "commit_log", "self_check", "list_items",
             "get_confirmation_view", "approve_confirmation", "reject_confirmation", "expire_confirmations",
-            "suppress_topic", "add_tombstone", "lift_suppression", "list_suppressions", "get_rejections"} <= ops
+            "suppress_topic", "request_forget", "request_forget_by_content", "lift_suppression", "list_suppressions", "get_rejections"} <= ops
 
 
 def test_event_message_id_default_state_and_timeout_bad_value(monkeypatch):

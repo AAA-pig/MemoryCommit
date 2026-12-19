@@ -1,5 +1,5 @@
 import { DISCLOSURE_RANK, type DisclosureLevel } from '../types/constitution.js';
-import type { EgressContext } from '../types/ledger-egress.js';
+import type { EgressContext, ModelTrustCategory } from '../types/ledger-egress.js';
 import type { MemoryItem } from '../types/source-item.js';
 
 export const D3_EGRESS_BOUNDARY_BANNER =
@@ -8,7 +8,15 @@ export const D3_EGRESS_BOUNDARY_BANNER =
 export const NO_MEMORY_INJECTION_BANNER =
   'no memory injection — the leak checker is unavailable, so memory egress is fail-closed.';
 
-export type AudienceBlockReason = 'CONTESTED' | 'RESTRICTED_AUDIENCE' | 'THIRD_PARTY_PRESENT' | 'UNCONFIRMED_CANDIDATE';
+export type AudienceBlockReason =
+  | 'CONTESTED'
+  | 'RESTRICTED_AUDIENCE'
+  | 'THIRD_PARTY_PRESENT'
+  | 'UNCONFIRMED_CANDIDATE'
+  | 'MODEL_TRUST_D0'
+  | 'MODEL_TRUST_UNKNOWN_D1'
+  | 'REMOTE_MODEL_D1_CHANNEL'
+  | 'REMOTE_MODEL_D1_DISABLED';
 
 export interface AudienceDecision {
   readonly itemId: string;
@@ -57,6 +65,52 @@ export function effectiveDisclosure(item: MemoryItem): DisclosureLevel {
   return DISCLOSURE_RANK[item.disclosure] <= DISCLOSURE_RANK[cap] ? item.disclosure : cap;
 }
 
+export interface ModelTrustDisclosureResult {
+  readonly allowed: boolean;
+  readonly reasonCode?: AudienceBlockReason;
+  readonly reasonSummary?: string;
+}
+
+/** Deterministic disclosure gate for endpoint trust; existing audience rules still run afterwards. */
+export function evaluateModelTrustForDisclosure(
+  disclosure: DisclosureLevel,
+  ctx: EgressContext,
+): ModelTrustDisclosureResult {
+  const trust: ModelTrustCategory = ctx.modelTrust ?? 'unknown';
+  if (trust === 'trusted_local') return { allowed: true };
+  if (disclosure === 'D0') {
+    return {
+      allowed: false,
+      reasonCode: 'MODEL_TRUST_D0',
+      reasonSummary: 'D0 requires an explicitly allowlisted and verified 127.0.0.1 model endpoint.',
+    };
+  }
+  if (disclosure === 'D1') {
+    if (trust !== 'remote') {
+      return {
+        allowed: false,
+        reasonCode: 'MODEL_TRUST_UNKNOWN_D1',
+        reasonSummary: 'Unknown model endpoints are not eligible for D1 disclosure.',
+      };
+    }
+    if (isRestrictedAudience(ctx)) {
+      return {
+        allowed: false,
+        reasonCode: 'REMOTE_MODEL_D1_CHANNEL',
+        reasonSummary: 'A remote model may receive D1 memories only in an authenticated owner private chat.',
+      };
+    }
+    if (ctx.remoteD1Enabled === false) {
+      return {
+        allowed: false,
+        reasonCode: 'REMOTE_MODEL_D1_DISABLED',
+        reasonSummary: 'The owner has disabled remote-model D1 disclosure.',
+      };
+    }
+  }
+  return { allowed: true };
+}
+
 export function evaluateAudienceForItem(item: MemoryItem, ctx: EgressContext): AudienceDecision {
   const eff = effectiveDisclosure(item);
   const present = new Set(ctx.presentParticipants.map(norm));
@@ -69,6 +123,17 @@ export function evaluateAudienceForItem(item: MemoryItem, ctx: EgressContext): A
       effectiveDisclosure: eff,
       reasonCode: 'CONTESTED',
       reasonSummary: 'A contested record is explicitly marked and is not eligible for conversation injection.',
+    };
+  }
+
+  const modelTrust = evaluateModelTrustForDisclosure(eff, ctx);
+  if (!modelTrust.allowed) {
+    return {
+      itemId: item.id,
+      allowed: false,
+      effectiveDisclosure: eff,
+      reasonCode: modelTrust.reasonCode!,
+      reasonSummary: modelTrust.reasonSummary ?? 'Disclosure is not allowed for this model endpoint trust level.',
     };
   }
 

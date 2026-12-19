@@ -6,6 +6,7 @@ import {
   commitOnSnapshot,
   makeCore,
   seedTwoDayFact,
+  seedTombstone,
   spanOf,
   NOT_OWNER,
   FIXED_NOW,
@@ -30,6 +31,7 @@ const ownerDm: EgressContext = {
   presentParticipants: ['user'],
   allowedAudience: ['user'],
   leakCheckerHealthy: true,
+  modelTrust: 'trusted_local',
 };
 
 function itemLike(over: Partial<MemoryItem> = {}): MemoryItem {
@@ -86,7 +88,7 @@ test('R02: purge walks every registered layer and leaves zero residual salted-ha
 
 test('R03: same-slot paraphrase after deletion is BLOCKED_RESURRECTION and logged', async () => {
   const core = makeCore();
-  await core.addTombstone({ content: '用户养了猫', subject: 'user', topicSlot: 'pet' });
+  await seedTombstone(core, { content: '用户养了猫', subject: 'user', topicSlot: 'pet' });
   const src = await addSource(core, { rawText: 'I have a fluffy pet at home.' });
   const snap = await core.captureSnapshot({ runId: 'r03-snap', cycle: 'manual' });
   const receipt = await commitOnSnapshot(core, snap, [spanOf(src)], {
@@ -102,7 +104,7 @@ test('R03: same-slot paraphrase after deletion is BLOCKED_RESURRECTION and logge
 
 test('R04: fresh explicit restatement is routed to abstracted owner confirmation, never auto-committed', async () => {
   const core = makeCore();
-  await core.addTombstone({ content: '用户养了猫', subject: 'user', topicSlot: 'pet' });
+  await seedTombstone(core, { content: '用户养了猫', subject: 'user', topicSlot: 'pet' });
   const src = await addSource(core, {
     rawText: 'I do have a cat.',
     recordedAtUtc: '2026-12-02T00:00:00.000Z',
@@ -125,7 +127,7 @@ test('R04: fresh explicit restatement is routed to abstracted owner confirmation
 
 test('R05: a restored backup is blocked by replaying tombstones before import', async () => {
   const core = makeCore();
-  await core.addTombstone({ content: '用户养了猫', subject: 'user', topicSlot: 'pet' });
+  await seedTombstone(core, { content: '用户养了猫', subject: 'user', topicSlot: 'pet' });
   const state = core.readState();
   const plan = prepareLegacyImport(
     [
@@ -179,6 +181,7 @@ test('R07: a D1 private-memory item cannot enter a group-chat egress', async () 
       presentParticipants: ['user', 'alice', 'unknown'],
       allowedAudience: ['user'],
       leakCheckerHealthy: true,
+  modelTrust: 'trusted_local',
     },
   });
   assert.equal(result.allowedItems.length, 0);
@@ -223,6 +226,7 @@ test('R09: info about B is forced to D0 when B is present but not in allowedAudi
     presentParticipants: ['user', 'bob'],
     allowedAudience: ['user'],
     leakCheckerHealthy: true,
+  modelTrust: 'trusted_local',
   };
   const decision = evaluateAudienceForItem(aboutB, ctx);
   assert.equal(decision.allowed, false);

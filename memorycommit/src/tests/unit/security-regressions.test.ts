@@ -5,20 +5,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { createCoreStorageRegistry, openMemoryCore } from '../../index.js';
 import { computeSaltedContentHash } from '../../core/ledger/fingerprint.js';
-import { addSource, commitOnSnapshot, makeCore, OWNER, seedTwoDayFact, spanOf } from '../helpers.js';
+import { addSource, commitOnSnapshot, forgetAfterVerifiedPurge, makePurgeVerifiedCore, OWNER, seedTwoDayFact, spanOf } from '../helpers.js';
 
-test('deletion safety: addTombstone retires an existing matching item', async () => {
-  const core = makeCore();
+test('deletion safety: confirmed two-stage deletion retires an existing matching item', async () => {
+  const core = makePurgeVerifiedCore();
   const seeded = await seedTwoDayFact(core);
   const id = seeded.receipt.itemId as string;
-  await core.addTombstone({ content: 'user likes apples' });
+  await forgetAfterVerifiedPurge(core, id);
   assert.equal(core.readState().items[id], undefined);
   assert.equal(core.search('apples', 5).length, 0);
   assert.equal(core.readState().tombstones.length, 1);
 });
 
 test('deletion safety: forgetItem removes all derived graph/access/recency state', async () => {
-  const core = makeCore();
+  const core = makePurgeVerifiedCore();
   const seeded = await seedTwoDayFact(core);
   const id = seeded.receipt.itemId as string;
   await core.recordAccess([id], 'search');
@@ -28,7 +28,7 @@ test('deletion safety: forgetItem removes all derived graph/access/recency state
     links: [],
   });
   await core.store.transact((d) => { d.injectionRecency = { [id]: core.nowUtc() }; });
-  const res = await core.forgetItem(id, 'forget');
+  const res = await forgetAfterVerifiedPurge(core, id);
   const state = core.readState();
   assert.equal(state.items[id], undefined);
   assert.equal(state.accessLog.some((e) => e.itemId === id), false);
@@ -41,7 +41,7 @@ test('deletion safety: forgetItem removes all derived graph/access/recency state
 });
 
 test('deletion safety: forgetting a pending confirmation prevents old approval from reviving it', async () => {
-  const core = makeCore();
+  const core = makePurgeVerifiedCore();
   const src = await addSource(core, { rawText: '我确诊了抑郁症' });
   const snapshot = await core.captureSnapshot({ runId: 'forget-confirm', cycle: 'manual' });
   const receipt = await commitOnSnapshot(core, snapshot, [spanOf(src)], {
@@ -53,7 +53,7 @@ test('deletion safety: forgetting a pending confirmation prevents old approval f
   const registry = createCoreStorageRegistry(core.store);
   const hash = computeSaltedContentHash('user has a depression diagnosis', core.readState().salt);
   assert.ok(await registry.countResidualHashes([hash]) > 0);
-  await core.forgetItem(receipt.itemId as string);
+  await forgetAfterVerifiedPurge(core, receipt.itemId as string);
   assert.equal(await registry.countResidualHashes([hash]), 0);
   assert.equal(core.readState().items[receipt.itemId as string], undefined);
   const approval = await core.approveConfirmation(receipt.queueId as string, OWNER);
@@ -62,11 +62,11 @@ test('deletion safety: forgetting a pending confirmation prevents old approval f
 });
 
 test('backup restore cannot resurrect items deleted after the backup was taken', async () => {
-  const core = makeCore();
+  const core = makePurgeVerifiedCore();
   const seeded = await seedTwoDayFact(core);
   const id = seeded.receipt.itemId as string;
   const oldBackup = core.exportBackup();
-  await core.forgetItem(id);
+  await forgetAfterVerifiedPurge(core, id);
   assert.equal(core.readState().items[id], undefined);
   const result = await core.importBackup(oldBackup);
   assert.equal(result.imported, true);

@@ -90,39 +90,52 @@ def test_bridge_forget_deny_methods_exist_and_work_end_to_end(tmp_path):
         denied = asyncio.run(ti.run_memory_deny(plugin, event, item["id"], "用户说记错了"))
         assert "contested" in denied
         assert bridge.list_items()[0]["status"] == "contested"
-        forgotten = asyncio.run(ti.run_memory_forget(plugin, event, item["id"], "用户要求删"))
-        assert "已遗忘" in forgotten
-        assert bridge.list_items() == []
+        forgotten = asyncio.run(ti.run_memory_request_forget(plugin, event, item["id"], "用户要求删"))
+        assert "已创建清除请求" in forgotten
+        assert bridge.list_items()[0]["status"] == "suppressed"
+        assert bridge.search("tea", 5) == []
+        pending = bridge.list_deletion_requests()
+        assert len(pending) == 1 and pending[0]["status"] == "pending"
+        refusal = asyncio.run(ti.memory_command(plugin, "确认清除 " + pending[0]["requestId"], UMO))
+        assert "不能报告清除成功" in refusal
+        assert bridge.list_items()[0]["status"] == "suppressed"
         assert bridge.search("tea", 5) == []
 
 
 @requires_node
-def test_add_tombstone_retroactively_removes_current_item(tmp_path):
+def test_legacy_delete_command_creates_request_without_tombstone(tmp_path):
     with _bridge(tmp_path) as bridge:
         plugin = _plugin(bridge)
         event = Event("I prefer tea.", "d2")
         asyncio.run(_observe(plugin, event))
         asyncio.run(ti.run_memory_propose(plugin, event, "User prefers tea", "fact", "drink", quote="I prefer tea."))
         item = bridge.list_items()[0]
-        bridge.add_tombstone(item["content"])
-        assert bridge.list_items() == []
+        out = asyncio.run(ti.memory_command(plugin, "删除 " + item["content"], UMO))
+        assert "清除请求" in out and "未删除" in out
+        assert bridge.list_items()[0]["status"] == "suppressed"
         assert bridge.search("tea", 5) == []
+        assert bridge.list_deletion_requests()[0]["status"] == "pending"
+        counts = bridge.self_check()["counts"]
+        assert counts["tombstones"] == 0
+        assert counts["suppressions"] >= 1
 
 
 @requires_node
-def test_old_backup_cannot_restore_deleted_item(tmp_path):
+def test_old_backup_cannot_restore_request_suppressed_item(tmp_path):
     with _bridge(tmp_path) as bridge:
         plugin = _plugin(bridge)
         event = Event("I prefer tea.", "b1")
         asyncio.run(_observe(plugin, event))
         asyncio.run(ti.run_memory_propose(plugin, event, "User prefers tea", "fact", "drink", quote="I prefer tea."))
         old_backup = bridge.export_backup()
-        bridge.add_tombstone(bridge.list_items()[0]["content"])
+        bridge.request_forget(bridge.list_items()[0]["id"])
         result = bridge.import_backup(old_backup)
         assert result["blockedByTombstone"] >= 1
         assert bridge.list_items() == []
         assert bridge.search("tea", 5) == []
-        assert bridge.self_check()["counts"]["tombstones"] >= 1
+        counts = bridge.self_check()["counts"]
+        assert counts["suppressions"] >= 1
+        assert counts["tombstones"] == 0
 
 
 @requires_node

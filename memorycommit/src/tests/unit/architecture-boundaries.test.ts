@@ -95,3 +95,24 @@ test('architecture boundary: legacy-imported material cannot enter Active retrie
   }, { sourcesById: new Map([[legacySource.id, legacySource]]), suppressedOrPurgedSourceIds: new Set(), snapshotSourceIds: new Set([legacySource.id]) });
   assert.equal(guard.reasonCode, 'LEGACY_HISTORY_NOT_EVIDENCE');
 });
+
+test('architecture boundary: forget is no longer model-facing or an unguarded bridge op', () => {
+  const main = read('main.py');
+  assert.match(main, /llm_tool\(name="memory_request_forget"/);
+  assert.doesNotMatch(main, /llm_tool\(name="memory_forget"/);
+  const bridge = read('memorycommit/src/bridge/bridge.ts');
+  assert.doesNotMatch(bridge, /case 'forget_item'/);
+  assert.doesNotMatch(bridge, /core\.forgetItem/);
+  assert.match(bridge, /case 'request_forget'/);
+  assert.match(bridge, /case 'confirm_forget_request'/);
+  assert.match(bridge, /core\.confirmForgetRequest\(/);
+  assert.doesNotMatch(bridge, /case 'add_tombstone'/);
+  assert.doesNotMatch(bridge, /core\.addTombstone/);
+  assert.match(bridge, /case 'request_forget_by_content'/);
+  assert.doesNotMatch(read('memorycommit/src/core/memory-core.ts'), /async addTombstone\(/);
+  assert.doesNotMatch(read('ts_core_bridge.py'), /def add_tombstone/);
+  assert.doesNotMatch(read('ts_core_integration.py'), /bridge\.forget_item/);
+  assert.doesNotMatch(read('ts_core_integration.py'), /bridge\.add_tombstone/);
+  assert.match(read('ts_core_integration.py'), /request_forget_by_content/);
+  assert.match(read('ts_core_integration.py'), /确认清除/);
+});

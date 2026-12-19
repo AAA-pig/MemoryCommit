@@ -35,10 +35,10 @@ class MemoryCommitPlugin(Star):
     async def memory_write(self, event: AstrMessageEvent, content: str, quote: str, tags: str = "", level: str = "day", importance: float = 0.5) -> str:
         """旧接口：写入一条记忆提案（与 memory_propose 同一闸门，仍走 candidate/确认队列）。\n\n        Args:\n            content(string): 要记住的事\n            quote(string): 必填；当前用户消息中支持该提案的原文逐字片段\n            tags(string): 概念标签，逗号分隔；首标签当 topic_slot\n            level(string): topic/day/week/month/quarter/year\n            importance(float): 0-1，仅作排序提示（不能钉住）\n        """
         return await _ts.run_memory_write(self, event, content, tags, level, importance, quote=quote)
-    @filter.llm_tool(name="memory_forget")
-    async def memory_forget(self, event: AstrMessageEvent, memory_id: str, reason: str = "") -> str:
-        """遗忘一条记忆（写墓碑并退休该条；不可撤回）。\n\n        Args:\n            memory_id(string): 记忆编号，来自 memory_search 结果\n            reason(string): 为什么忘\n        """
-        return await _ts.run_memory_forget(self, event, memory_id, reason)
+    @filter.llm_tool(name="memory_request_forget")
+    async def memory_request_forget(self, event: AstrMessageEvent, memory_id: str, reason: str = "") -> str:
+        """请求遗忘一条记忆：只创建待 owner 确认的清除请求，不能永久删除。\n\n        Args:\n            memory_id(string): 记忆编号，来自 memory_search 结果\n            reason(string): 可选说明（不会存入墓碑）\n        """
+        return await _ts.run_memory_request_forget(self, event, memory_id, reason)
     @filter.llm_tool(name="memory_deny")
     async def memory_deny(self, event: AstrMessageEvent, memory_id: str, why: str) -> str:
         """用户否认一条记忆时把它标为 contested（只标记，不删除）。\n\n        Args:\n            memory_id(string): 记忆编号，来自 memory_search 结果\n            why(string): 用户否认的原话或理由\n        """

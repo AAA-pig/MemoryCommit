@@ -1,5 +1,6 @@
 import type { ConfirmationActor } from '../core/confirm-queue/confirmation-queue.js';
-import type { EgressContext } from '../core/types/ledger-egress.js';
+import type { EgressContext, ModelTrustCategory } from '../core/types/ledger-egress.js';
+import { classifyModelEndpoint } from '../model/model-access-policy.js';
 import type { ConversationMessage } from '../core/types/conversation.js';
 import { ConversationRuntime } from '../application/conversation/conversation-runtime.js';
 import { ConversationArchive } from '../core/archive/conversation-archive.js';
@@ -61,11 +62,46 @@ function asStringArray(record: Record<string, unknown>, key: string): string[] {
   return value as string[];
 }
 
-function contextFromArgs(args: Record<string, unknown>): EgressContext {
+export interface BridgeTrustConfig {
+  /** Server-side allowlist (from env/CLI config), never from a bridge request. */
+  readonly trustedModelEndpoints?: readonly string[];
+}
+
+function contextFromArgs(args: Record<string, unknown>, trustedModelEndpoints: readonly string[] = []): EgressContext {
   const ctx = asRecord(args.context, 'context');
   const channel = ctx.channelType;
   if (channel !== 'owner_dm' && channel !== 'group' && channel !== 'channel' && channel !== 'unknown') {
     throw new BridgeInputError('context.channelType is invalid.');
+  }
+  const rawTrust = ctx.modelTrust;
+  if (rawTrust !== undefined && rawTrust !== 'trusted_local' && rawTrust !== 'remote' && rawTrust !== 'unknown') {
+    throw new BridgeInputError('context.modelTrust is invalid.');
+  }
+  // A caller-supplied trusted_local label is never authority. It may only be
+  // produced here by classifying server-configured endpoints plus the request
+  // destination metadata. Non-privileged labels remain hints; everything else
+  // starts fail-closed as unknown.
+  let modelTrust: ModelTrustCategory = rawTrust === 'remote' || rawTrust === 'unknown' ? rawTrust : 'unknown';
+  const configuredEndpoint = ctx.configuredEndpoint;
+  const actualRequestUrl = ctx.actualRequestUrl;
+  if (configuredEndpoint !== undefined && typeof configuredEndpoint !== 'string') {
+    throw new BridgeInputError('context.configuredEndpoint must be a string.');
+  }
+  if (actualRequestUrl !== undefined && typeof actualRequestUrl !== 'string') {
+    throw new BridgeInputError('context.actualRequestUrl must be a string.');
+  }
+  if (ctx.redirected !== undefined && typeof ctx.redirected !== 'boolean') {
+    throw new BridgeInputError('context.redirected must be a boolean.');
+  }
+  if (typeof configuredEndpoint === 'string' && typeof actualRequestUrl === 'string') {
+    modelTrust = classifyModelEndpoint({
+      configuredEndpoint,
+      actualRequestUrl,
+      trustedEndpoints: trustedModelEndpoints,
+      ...(typeof ctx.redirected === 'boolean' ? { redirected: ctx.redirected } : {}),
+    }).category;
+  } else if (ctx.redirected === true || rawTrust === 'trusted_local') {
+    modelTrust = 'unknown';
   }
   return {
     sessionId: String(ctx.sessionId ?? ''),
@@ -73,6 +109,7 @@ function contextFromArgs(args: Record<string, unknown>): EgressContext {
     presentParticipants: asStringArray(ctx, 'presentParticipants'),
     allowedAudience: asStringArray(ctx, 'allowedAudience'),
     leakCheckerHealthy: ctx.leakCheckerHealthy === true,
+    modelTrust,
   };
 }
 
@@ -105,13 +142,16 @@ function optionalNumber(record: Record<string, unknown>, key: string): number | 
  */
 export class BridgeDispatcher {
   private readonly conversation: ConversationRuntime;
+  private readonly trustedModelEndpoints: readonly string[];
 
   constructor(
     private readonly core: MemoryCore,
     private readonly statePath: string,
     archive?: ConversationArchive,
+    trustConfig: BridgeTrustConfig = {},
   ) {
     this.conversation = new ConversationRuntime(core, archive ?? new ConversationArchive());
+    this.trustedModelEndpoints = trustConfig.trustedModelEndpoints ?? [];
   }
 
   private async dispatch(op: string, args: Record<string, unknown>): Promise<unknown> {
@@ -145,7 +185,7 @@ export class BridgeDispatcher {
         return this.conversation.prepareRequest({
           sessionId: asString(args, 'sessionId'),
           text: typeof args.text === 'string' ? args.text : '',
-          egressContext: contextFromArgs({ context: args.context }),
+          egressContext: contextFromArgs({ context: args.context }, this.trustedModelEndpoints),
           ...(source !== undefined ? { source } : {}),
           ...(args.history !== undefined ? { history: conversationHistory(args.history) } : {}),
           ...(contextBudget !== undefined ? { contextTokenBudget: contextBudget } : {}),
@@ -205,6 +245,15 @@ export class BridgeDispatcher {
           ...(limit !== undefined ? { limit } : {}),
         }) };
       }
+
+      case 'model_access_settings':
+        return this.core.getModelAccessSettings();
+
+      case 'set_remote_d1_disclosure':
+        return { remoteD1Enabled: await this.core.setRemoteD1DisclosureEnabled(args.enabled === true) };
+
+      case 'set_remote_archive_extraction':
+        return { remoteArchiveExtractionEnabled: await this.core.setRemoteArchiveExtractionEnabled(args.enabled === true) };
 
       case 'record_source':
         return this.core.recordSource(asRecord(args.source, 'source') as unknown as RecordSourceInput);
@@ -405,18 +454,22 @@ export class BridgeDispatcher {
           ...(typeof args.subject === 'string' ? { subject: args.subject } : {}),
         });
 
-      case 'forget_item':
-        return this.core.forgetItem(asString(args, 'itemId'), typeof args.reason === 'string' ? args.reason : '');
+      case 'request_forget':
+        return this.core.requestForget(asString(args, 'itemId'));
+
+      case 'request_forget_by_content':
+        return { requests: await this.core.requestForgetByContent(asString(args, 'content')) };
+
+      case 'confirm_forget_request': {
+        const actor = asRecord(args.actor, 'actor') as unknown as import('../core/types/forget-request.js').DeletionConfirmActor;
+        return this.core.confirmForgetRequest(asString(args, 'requestId'), actor);
+      }
+
+      case 'list_deletion_requests':
+        return { requests: this.core.listDeletionRequests() };
 
       case 'deny_item':
         return this.core.denyItem(asString(args, 'itemId'), typeof args.why === 'string' ? args.why : '');
-
-      case 'add_tombstone':
-        return this.core.addTombstone({
-          content: asString(args, 'content'),
-          ...(typeof args.subject === 'string' ? { subject: args.subject } : {}),
-          ...(typeof args.topicSlot === 'string' ? { topicSlot: args.topicSlot } : {}),
-        });
 
       case 'lift_suppression':
         return { lifted: await this.core.liftSuppression(asString(args, 'suppressionId')) };
@@ -440,7 +493,7 @@ export class BridgeDispatcher {
         return this.core.selfCheck();
 
       case 'egress': {
-        const context = contextFromArgs(args);
+        const context = contextFromArgs(args, this.trustedModelEndpoints);
         const state = this.core.readState();
         let items = Object.values(state.items);
         if (Array.isArray(args.itemIds)) {

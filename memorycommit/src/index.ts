@@ -54,3 +54,5 @@ export * from './core/legacy-history/legacy-history-reader.js';
 export * from './core/repositories/active-memory-repositories.js';
 export * from './core/retrieval/evaluation.js';
 export * from './core/archive/conversation-archive.js';
+export * from './core/types/forget-request.js';
+export * from './model/model-access-policy.js';

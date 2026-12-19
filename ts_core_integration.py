@@ -23,6 +23,7 @@ except ImportError:  # 平铺测试导入
 
 _LOG = logging.getLogger("astrbot_plugin_memory_commit")
 OWNER_ACTOR = {"id": "owner", "isOwner": True, "authenticated": True}
+OWNER_DELETION_ACTOR = {**OWNER_ACTOR, "channelType": "owner_dm"}
 _ROOT = os.environ.get("JJ_STORAGE_ROOT", "").strip() or "D:\\jingjingMemory"
 DATA_DIR = Path(os.environ.get("JJ_MEMORY_DIR", "").strip() or _ROOT)
 OWNERS_FILE = DATA_DIR / "owners.json"
@@ -89,7 +90,7 @@ def sender_of(event) -> tuple:
     return sid[:64], name[:64]
 USAGE = (
     "用法：/记忆 [状态|搜索 <关键词>|待确认|看 <queueId>|确认 <queueId>|批量确认 <id1,id2>|"
-    "拒绝 <queueId> [原因]|误报 [passageKey] [说明]|旧档 <关键词>|压制 <topicSlot>|删除 <原文>|原话 [关键词]|人格 ...|"
+    "拒绝 <queueId> [原因]|误报 [passageKey] [说明]|旧档 <关键词>|压制 <topicSlot>|删除 <原文>(=清除请求)|待清除|确认清除 <request_id>|远程D1 [开|关]|远程提取 [开|关]|原话 [关键词]|人格 ...|"
     "容量 [N|确认]|冲刷 [确认]|沉淀|做梦 [small|large]|备份 [文件名]|导入 <文件名>|链 [N]|访问 [N]|导出 [文件名]|唤起 <关键词>|自检|帮助]"
 )
 
@@ -649,11 +650,54 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
         return "已压制 topicSlot=%s（suppressionId=%s）。可用 /记忆 自检 或桥接口核实。" % (
             rec.get("topicSlot"), rec.get("suppressionId")
         )
+    if sub == "远程D1":
+        if rest in ("开", "开启", "on", "1"):
+            await asyncio.to_thread(bridge.set_remote_d1_disclosure, True)
+            return "已开启：remote 模型可在 owner 私聊接收 D1（仅 owner 私聊可用；D0 仍仅可信本地 endpoint）。"
+        if rest in ("关", "关闭", "off", "0"):
+            await asyncio.to_thread(bridge.set_remote_d1_disclosure, False)
+            return "已关闭：remote 模型不再接收 D1；立即生效。"
+        current = await asyncio.to_thread(bridge.model_access_settings)
+        return "remote D1 = %s（用法：/记忆 远程D1 开|关）" % ("开启" if current.get("remoteD1Enabled") else "关闭")
+    if sub == "远程提取":
+        if rest in ("开", "开启", "on", "1"):
+            await asyncio.to_thread(bridge.set_remote_archive_extraction, True)
+            return "已开启：仅 raw archive extraction 任务可将原文发送到 remote endpoint；不授予 D0 记忆访问。"
+        if rest in ("关", "关闭", "off", "0"):
+            await asyncio.to_thread(bridge.set_remote_archive_extraction, False)
+            return "已关闭 remote raw archive extraction（默认禁止）。"
+        current = await asyncio.to_thread(bridge.model_access_settings)
+        return "remote archive extraction = %s（用法：/记忆 远程提取 开|关）" % (
+            "开启" if current.get("remoteArchiveExtractionEnabled") else "关闭")
+    if sub == "待清除":
+        requests = await asyncio.to_thread(bridge.list_deletion_requests)
+        pending = [r for r in requests if r.get("status") == "pending"]
+        if not pending:
+            return "没有待清除请求。"
+        lines = ["待 owner 确认清除 %d 条（目标已压制，未删除）：" % len(pending)]
+        for r in pending[:20]:
+            lines.append("%s · itemId=%s · createdAt=%s" % (
+                r.get("requestId"), r.get("itemId"), r.get("createdAtUtc")))
+        return "\n".join(lines)
+    if sub == "确认清除":
+        if not rest:
+            return "用法：/记忆 确认清除 <request_id>"
+        res = await asyncio.to_thread(bridge.confirm_forget_request, rest, OWNER_DELETION_ACTOR)
+        if res.get("ok"):
+            return "已确认清除 requestId=%s（tombstoneId=%s）" % (res.get("requestId"), res.get("tombstoneId"))
+        code = str(res.get("reasonCode") or "UNKNOWN")
+        if code == "PURGE_INCOMPLETE":
+            return "不能报告清除成功：Purge 覆盖尚不完整（Task B），请求 %s 仍保持压制、未删除。%s" % (
+                rest, res.get("reasonSummary") or "")
+        return "未确认清除：%s %s" % (code, res.get("reasonSummary") or "")
     if sub == "删除":
         if not rest:
-            return "用法：/记忆 删除 <原文>"
-        rec = await asyncio.to_thread(bridge.add_tombstone, rest)
-        return "已写入墓碑：tombstoneId=%s" % rec.get("tombstoneId")
+            return "用法：/记忆 删除 <原文>（只会创建清除请求，不会直接删除）"
+        requests = await asyncio.to_thread(bridge.request_forget_by_content, rest)
+        if not requests:
+            return "没有找到完全匹配的记忆；未删除。可用 /记忆 搜索 <关键词> 找到 memory id。"
+        ids = ", ".join(str(r.get("requestId")) for r in requests[:10])
+        return "已创建 %d 个清除请求：%s。目标已压制但未删除；请 owner 用 /记忆 确认清除 <request_id> 逐条确认。" % (len(requests), ids)
     if sub == "原话":
         srcs = await asyncio.to_thread(bridge.list_archive, rest, 8)
         if not srcs:
@@ -908,12 +952,15 @@ async def memory_write_text(plugin, event, content, tags="", level="day", import
     return out
 
 
-async def memory_forget_text(plugin, event, memory_id, reason=""):
+async def memory_request_forget_text(plugin, event, memory_id, reason=""):
     mid = str(memory_id or "").strip()
     if not mid:
-        return "memory_forget 需要 memory_id。"
-    res = await asyncio.to_thread(plugin.bridge.forget_item, mid, str(reason or ""))
-    return "已遗忘 %s（tombstoneId=%s）" % (res.get("itemId"), res.get("tombstoneId"))
+        return "memory_request_forget 需要 memory_id。"
+    res = await asyncio.to_thread(plugin.bridge.request_forget, mid)
+    request_id = str(res.get("requestId") or "")
+    return "已创建清除请求 %s（itemId=%s，status=%s）。该记忆已压制，未删除；请 owner 使用 /记忆 确认清除 %s。" % (
+        request_id, res.get("itemId"), res.get("status"), request_id
+    )
 
 
 async def memory_deny_text(plugin, event, memory_id, why):
@@ -965,13 +1012,13 @@ async def run_memory_write(plugin, event, content, tags="", level="day", importa
         return _legacy_tool_error("memory_write", e)
 
 
-async def run_memory_forget(plugin, event, memory_id, reason=""):
+async def run_memory_request_forget(plugin, event, memory_id, reason=""):
     if not is_owner(event):
         return OWNER_DENY_TEXT
     try:
-        return await memory_forget_text(plugin, event, memory_id, reason)
+        return await memory_request_forget_text(plugin, event, memory_id, reason)
     except Exception as e:
-        return _legacy_tool_error("memory_forget", e)
+        return _legacy_tool_error("memory_request_forget", e)
 
 
 async def run_memory_deny(plugin, event, memory_id, why):

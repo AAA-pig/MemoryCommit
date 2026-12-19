@@ -119,7 +119,7 @@ TS bridge 协议：一行一个 JSON 请求（`{"id":1,"op":"health","args":{}}`
 （`{"id":1,"ok":true,"result":{...}}` 或 `ok:false,error:{code,message}`）。支持
 `ping / health / record_source / capture_snapshot / commit_proposal / list_items /
 list_confirmations / get_confirmation_view / approve_confirmation / reject_confirmation /
-expire_confirmations / suppress_topic / add_tombstone / lift_suppression /
+expire_confirmations / suppress_topic / request_forget / request_forget_by_content / list_deletion_requests / confirm_forget_request / lift_suppression /
 list_suppressions / get_rejections / egress / search / get_source / list_sources /
 persona_list / persona_apply / persona_seed`。
 

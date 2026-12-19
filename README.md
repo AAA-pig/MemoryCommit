@@ -22,15 +22,16 @@ memorycommit/dist/bridge/cli.js → BridgeDispatcher → ConversationRuntime →
 cd memorycommit
 npm install
 npm run build
-npm test                       # 193 passed
+npm test                       # 212 passed
 cd ..
 .\.venv\Scripts\python.exe -m pytest -q       # 56 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 95.56%、TS 源 91.78%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 95.13%、TS 源 91.90%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 第一轮目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
 第二轮优化（归档、检索、只读评测）：`memorycommit/docs/architecture-optimization-round2.md`。
+Task A 安全与模型信任加固：`memorycommit/docs/task-a-security-hardening.md`。
 
 ## 质量门禁
 
@@ -66,7 +67,11 @@ python tools/check.py                # 全量：repo lint → TS lint/typecheck 
 /记忆 做梦 [small|large]      手动跑一轮 Dreaming（需已配本地模型）
 /记忆 拒绝 <queueId> [原因]
 /记忆 压制 <topicSlot>
-/记忆 删除 <原文>
+/记忆 删除 <原文>             旧命令：只创建清除请求，不直接删
+/记忆 待清除                  列出 pending 清除请求
+/记忆 确认清除 <request_id>   owner 私聊确认（Purge 未完成时拒绝报成功，保持压制）
+/记忆 远程D1 [开|关]           remote 模型是否可接收 owner 私聊 D1（默认开）
+/记忆 远程提取 [开|关]         raw archive extraction 的 remote opt-in（默认关）
 /记忆 原话 [关键词]
 /记忆 人格 ...                 list / 加|key|content[|priority] / 改|id|content / 删|id / 排|id1,id2
 /记忆 链 [N]                   最近提交回执 / 拒绝日志
@@ -80,7 +85,7 @@ python tools/check.py                # 全量：repo lint → TS lint/typecheck 
 /记忆 自检
 ```
 
-LLM 工具（7 个）：`memory_search`、`memory_propose` + 旧五件 `memory_write`（同 proposal 闸）、`memory_forget`、`memory_deny`、`memory_profile`、`memory_persona`（只读 list；模型无权改 self）。
+LLM 工具（7 个）：`memory_search`、`memory_propose` + 旧五件 `memory_write`（同 proposal 闸）、`memory_request_forget`（只创建清除请求，不删除）、`memory_deny`、`memory_profile`、`memory_persona`（只读 list；模型无权改 self）。
 模型不能写 status/pinned 等；Core 决定 candidate/active/pending_confirm。注入预算实测见 `memorycommit/docs/injection-budget-tuning.md`：4 槽 / 420 字 / 每条 80 字，25min 冷却为未实测初值（env 可调）。
 
 ## 配置
@@ -97,6 +102,7 @@ LLM 工具（7 个）：`memory_search`、`memory_propose` + 旧五件 `memory_w
 | `JJ_MEMORY_TS_TIMEOUT` | `20` | 单次 bridge 请求超时（秒） |
 | `JJ_MEMORY_TS_LOCAL_ENDPOINT` | 空（当前未部署） | 本地 Qwen endpoint（OpenAI compatible） |
 | `JJ_MEMORY_TS_LOCAL_MODEL` | `qwen2.5-3b-instruct` | 本地模型名 |
+| `JJ_MEMORY_TS_TRUSTED_MODEL_ENDPOINTS` | 空 | 服务端 endpoint allowlist（逗号分隔）；仅字面 127.0.0.1 + allowlist + 实际 destination 一致 + 无 redirect 才可 trusted_local（D0）；默认为空时 fail-closed |
 | `JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS` | `24`（需有 golden cases 才自动跑，0 关） | 后台检索质量评测间隔；按 state 目录写 `evaluation/retrieval-eval.jsonl` |
 | `JJ_MEMORY_RETRIEVAL_EVAL_SAMPLE` | `30` | 每次诊断抽多少条 selfEcho（不是质量 Recall） |
 | `JJ_MEMORY_RECORD_GROUP` | `0` | 默认不记录 group 非 owner 消息/回复；=1 显式 opt-in |
@@ -119,6 +125,7 @@ owner 名单也可写在 `DATA_DIR/owners.json`（字符串列表或 `{"owners":
   本地模型缺失只让候选回复检查 degraded（deterministic 规则照跑，不因此关闭注入）；fail-closed 只用于受限 audience 且有 withheld items 的候选检查。
   部署接口：`memorycommit/docs/local-model-deploy.md`、`config/local-model.env.example`、`npm run local-model:check`；`health.leakCheckerConfigured` 区分“未配置”和“已配置但不健康”。
 - 所有记忆逻辑都在 TS Core；Python 只做 AstrBot 必需 I/O。没有旧引擎代码。
+- Task A：两阶段遗忘已上线（`memory_request_forget` → `/记忆 待清除` → owner `/记忆 确认清除`）；物理 Purge 尚未实现，确认会返回 `PURGE_INCOMPLETE` 并继续保持 suppressed。旧 `/记忆 删除 <原文>` 只创建清除请求，不能直接写墓碑。D0 只允许经服务端 allowlist + endpoint 元数据验证的 trusted_local；AstrBot 当前为 remote，默认 D0 不注入。详见 `memorycommit/docs/task-a-security-hardening.md`。
 - 旧档案 `D:\jingjingMemory\legacy-archive` 只读。2026-12-18 架构轮把 Legacy History 与 Active Memory 隔离：
   bridge 的旧档查询改走只读 `LegacyHistoryReader`（不分类、不写回）；默认 Active 检索、Dreaming、
   新 evidence 与关系目标都排除 migrationRunId/legacy_import；MemoryCore.search 不再使用 legacyClueGraph。

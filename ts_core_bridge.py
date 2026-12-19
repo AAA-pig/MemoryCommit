@@ -87,8 +87,13 @@ def build_astrbot_egress_context(
     group: bool,
     owner: bool,
     leak_checker_healthy: bool,
+    model_trust: str = "remote",
 ) -> dict:
-    """与 TS AstrBotAdapter 同口径：群聊/非授权 = restricted；owner 私聊 = owner_dm。"""
+    """与 TS AstrBotAdapter 同口径：群聊/非授权 = restricted；owner 私聊 = owner_dm。
+
+    AstrBot's primary conversation model is remote/untrusted by default; only an
+    explicitly allowlisted 127.0.0.1 endpoint may be passed as trusted_local.
+    """
     sid = str(sender_id or "unknown")
     if group:
         channel_type, present, allowed = "group", [sid, "unknown"], []
@@ -102,6 +107,7 @@ def build_astrbot_egress_context(
         "presentParticipants": present,
         "allowedAudience": allowed,
         "leakCheckerHealthy": bool(leak_checker_healthy),
+        "modelTrust": str(model_trust or "unknown"),
     }
 
 
@@ -448,21 +454,29 @@ class TsCoreBridge:
             args["subject"] = subject
         return self.request("suppress_topic", args)
 
-    def forget_item(self, item_id: str, reason: str = "") -> dict:
-        return self.request("forget_item", {"itemId": item_id, "reason": reason})
+    def request_forget(self, item_id: str) -> dict:
+        return self.request("request_forget", {"itemId": item_id})
+
+    def confirm_forget_request(self, request_id: str, actor: dict) -> dict:
+        return self.request("confirm_forget_request", {"requestId": request_id, "actor": actor})
+
+    def list_deletion_requests(self) -> list:
+        return self.request("list_deletion_requests").get("requests") or []
+    def model_access_settings(self) -> dict:
+        return self.request("model_access_settings")
+
+    def set_remote_d1_disclosure(self, enabled: bool) -> dict:
+        return self.request("set_remote_d1_disclosure", {"enabled": bool(enabled)})
+
+    def set_remote_archive_extraction(self, enabled: bool) -> dict:
+        return self.request("set_remote_archive_extraction", {"enabled": bool(enabled)})
+
 
     def deny_item(self, item_id: str, why: str = "") -> dict:
         return self.request("deny_item", {"itemId": item_id, "why": why})
 
-    def add_tombstone(
-        self, content: str, subject: str | None = None, topic_slot: str | None = None
-    ) -> dict:
-        args: dict = {"content": content}
-        if subject is not None:
-            args["subject"] = subject
-        if topic_slot is not None:
-            args["topicSlot"] = topic_slot
-        return self.request("add_tombstone", args)
+    def request_forget_by_content(self, content: str) -> list:
+        return self.request("request_forget_by_content", {"content": content}).get("requests") or []
 
     def lift_suppression(self, suppression_id: str) -> bool:
         return bool(self.request("lift_suppression", {"suppressionId": suppression_id}).get("lifted"))

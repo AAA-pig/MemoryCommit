@@ -79,6 +79,19 @@ export function validateEvidenceAndRelations(
       );
     }
 
+    if (source.provenance === 'user_confirmation') {
+      if (
+        source.confirmedFromSourceId === undefined ||
+        source.confirmedFromSourceId === source.id ||
+        !ctx.sourcesById.has(source.confirmedFromSourceId)
+      ) {
+        return fail(
+          'USER_CONFIRMATION_UNBOUND',
+          'A user_confirmation source must bind to the specific original source it confirms.',
+        );
+      }
+    }
+
     const isFactOrProfile = proposal.candidateKind === 'fact' || proposal.candidateKind === 'profile';
 
     if (isAssistantSpeaker(source.speaker) && isFactOrProfile) {
@@ -96,13 +109,22 @@ export function validateEvidenceAndRelations(
     }
 
     if (
-      isFactOrProfile &&
       source.provenance !== 'user_confirmation' &&
       (source.frame !== 'literal' || source.isRoleplaySegment)
     ) {
       return fail(
         'FRAME_ESCALATION_FORBIDDEN',
-        'Non-literal or roleplay-segment utterance cannot be promoted to fact/profile without a separate user_confirmation Source.',
+        'Non-literal or roleplay-segment evidence cannot create any formal memory type without a separate user_confirmation Source.',
+      );
+    }
+
+    if (
+      source.provenance === 'user_confirmation' &&
+      (source.frame !== 'literal' || source.isRoleplaySegment)
+    ) {
+      return fail(
+        'FRAME_ESCALATION_FORBIDDEN',
+        'A user_confirmation source must itself be a literal evidence source.',
       );
     }
 

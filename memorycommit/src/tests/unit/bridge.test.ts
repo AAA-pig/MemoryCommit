@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { BridgeDispatcher } from '../../bridge/bridge.js';
 import { parseBridgeArgs } from '../../bridge/cli.js';
 import { addSource, buildProposal, makeCore, spanOf } from '../helpers.js';
+import type { MemoryItem } from '../../core/types/source-item.js';
 
 test('bridge: health is explicit that the Qwen local model is not deployed yet', async () => {
   const core = makeCore();
@@ -76,7 +77,7 @@ test('bridge: record_source → capture_snapshot → commit_proposal goes throug
 
 test('bridge: owner_dm egress injects without a local model and marks candidates unconfirmed', async () => {
   const core = makeCore();
-  const dispatcher = new BridgeDispatcher(core, 'state.json');
+  const dispatcher = new BridgeDispatcher(core, 'state.json', undefined, { trustedModelEndpoints: ['http://127.0.0.1:8080'] });
   const src = await addSource(core, { rawText: 'I like apples.' });
   const snap = await core.captureSnapshot({ runId: 'bridge-egress-run', cycle: 'manual' });
   await core.commitProposal(buildProposal(snap, [spanOf(src)], { content: 'user likes apples' }));
@@ -91,6 +92,8 @@ test('bridge: owner_dm egress injects without a local model and marks candidates
         presentParticipants: ['user'],
         allowedAudience: ['user'],
         leakCheckerHealthy: false,
+        configuredEndpoint: 'http://127.0.0.1:8080',
+        actualRequestUrl: 'http://127.0.0.1:8080/v1/chat/completions',
       },
     },
   });
@@ -118,6 +121,9 @@ test('bridge: parseBridgeArgs reads env defaults and CLI overrides', () => {
   assert.equal(timed.localTimeoutMs, 4500);
   const badTimeout = parseBridgeArgs([], { JJ_STORAGE_ROOT: 'E:\\mem', JJ_MEMORY_TS_LOCAL_TIMEOUT_MS: 'nope' });
   assert.equal(badTimeout.localTimeoutMs, 6000);
+  const trusted = parseBridgeArgs([], { JJ_STORAGE_ROOT: 'E:\\mem', JJ_MEMORY_TS_TRUSTED_MODEL_ENDPOINTS: 'http://127.0.0.1:8080, http://127.0.0.1:8081' });
+  assert.deepEqual(trusted.trustedModelEndpoints, ['http://127.0.0.1:8080', 'http://127.0.0.1:8081']);
+  assert.deepEqual(options.trustedModelEndpoints, []);
 });
 
 
@@ -170,8 +176,8 @@ test('bridge egress: budget preserves caller search-rank order, returns promptBl
       };
     }
   });
-  const dispatcher = new BridgeDispatcher(core, 'state.json');
-  const ctx = { sessionId: 's', channelType: 'owner_dm', presentParticipants: ['user'], allowedAudience: ['user'], leakCheckerHealthy: true };
+  const dispatcher = new BridgeDispatcher(core, 'state.json', undefined, { trustedModelEndpoints: ['http://127.0.0.1:8080'] });
+  const ctx = { sessionId: 's', channelType: 'owner_dm', presentParticipants: ['user'], allowedAudience: ['user'], leakCheckerHealthy: true, configuredEndpoint: 'http://127.0.0.1:8080', actualRequestUrl: 'http://127.0.0.1:8080/v1/chat/completions' };
   const args = { context: ctx, itemIds: ['x3', 'x1', 'x5'], slots: 1, maxChars: 420, cooldownMinutes: 25 };
   const first = await dispatcher.handle({ id: 1, op: 'egress', args });
   const r1 = first.result as { allowedItems: { id: string }[]; promptBlock: string; injectionBudget: { selected: number } };
@@ -205,4 +211,61 @@ test('bridge: roleplay flag persists in meta; expiry and leak-review ops are exp
   const bulk = await dispatcher.handle({ id: 7, op: 'approve_confirmations', args: { queueIds: [], actor: {} } });
   assert.equal(bulk.ok, true);
   assert.deepEqual((bulk.result as { results: unknown[] }).results, []);
+});
+
+function d0MemoryItem(): MemoryItem {
+  return {
+    id: 'bridge-d0', namespace: 'user_memory', kind: 'fact', status: 'active', subject: 'user', topicSlot: 'bridge-d0',
+    content: 'bridge d0 secret content', disclosure: 'D0', evidenceSpans: [], supportingSourceIds: [], distinctDayCount: 1,
+    corePinned: false, createdAtUtc: '2026-12-01T10:00:00.000Z', updatedAtUtc: '2026-12-01T10:00:00.000Z',
+  };
+}
+
+test('bridge trust: spoofed trusted_local and forged allowlist metadata cannot expose D0', async () => {
+  const core = makeCore();
+  await core.store.transact((draft) => { draft.items['bridge-d0'] = d0MemoryItem(); });
+  const baseContext = { sessionId: 's', channelType: 'owner_dm', presentParticipants: ['user'], allowedAudience: ['user'], leakCheckerHealthy: true };
+  const endpoint = 'http://127.0.0.1:8080';
+  const dispatcher = new BridgeDispatcher(core, 'state.json');
+  for (const context of [
+    { ...baseContext, modelTrust: 'trusted_local' },
+    { ...baseContext, modelTrust: 'trusted_local', configuredEndpoint: endpoint, actualRequestUrl: endpoint + '/v1/chat/completions' },
+    { ...baseContext, modelTrust: 'trusted_local', trustedEndpoints: [endpoint], configuredEndpoint: endpoint, actualRequestUrl: endpoint + '/v1/chat/completions' },
+    { ...baseContext },
+  ]) {
+    const response = await dispatcher.handle({ id: 1, op: 'egress', args: { context } });
+    assert.equal(response.ok, true);
+    assert.equal((response.result as { allowedItems: unknown[] }).allowedItems.length, 0);
+  }
+});
+
+test('bridge trust: server allowlist + actual endpoint metadata permits trusted local; redirect/path/host variations fail closed', async () => {
+  const core = makeCore();
+  await core.store.transact((draft) => { draft.items['bridge-d0'] = d0MemoryItem(); });
+  const endpoint = 'http://127.0.0.1:8080';
+  const baseContext = { sessionId: 's', channelType: 'owner_dm', presentParticipants: ['user'], allowedAudience: ['user'], leakCheckerHealthy: true };
+  const trusted = new BridgeDispatcher(core, 'state.json', undefined, { trustedModelEndpoints: [endpoint] });
+  const allowed = await trusted.handle({ id: 1, op: 'egress', args: { context: { ...baseContext, configuredEndpoint: endpoint, actualRequestUrl: endpoint + '/v1/chat/completions' } } });
+  assert.deepEqual((allowed.result as { allowedItems: { id: string }[] }).allowedItems.map((x) => x.id), ['bridge-d0']);
+
+  for (const extra of [
+    { redirected: true },
+    { actualRequestUrl: 'http://127.0.0.1:9999/v1/chat/completions' },
+    { configuredEndpoint: endpoint + '/v1', actualRequestUrl: endpoint + '/v1evil' },
+    { configuredEndpoint: endpoint, actualRequestUrl: 'https://evil.example/v1/chat/completions' },
+    { configuredEndpoint: 'http://localhost:8080', actualRequestUrl: 'http://localhost:8080/v1/chat/completions' },
+  ]) {
+    const context = { ...baseContext, configuredEndpoint: endpoint, actualRequestUrl: endpoint + '/v1/chat/completions', ...extra };
+    const response = await trusted.handle({ id: 2, op: 'egress', args: { context } });
+    assert.equal(response.ok, true);
+    assert.equal((response.result as { allowedItems: unknown[] }).allowedItems.length, 0, JSON.stringify(extra));
+  }
+  const pathTrusted = new BridgeDispatcher(core, 'state.json', undefined, { trustedModelEndpoints: [endpoint + '/v1'] });
+  const pathOk = await pathTrusted.handle({ id: 3, op: 'egress', args: { context: { ...baseContext, configuredEndpoint: endpoint + '/v1', actualRequestUrl: endpoint + '/v1/chat' } } });
+  assert.equal((pathOk.result as { allowedItems: unknown[] }).allowedItems.length, 1);
+  const pathBad = await pathTrusted.handle({ id: 4, op: 'egress', args: { context: { ...baseContext, configuredEndpoint: endpoint + '/v1', actualRequestUrl: endpoint + '/v1evil' } } });
+  assert.equal((pathBad.result as { allowedItems: unknown[] }).allowedItems.length, 0);
+  const lan = new BridgeDispatcher(core, 'state.json', undefined, { trustedModelEndpoints: ['http://192.168.1.5:8080'] });
+  const lanResp = await lan.handle({ id: 5, op: 'egress', args: { context: { ...baseContext, configuredEndpoint: 'http://192.168.1.5:8080', actualRequestUrl: 'http://192.168.1.5:8080/v1/chat' } } });
+  assert.equal((lanResp.result as { allowedItems: unknown[] }).allowedItems.length, 0);
 });

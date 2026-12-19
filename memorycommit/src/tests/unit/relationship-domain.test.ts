@@ -5,7 +5,7 @@ import { aggregateTimeQuality, earliestValidFrom, isValidityExpired } from '../.
 import { traverseRelationships } from '../../core/relationship-graph.js';
 import type { MemoryRelationship } from '../../core/types/relationship.js';
 import type { MemorySource } from '../../core/types/source-item.js';
-import { addSource, commitOnSnapshot, FIXED_NOW, makeCore, seedTwoDayFact, spanOf } from '../helpers.js';
+import { addSource, commitOnSnapshot, FIXED_NOW, forgetAfterVerifiedPurge, makeCore, makePurgeVerifiedCore, seedTwoDayFact, spanOf } from '../helpers.js';
 
 function fakeSource(over: Partial<MemorySource> = {}): MemorySource {
   return {
@@ -143,7 +143,7 @@ test('relationships: duplicate relation entries in one proposal collapse to one 
 });
 
 test('relationships: forgetting an endpoint removes incident edges from the active store', async () => {
-  const core = makeCore();
+  const core = makePurgeVerifiedCore();
   const seeded = await seedTwoDayFact(core);
   const targetId = seeded.receipt.itemId as string;
   const src = await addSource(core, { rawText: 'Another relation to forget.' });
@@ -153,7 +153,7 @@ test('relationships: forgetting an endpoint removes incident edges from the acti
     proposedRelations: [{ targetItemId: targetId, relationType: 'related' }],
   });
   assert.equal(core.listRelationships().length, 1);
-  await core.forgetItem(receipt.itemId as string);
+  await forgetAfterVerifiedPurge(core, receipt.itemId as string);
   assert.equal(core.listRelationships().length, 0);
   assert.equal(core.listRelationships(targetId).length, 0);
 });

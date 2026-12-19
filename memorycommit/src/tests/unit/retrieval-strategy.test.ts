@@ -5,7 +5,7 @@ import { selectSelfEvalCases } from '../../core/retrieval/evaluation.js';
 import { FIXED_NOW, makeCore, seedTwoDayFact } from '../helpers.js';
 
 const ownerCtx = {
-  sessionId: 's', channelType: 'owner_dm' as const, presentParticipants: ['owner'], allowedAudience: ['owner'], leakCheckerHealthy: false,
+  sessionId: 's', channelType: 'owner_dm' as const, presentParticipants: ['owner'], allowedAudience: ['owner'], leakCheckerHealthy: false, modelTrust: 'trusted_local' as const,
 };
 
 test('retrieval strategy: recall includes contested; injection search and egress withhold it explicitly', async () => {

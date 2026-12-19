@@ -22,6 +22,7 @@ import { assertActiveStoragePath, assertWritableStoragePath } from '../storage/l
 import type { StorageLayoutConfig } from '../types/storage-layout.js';
 import type { MemoryRelationship } from '../types/relationship.js';
 import type { ConversationSessionState } from '../types/conversation.js';
+import type { DeletionRequestRecord } from '../types/forget-request.js';
 import { CURRENT_CORE_SCHEMA_VERSION, migrateCoreState } from './schema-migrations.js';
 
 export interface StoredSnapshot {
@@ -66,6 +67,8 @@ export interface CoreState {
   conversationSessions: Record<string, ConversationSessionState>;
   /** Named incremental read cursors into the separate conversation archive. */
   archiveCursors: Record<string, string>;
+  /** Persistent two-stage deletion requests; pending ones never expire automatically. */
+  deletionRequests: Record<string, DeletionRequestRecord>;
   legacyClueGraph?: LegacyClueGraph;
   /** Audited owner promotions from candidate to active (batch confirm). */
   promotionAudits?: PromotionAuditEntry[];
@@ -103,6 +106,7 @@ export function createEmptyCoreState(salt: string = generateFingerprintSalt()): 
     relationships: {},
     conversationSessions: {},
     archiveCursors: {},
+    deletionRequests: {},
   };
 }
 

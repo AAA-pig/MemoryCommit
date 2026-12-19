@@ -75,6 +75,7 @@ def test_build_astrbot_egress_context_matches_ts_adapter_semantics():
         "presentParticipants": ["owner"],
         "allowedAudience": ["owner"],
         "leakCheckerHealthy": False,
+        "modelTrust": "remote",
     }
     group = build_astrbot_egress_context(
         umo="g", sender_id="10086", group=True, owner=False, leak_checker_healthy=True

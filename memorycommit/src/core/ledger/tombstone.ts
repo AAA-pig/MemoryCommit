@@ -127,7 +127,7 @@ export function makeTombstoneFromContent(params: {
   readonly tombstoneId: string;
   readonly content: string;
   readonly salt: string;
-  readonly originReason: TombstoneRecord['originReason'];
+  readonly originReason: NonNullable<TombstoneRecord['originReason']>;
   readonly createdAtUtc: string;
   readonly retainUntilUtc: string;
   readonly subject?: string;
@@ -141,6 +141,29 @@ export function makeTombstoneFromContent(params: {
     ...(params.subject !== undefined ? { subject: params.subject } : {}),
     ...(params.topicSlot !== undefined ? { topicSlot: params.topicSlot } : {}),
     originReason: params.originReason,
+    createdAtUtc: params.createdAtUtc,
+    retainUntilUtc: params.retainUntilUtc,
+  };
+}
+
+/**
+ * Minimal tombstone left after a confirmed owner deletion. It intentionally
+ * contains only the salted content fingerprint and topic slot (plus audit
+ * bookkeeping); it never stores raw content, subject, or a free-text reason.
+ */
+export function makeMinimalDeletionTombstone(params: {
+  readonly tombstoneId: string;
+  readonly content: string;
+  readonly topicSlot: string;
+  readonly salt: string;
+  readonly createdAtUtc: string;
+  readonly retainUntilUtc: string;
+}): TombstoneRecord {
+  return {
+    tombstoneId: params.tombstoneId,
+    scope: 'topic_slot',
+    saltedContentHash: computeSaltedContentHash(params.content, params.salt),
+    topicSlot: params.topicSlot,
     createdAtUtc: params.createdAtUtc,
     retainUntilUtc: params.retainUntilUtc,
   };

@@ -5,9 +5,11 @@ import type {
   MemoryCoreOptions,
   MemoryProposal,
   MemorySource,
+  PurgeCoverageVerifier,
   RecordSourceInput,
+  TombstoneRecord,
 } from '../index.js';
-import { InMemoryStore, MemoryCore, DEFAULT_POLICY } from '../index.js';
+import { InMemoryStore, MemoryCore, DEFAULT_POLICY, makeTombstoneFromContent } from '../index.js';
 
 export const OWNER = { id: 'owner-1', isOwner: true, authenticated: true } as const;
 export const NOT_OWNER = { id: 'guest-1', isOwner: false, authenticated: true } as const;
@@ -115,4 +117,51 @@ export async function seedTwoDayFact(
     candidateKind: 'fact',
   });
   return { first, second, snapshot, receipt };
+}
+
+export const OWNER_DELETION_ACTOR = {
+  id: 'owner-1',
+  isOwner: true,
+  authenticated: true,
+  channelType: 'owner_dm',
+} as const;
+
+/** Explicit test injection for Task B's future purge verifier; ordinary cores have none and refuse. */
+export const TEST_PURGE_COVERAGE_VERIFIER: PurgeCoverageVerifier = { verify: () => true };
+
+export function makePurgeVerifiedCore(options: Partial<MemoryCoreOptions> = {}): MemoryCore {
+  return makeCore({ ...options, purgeCoverageVerifier: TEST_PURGE_COVERAGE_VERIFIER });
+}
+
+/** Exercises the future successful path on a core explicitly given a verifier fake. */
+export async function forgetAfterVerifiedPurge(
+  core: MemoryCore,
+  itemId: string,
+): Promise<{ readonly requestId: string; readonly tombstoneId: string }> {
+  const request = await core.requestForget(itemId);
+  const result = await core.confirmForgetRequest(request.requestId, OWNER_DELETION_ACTOR);
+  if (!result.ok || result.tombstoneId === undefined) throw new Error('verified purge confirmation did not succeed');
+  return { requestId: request.requestId, tombstoneId: result.tombstoneId };
+}
+
+let testTombstoneSeq = 0;
+
+/** Seeds a pre-existing tombstone so resurrection tests do not need a public delete API. */
+export async function seedTombstone(
+  core: MemoryCore,
+  input: { readonly content: string; readonly subject?: string; readonly topicSlot?: string; readonly originReason?: TombstoneRecord['originReason'] },
+): Promise<void> {
+  testTombstoneSeq += 1;
+  await core.store.transact((draft) => {
+    draft.tombstones.push(makeTombstoneFromContent({
+      tombstoneId: `test-tombstone-${testTombstoneSeq}`,
+      content: input.content,
+      salt: draft.salt,
+      originReason: input.originReason ?? 'user_purge',
+      createdAtUtc: core.nowUtc(),
+      retainUntilUtc: '9999-12-31T23:59:59.999Z',
+      ...(input.subject !== undefined ? { subject: input.subject } : {}),
+      ...(input.topicSlot !== undefined ? { topicSlot: input.topicSlot } : {}),
+    }));
+  });
 }

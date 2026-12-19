@@ -80,7 +80,12 @@ export type ReasonCode =
   // Legacy History is historical archive material, never evidence for new cognition.
   | 'LEGACY_HISTORY_NOT_EVIDENCE'
   // A proposal supplied an invalid dual-time interval.
-  | 'INVALID_TIME_RANGE';
+  | 'INVALID_TIME_RANGE'
+  // Two-stage forgetting and model-trust gates.
+  | 'DELETION_REQUEST_NOT_FOUND'
+  | 'DELETION_REQUEST_NOT_PENDING'
+  | 'PURGE_INCOMPLETE'
+  | 'USER_CONFIRMATION_UNBOUND';
 
 export const HIGH_IMPACT_DOMAINS: ReadonlySet<HighImpactDomain> = new Set<HighImpactDomain>([
   'credentials',

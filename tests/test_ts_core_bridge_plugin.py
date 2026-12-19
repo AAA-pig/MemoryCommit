@@ -143,17 +143,37 @@ class FakeBridge:
         self.calls.append(("suppress", topic_slot))
         return {"suppressionId": "sup-1", "topicSlot": topic_slot}
 
-    def forget_item(self, item_id, reason=""):
-        self.calls.append(("forget_item", item_id, reason))
-        return {"itemId": item_id, "tombstoneId": "tomb-9"}
+    def request_forget(self, item_id):
+        self.calls.append(("request_forget", item_id))
+        return {"requestId": "delreq_1", "itemId": item_id, "status": "pending", "createdAtUtc": "2026-12-01T10:00:00.000Z"}
+
+    def request_forget_by_content(self, content):
+        self.calls.append(("request_forget_by_content", content))
+        return [{"requestId": "delreq_2", "itemId": "i1", "status": "pending", "createdAtUtc": "2026-12-01T10:00:00.000Z"}]
+
+    def confirm_forget_request(self, request_id, actor):
+        self.calls.append(("confirm_forget_request", request_id, actor))
+        return {"ok": False, "requestId": request_id, "reasonCode": "PURGE_INCOMPLETE", "reasonSummary": "not verified"}
+
+    def list_deletion_requests(self):
+        self.calls.append(("list_deletion_requests",))
+        return [{"requestId": "delreq_1", "itemId": "i1", "status": "pending", "createdAtUtc": "2026-12-01T10:00:00.000Z"}]
+
+    def model_access_settings(self):
+        self.calls.append(("model_access_settings",))
+        return {"remoteD1Enabled": True, "remoteArchiveExtractionEnabled": False}
+
+    def set_remote_d1_disclosure(self, enabled):
+        self.calls.append(("set_remote_d1_disclosure", enabled))
+        return {"remoteD1Enabled": bool(enabled)}
+
+    def set_remote_archive_extraction(self, enabled):
+        self.calls.append(("set_remote_archive_extraction", enabled))
+        return {"remoteArchiveExtractionEnabled": bool(enabled)}
 
     def deny_item(self, item_id, why=""):
         self.calls.append(("deny_item", item_id, why))
         return {"itemId": item_id, "status": "contested"}
-
-    def add_tombstone(self, content, subject=None, topic_slot=None):
-        self.calls.append(("tombstone", content))
-        return {"tombstoneId": "tomb-1"}
 
     def list_items(self):
         self.calls.append(("list_items",))
@@ -303,7 +323,10 @@ def test_cmd_memory_routes_subcommands_to_ts_core(plugin):
     assert "没确认" in _cmd(plugin, "/记忆 确认 nope")
     assert "已拒绝" in _cmd(plugin, "/记忆 拒绝 q1 不想要")
     assert "已压制" in _cmd(plugin, "/记忆 压制 pet")
-    assert "墓碑" in _cmd(plugin, "/记忆 删除 用户养了猫")
+    delete_out = _cmd(plugin, "/记忆 删除 用户养了猫")
+    assert "清除请求" in delete_out and "未删除" in delete_out
+    assert ("request_forget_by_content", "用户养了猫") in plugin.bridge.calls
+    assert not any(call[0] == "tombstone" for call in plugin.bridge.calls)
     assert "原话" not in _cmd(plugin, "/记忆 原话 apple")
     assert "I like apples." in _cmd(plugin, "/记忆 原话 apple")
     assert "calm" in _cmd(plugin, "/记忆 人格")
@@ -445,7 +468,7 @@ def test_export_markdown_and_awaken_preview(plugin, tmp_path):
 
 def test_legacy_llm_tools_use_single_write_path_and_owner_gate(plugin):
     event = _Event("I like apples.")
-    for name in ("memory_write", "memory_search", "memory_forget", "memory_deny", "memory_profile", "memory_persona"):
+    for name in ("memory_write", "memory_search", "memory_request_forget", "memory_deny", "memory_profile", "memory_persona"):
         assert hasattr(plugin, name)
     asyncio.run(plugin.inject_memory(event, _Req("I like apples.")))
     out = asyncio.run(plugin.memory_write(event, "user likes apples", "I like apples.", "apple,type:note", "day", 0.8))
@@ -464,14 +487,14 @@ def test_legacy_llm_tools_use_single_write_path_and_owner_gate(plugin):
 
     assert "calm" in asyncio.run(plugin.memory_persona(event, "list"))
     assert "模型无权" in asyncio.run(plugin.memory_persona(event, "add", "", "x"))
-    assert "已遗忘" in asyncio.run(plugin.memory_forget(event, "i1", "用户要求"))
+    assert "已创建清除请求" in asyncio.run(plugin.memory_request_forget(event, "i1", "用户要求"))
     assert "contested" in asyncio.run(plugin.memory_deny(event, "i1", "用户说记错了"))
-    assert ("forget_item", "i1", "用户要求") in plugin.bridge.calls
+    assert ("request_forget", "i1") in plugin.bridge.calls
     assert ("deny_item", "i1", "用户说记错了") in plugin.bridge.calls
 
     other = _Event(umo="999:FriendMessage:2")
     assert asyncio.run(plugin.memory_write(other, "x", "x")) == ti.OWNER_DENY_TEXT
-    assert asyncio.run(plugin.memory_forget(other, "i1")) == ti.OWNER_DENY_TEXT
+    assert asyncio.run(plugin.memory_request_forget(other, "i1")) == ti.OWNER_DENY_TEXT
     assert asyncio.run(plugin.memory_deny(other, "i1", "x")) == ti.OWNER_DENY_TEXT
     assert asyncio.run(plugin.memory_profile(other, "x", "x")) == ti.OWNER_DENY_TEXT
     assert asyncio.run(plugin.memory_persona(other, "list")) == ti.OWNER_DENY_TEXT
@@ -593,7 +616,7 @@ def test_legacy_tool_validation_and_error_paths(plugin, monkeypatch):
     assert "非空 content" in asyncio.run(ti.memory_write_text(plugin, _Event(), ""))
     asyncio.run(plugin.inject_memory(_Event("raw"), _Req("raw")))
     assert "已提交提案" in asyncio.run(ti.memory_write_text(plugin, _Event("raw"), "x", level="bogus", importance="nope", quote="raw"))
-    assert "需要 memory_id" in asyncio.run(ti.memory_forget_text(plugin, _Event(), ""))
+    assert "需要 memory_id" in asyncio.run(ti.memory_request_forget_text(plugin, _Event(), ""))
     assert "需要 memory_id" in asyncio.run(ti.memory_deny_text(plugin, _Event(), "", ""))
     assert "需要 why" in asyncio.run(ti.memory_deny_text(plugin, _Event(), "i1", ""))
     assert "非空 fact" in asyncio.run(ti.memory_profile_text(plugin, _Event(), ""))
@@ -607,7 +630,7 @@ def test_legacy_tool_validation_and_error_paths(plugin, monkeypatch):
         raise RuntimeError("down")
     for runner, helper, args in (
         (ti.run_memory_write, "memory_write_text", ("x",)),
-        (ti.run_memory_forget, "memory_forget_text", ("i1",)),
+        (ti.run_memory_request_forget, "memory_request_forget_text", ("i1",)),
         (ti.run_memory_deny, "memory_deny_text", ("i1", "why")),
         (ti.run_memory_profile, "memory_profile_text", ("fact",)),
         (ti.run_memory_persona, "memory_persona_text", ("list",)),
@@ -689,7 +712,7 @@ def test_group_umo_is_never_owner_even_when_configured(mod, plugin, tmp_path, mo
         ("memory_search", ("x", 3)),
         ("memory_propose", ("candidate", "quote")),
         ("memory_write", ("content", "quote")),
-        ("memory_forget", ("i1", "why")),
+        ("memory_request_forget", ("i1", "why")),
         ("memory_deny", ("i1", "why")),
         ("memory_profile", ("fact", "quote")),
         ("memory_persona", ("list",)),
@@ -759,3 +782,35 @@ def test_inject_passes_filtered_history_to_ts_and_uses_returned_window(plugin, m
     asyncio.run(plugin.inject_memory(_Event("apples"), req))
     assert req.contexts == [{"role": "user", "content": "earlier"}]
     assert req.system_prompt.endswith("[memory: window-test]")
+
+
+def test_confirm_forget_command_and_model_trust_switches_are_owner_only(plugin):
+    calls = plugin.bridge.calls
+    out = _cmd(plugin, "/记忆 确认清除 delreq_1")
+    assert "不能报告清除成功" in out
+    confirm_calls = [c for c in calls if c[0] == "confirm_forget_request"]
+    assert len(confirm_calls) == 1
+    assert confirm_calls[0][1] == "delreq_1"
+    actor = confirm_calls[0][2]
+    assert actor["isOwner"] is True and actor["authenticated"] is True and actor["channelType"] == "owner_dm"
+    assert "delreq_1" in _cmd(plugin, "/记忆 待清除")
+    assert "用法" in _cmd(plugin, "/记忆 确认清除")
+
+    # Natural-language words are not the independent slash command; unknown subcommand never confirms.
+    before = list(calls)
+    assert "用法" in _cmd(plugin, "/记忆 确认")
+    assert [c for c in calls if c[0] == "confirm_forget_request"] == [c for c in before if c[0] == "confirm_forget_request"]
+    assert asyncio.run(ti.memory_command(plugin, "确认清除 delreq_1", "x:GroupMessage:g")) == ti.OWNER_DENY_TEXT
+
+    assert "已关闭" in _cmd(plugin, "/记忆 远程D1 关")
+    assert ("set_remote_d1_disclosure", False) in calls
+    assert "已开启" in _cmd(plugin, "/记忆 远程D1 开")
+    assert ("set_remote_d1_disclosure", True) in calls
+    assert "已关闭" in _cmd(plugin, "/记忆 远程提取 关")
+    assert "已开启" in _cmd(plugin, "/记忆 远程提取 开")
+    assert "remote D1 =" in _cmd(plugin, "/记忆 远程D1")
+    assert "remote archive extraction =" in _cmd(plugin, "/记忆 远程提取")
+    # These switches are owner commands only; no LLM tool exposes them.
+    assert not hasattr(plugin, "memory_confirm_clear")
+    assert not hasattr(plugin, "memory_forget")
+    assert hasattr(plugin, "memory_request_forget")

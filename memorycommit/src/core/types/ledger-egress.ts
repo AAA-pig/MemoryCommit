@@ -19,11 +19,12 @@ export interface TombstoneRecord {
   readonly saltedContentHash?: string;
   readonly subject?: string;
   readonly topicSlot?: string;
-  readonly originReason:
+  readonly originReason?:
     | 'user_purge'
     | 'user_denial'
     | 'suppressed_topic'
-    | 'legacy_denial';
+    | 'legacy_denial'
+    | 'user_forget_request';
   readonly createdAtUtc: string;
   readonly retainUntilUtc: string;
 }
@@ -40,9 +41,10 @@ export interface SuppressionRecord {
   readonly saltedContentHash?: string;
   readonly itemId?: string;
   readonly sourceId?: string;
-  readonly originReason: TombstoneRecord['originReason'];
+  readonly originReason: NonNullable<TombstoneRecord['originReason']>;
   readonly createdAtUtc: string;
   readonly active: boolean;
+  readonly requestId?: string;
 }
 
 export interface PurgeLayerReport {
@@ -65,12 +67,18 @@ export interface StorageLayer {
   countResidualHashes(saltedHashes: readonly string[]): Promise<number>;
 }
 
+export type ModelTrustCategory = 'trusted_local' | 'remote' | 'unknown';
+
 export interface EgressContext {
   readonly sessionId: string;
   readonly channelType: 'owner_dm' | 'group' | 'channel' | 'unknown';
   readonly presentParticipants: readonly string[]; // Set O
   readonly allowedAudience: readonly string[]; // Set A
   readonly leakCheckerHealthy: boolean;
+  /** Endpoint trust classification. Missing => unknown (fail closed for D0). */
+  readonly modelTrust?: ModelTrustCategory;
+  /** Effective owner switch; populated by Core from persistent state on egress. */
+  readonly remoteD1Enabled?: boolean;
 }
 
 export interface LeakFinding {

@@ -14,6 +14,7 @@ const ownerCtx = (sessionId = 'session-1'): EgressContext => ({
   presentParticipants: ['owner'],
   allowedAudience: ['owner'],
   leakCheckerHealthy: false,
+    modelTrust: 'trusted_local',
 });
 
 const groupCtx = (sessionId = 'group-1'): EgressContext => ({
@@ -22,6 +23,7 @@ const groupCtx = (sessionId = 'group-1'): EgressContext => ({
   presentParticipants: ['owner', 'other'],
   allowedAudience: [],
   leakCheckerHealthy: false,
+    modelTrust: 'trusted_local',
 });
 
 let srcN = 0;

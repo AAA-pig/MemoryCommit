@@ -50,9 +50,15 @@ import type { EvidenceGuardContext } from './gate-write/evidence-guard.js';
 import {
   checkTombstones,
   isItemSuppressedByRules,
-  makeTombstoneFromContent,
+  makeMinimalDeletionTombstone,
   type TombstoneCheckResult,
 } from './ledger/tombstone.js';
+import type {
+  ConfirmDeletionRequestResult,
+  DeletionConfirmActor,
+  DeletionRequestRecord,
+  PurgeCoverageVerifier,
+} from './types/forget-request.js';
 import { createCoreStorageRegistry } from './store/storage-layers.js';
 import type { PurgeLayerReport } from './types/ledger-egress.js';
 import { computeSourceStateDigest } from './ledger/cas.js';
@@ -120,6 +126,8 @@ export interface MemoryCoreOptions {
   readonly leakChecker?: LeakChecker;
   /** Optional raw conversation archive; purge cascades into it when configured. */
   readonly archive?: ConversationArchive;
+  /** Task B verifier; absent by default, which makes confirmation refuse with PURGE_INCOMPLETE. */
+  readonly purgeCoverageVerifier?: PurgeCoverageVerifier;
 }
 
 export interface RecordSourceInput {
@@ -266,6 +274,7 @@ export class MemoryCore {
   private readonly nowFn: () => string;
   private readonly localModel: LocalModelLeakDetector | undefined;
   private readonly archive: ConversationArchive | undefined;
+  private readonly purgeCoverageVerifier: PurgeCoverageVerifier | undefined;
 
   constructor(options: MemoryCoreOptions) {
     this.store = options.store;
@@ -273,6 +282,7 @@ export class MemoryCore {
     this.nowFn = options.nowUtc ?? (() => new Date().toISOString());
     this.localModel = options.localModel;
     this.archive = options.archive;
+    this.purgeCoverageVerifier = options.purgeCoverageVerifier;
     this.leakChecker =
       options.leakChecker ??
       (options.localModel ? new LeakChecker({ localModel: options.localModel }) : new LeakChecker());
@@ -1115,6 +1125,33 @@ export class MemoryCore {
     });
   }
 
+  /** Owner-controlled disclosure switch. Default enabled; never toggled by an LLM tool. */
+  isRemoteD1DisclosureEnabled(): boolean {
+    return this.store.read().meta['modelTrust:remoteD1Enabled'] !== '0';
+  }
+
+  async setRemoteD1DisclosureEnabled(enabled: boolean): Promise<boolean> {
+    await this.store.transact((draft) => { draft.meta['modelTrust:remoteD1Enabled'] = enabled ? '1' : '0'; });
+    return enabled;
+  }
+
+  /** Explicit opt-in for remote raw-archive extraction. Default disabled; independent from D1. */
+  isRemoteArchiveExtractionEnabled(): boolean {
+    return this.store.read().meta['modelTrust:remoteArchiveExtractionEnabled'] === '1';
+  }
+
+  async setRemoteArchiveExtractionEnabled(enabled: boolean): Promise<boolean> {
+    await this.store.transact((draft) => { draft.meta['modelTrust:remoteArchiveExtractionEnabled'] = enabled ? '1' : '0'; });
+    return enabled;
+  }
+
+  getModelAccessSettings(): { readonly remoteD1Enabled: boolean; readonly remoteArchiveExtractionEnabled: boolean } {
+    return {
+      remoteD1Enabled: this.isRemoteD1DisclosureEnabled(),
+      remoteArchiveExtractionEnabled: this.isRemoteArchiveExtractionEnabled(),
+    };
+  }
+
   async runEgress(input: EgressPipelineInput): Promise<EgressPipelineResult> {
     const state = this.store.read();
     const visibleItems = input.items.filter(
@@ -1123,7 +1160,11 @@ export class MemoryCore {
         item.autoSink !== true &&
         !isItemSuppressedByRules(item, state.suppressions, state.salt),
     );
-    const filteredInput: EgressPipelineInput = { ...input, items: visibleItems };
+    const filteredInput: EgressPipelineInput = {
+      ...input,
+      items: visibleItems,
+      context: { ...input.context, remoteD1Enabled: this.isRemoteD1DisclosureEnabled() },
+    };
     const result = await runEgressPipeline(filteredInput, {
       leakChecker: this.leakChecker,
       nowUtc: () => this.nowFn(),
@@ -1193,57 +1234,176 @@ export class MemoryCore {
     });
   }
 
-  async addTombstone(input: {
-    readonly content: string;
-    readonly subject?: string;
-    readonly topicSlot?: string;
-    readonly originReason?: TombstoneRecord['originReason'];
-  }): Promise<TombstoneRecord> {
-    const result = await this.store.transact((draft) => {
+  /**
+   * Stage 1 of forgetting: persist a deletion request and immediately suppress
+   * the item. It never expires and never deletes anything itself.
+   */
+  async requestForget(itemId: string): Promise<DeletionRequestRecord> {
+    return this.store.transact((draft) => {
+      if (typeof itemId !== 'string' || itemId.length === 0) throw new Error('requestForget requires an itemId.');
+      const item = draft.items[itemId];
+      if (item === undefined) throw new Error(`Memory item not found: ${itemId}`);
+      const existing = Object.values(draft.deletionRequests).find(
+        (request) => request.itemId === itemId && request.status === 'pending',
+      );
+      if (existing !== undefined) return existing;
       const now = this.nowFn();
-      const retainUntilUtc = this.policy.tombstone.permanentByDefault
-        ? '9999-12-31T23:59:59.999Z'
-        : new Date(Date.parse(now) + this.policy.tombstone.retainDays * 86_400_000).toISOString();
-      const tombstone = makeTombstoneFromContent({
-        tombstoneId: nextStateId(draft, 'tomb'),
-        content: input.content,
-        salt: draft.salt,
-        originReason: input.originReason ?? 'user_purge',
+      const requestId = nextStateId(draft, 'delreq');
+      const contentSuppression: SuppressionRecord = {
+        suppressionId: nextStateId(draft, 'sup'),
+        scope: 'content_hash',
+        saltedContentHash: computeSaltedContentHash(item.content, draft.salt),
+        originReason: 'user_forget_request',
         createdAtUtc: now,
-        retainUntilUtc,
-        ...(input.subject !== undefined ? { subject: input.subject } : {}),
-        ...(input.topicSlot !== undefined ? { topicSlot: input.topicSlot } : {}),
-      });
-      draft.tombstones.push(tombstone);
-      // Deleting by content retroactively retires matching items. Topic-level
-      // blockers only guard future proposals (they must not wipe a whole slot).
-      const victimIds = Object.values(draft.items)
-        .filter((item) => computeSaltedContentHash(item.content, draft.salt) === tombstone.saltedContentHash)
-        .map((item) => item.id);
-      return { tombstone, victimIds };
+        active: true,
+        requestId,
+      };
+      const topicSuppression: SuppressionRecord = {
+        suppressionId: nextStateId(draft, 'sup'),
+        scope: 'subject_topic',
+        subject: item.subject,
+        topicSlot: item.topicSlot,
+        originReason: 'user_forget_request',
+        createdAtUtc: now,
+        active: true,
+        requestId,
+      };
+      draft.suppressions.push(contentSuppression, topicSuppression);
+      draft.items[itemId] = { ...item, status: 'suppressed', updatedAtUtc: now };
+      const request: DeletionRequestRecord = {
+        requestId,
+        itemId,
+        createdAtUtc: now,
+        status: 'pending',
+        suppressionIds: [contentSuppression.suppressionId, topicSuppression.suppressionId],
+      };
+      draft.deletionRequests[requestId] = request;
+      return request;
     });
-    if (result.victimIds.length > 0) {
-      await this.purgeByIds(result.victimIds, result.tombstone.saltedContentHash ? [result.tombstone.saltedContentHash] : []);
-    }
-    return result.tombstone;
   }
 
-  /** Legacy memory_forget: tombstone + full cascade purge (no stale clones/edges). */
-  async forgetItem(itemId: string, reason = ''): Promise<{ itemId: string; tombstoneId: string }> {
-    const item = this.store.read().items[itemId];
-    if (item === undefined) throw new Error(`Memory item not found: ${itemId}`);
-    const tombstone = await this.addTombstone({
-      content: item.content,
-      subject: item.subject,
-      topicSlot: item.topicSlot,
-      originReason: 'user_purge',
-    });
-    if (reason) {
-      await this.store.transact((draft) => {
-        draft.meta[`forget_reason:${itemId}`] = reason.slice(0, 500);
-      });
+  /**
+   * Compatibility path for the legacy /记忆 删除 <原文> command. It only
+   * creates deletion requests for exact-content matches; it never writes a
+   * tombstone or purges anything itself.
+   */
+  async requestForgetByContent(content: string): Promise<DeletionRequestRecord[]> {
+    if (typeof content !== 'string' || content.length === 0) throw new Error('requestForgetByContent requires content.');
+    const state = this.store.read();
+    const hash = computeSaltedContentHash(content, state.salt);
+    const ids = Object.values(state.items)
+      .filter((item) => computeSaltedContentHash(item.content, state.salt) === hash)
+      .map((item) => item.id)
+      .sort();
+    const requests: DeletionRequestRecord[] = [];
+    for (const id of ids) requests.push(await this.requestForget(id));
+    return requests;
+  }
+
+  listDeletionRequests(): readonly DeletionRequestRecord[] {
+    return Object.values(this.store.read().deletionRequests);
+  }
+
+  /**
+   * Stage 2: owner-only confirmation. Until the complete storage-level Purge
+   * backend exists (Task B), the command refuses to claim deletion success and
+   * leaves the pending request + suppression untouched.
+   */
+  async confirmForgetRequest(
+    requestId: string,
+    actor: DeletionConfirmActor,
+  ): Promise<ConfirmDeletionRequestResult> {
+    if (!actor.isOwner || !actor.authenticated || actor.channelType !== 'owner_dm') {
+      return {
+        ok: false,
+        requestId,
+        reasonCode: 'OWNER_CHANNEL_REQUIRED',
+        reasonSummary: 'Only the authenticated owner private-chat command may confirm a deletion request.',
+      };
     }
-    return { itemId, tombstoneId: tombstone.tombstoneId };
+    const state = this.store.read();
+    const request = state.deletionRequests[requestId];
+    if (request === undefined) {
+      return { ok: false, requestId, reasonCode: 'DELETION_REQUEST_NOT_FOUND', reasonSummary: 'Deletion request not found.' };
+    }
+    if (request.status !== 'pending') {
+      return {
+        ok: false, requestId, itemId: request.itemId, status: request.status,
+        reasonCode: 'DELETION_REQUEST_NOT_PENDING', reasonSummary: 'Deletion request is no longer pending.',
+      };
+    }
+    const snapshotItem = state.items[request.itemId];
+    if (snapshotItem === undefined) {
+      return { ok: false, requestId, itemId: request.itemId, reasonCode: 'DELETION_TARGET_MISSING', reasonSummary: 'Deletion target is missing.' };
+    }
+    if (this.purgeCoverageVerifier === undefined) {
+      return {
+        ok: false, requestId, itemId: request.itemId, status: request.status,
+        reasonCode: 'PURGE_INCOMPLETE',
+        reasonSummary: 'Storage-level purge coverage is not yet verified (Task B). Target remains suppressed.',
+      };
+    }
+    let purgeCoverageVerified = false;
+    try {
+      purgeCoverageVerified = await this.purgeCoverageVerifier.verify({
+        requestId,
+        itemId: request.itemId,
+        saltedContentHash: computeSaltedContentHash(snapshotItem.content, state.salt),
+      });
+    } catch {
+      purgeCoverageVerified = false;
+    }
+    if (!purgeCoverageVerified) {
+      return {
+        ok: false, requestId, itemId: request.itemId, status: request.status,
+        reasonCode: 'PURGE_INCOMPLETE',
+        reasonSummary: 'Storage-level purge coverage was not verified. Target remains suppressed.',
+      };
+    }
+    const now = this.nowFn();
+    const retainUntilUtc = this.policy.tombstone.permanentByDefault
+      ? '9999-12-31T23:59:59.999Z'
+      : new Date(Date.parse(now) + this.policy.tombstone.retainDays * 86_400_000).toISOString();
+    const finalization = await this.store.transact((draft) => {
+      const current = draft.deletionRequests[requestId];
+      const item = draft.items[request.itemId];
+      if (current === undefined || current.status !== 'pending' || item === undefined) {
+        return { tombstone: undefined, tombstoneId: undefined as string | undefined };
+      }
+      const tombstone = makeMinimalDeletionTombstone({
+        tombstoneId: nextStateId(draft, 'tomb'),
+        content: item.content,
+        topicSlot: item.topicSlot,
+        salt: draft.salt,
+        createdAtUtc: now,
+        retainUntilUtc,
+      });
+      draft.tombstones.push(tombstone);
+      draft.deletionRequests[requestId] = {
+        ...current,
+        status: 'confirmed',
+        confirmedAtUtc: now,
+        tombstoneId: tombstone.tombstoneId,
+      };
+      for (const key of Object.keys(draft.meta)) {
+        if (key.endsWith(`:${request.itemId}`)) delete draft.meta[key];
+      }
+      return { tombstone, tombstoneId: tombstone.tombstoneId };
+    });
+    if (finalization.tombstone === undefined) {
+      return { ok: false, requestId, reasonCode: 'DELETION_REQUEST_NOT_PENDING', reasonSummary: 'Deletion request changed concurrently.' };
+    }
+    const tombstone = finalization.tombstone;
+    try {
+      await this.purgeByIds([request.itemId], tombstone.saltedContentHash ? [tombstone.saltedContentHash] : []);
+    } catch (error) {
+      return {
+        ok: false, requestId, itemId: request.itemId, status: 'confirmed',
+        reasonCode: 'PURGE_INCOMPLETE',
+        reasonSummary: error instanceof Error ? error.message : String(error),
+      };
+    }
+    return { ok: true, requestId, itemId: request.itemId, status: 'confirmed', tombstoneId: tombstone.tombstoneId };
   }
 
   /** Legacy memory_deny: mark contested only; do not delete or tombstone. */
@@ -1579,6 +1739,14 @@ export class MemoryCore {
       for (const s of draft.suppressions) suppressionById.set(s.suppressionId, s);
       restored.tombstones = [...tombstoneById.values()];
       restored.suppressions = [...suppressionById.values()];
+      const deletionById = new Map(Object.entries(restored.deletionRequests));
+      for (const [id, request] of Object.entries(draft.deletionRequests)) deletionById.set(id, request);
+      restored.deletionRequests = Object.fromEntries(deletionById);
+      for (const request of Object.values(restored.deletionRequests)) {
+        if (request.status !== 'pending') continue;
+        const item = restored.items[request.itemId];
+        if (item !== undefined) restored.items[request.itemId] = { ...item, status: 'suppressed' };
+      }
       const now = this.nowFn();
       let blockedByTombstone = 0;
       for (const [id, item] of Object.entries(restored.items)) {

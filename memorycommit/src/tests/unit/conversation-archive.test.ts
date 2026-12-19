@@ -7,7 +7,7 @@ import { ConversationArchive } from '../../core/archive/conversation-archive.js'
 import { computeSaltedContentHash } from '../../core/ledger/fingerprint.js';
 import type { MemorySource } from '../../core/types/source-item.js';
 import { ConversationRuntime } from '../../application/conversation/conversation-runtime.js';
-import { FIXED_NOW, makeCore } from '../helpers.js';
+import { FIXED_NOW, forgetAfterVerifiedPurge, makePurgeVerifiedCore } from '../helpers.js';
 
 function src(id: string, text: string, speaker = 'owner'): MemorySource {
   return {
@@ -100,7 +100,7 @@ test('conversation archive: corrupt JSON and duplicate ids fail loudly on load',
 
 test('conversation archive: Core cursor state persists and purge cascades through archived sources', async () => {
   const archive = new ConversationArchive();
-  const core = makeCore({ archive });
+  const core = makePurgeVerifiedCore({ archive });
   const runtime = new ConversationRuntime(core, archive);
   const text = 'I like apples.';
   const source = {
@@ -108,7 +108,7 @@ test('conversation archive: Core cursor state persists and purge cascades throug
     frame: 'literal' as const, isRoleplaySegment: false, validTimeUtc: FIXED_NOW, timeQuality: 'exact' as const,
     recordedAtUtc: FIXED_NOW, provenance: 'live' as const,
   };
-  const ctx = { sessionId: 's', channelType: 'owner_dm' as const, presentParticipants: ['owner'], allowedAudience: ['owner'], leakCheckerHealthy: false };
+  const ctx = { sessionId: 's', channelType: 'owner_dm' as const, presentParticipants: ['owner'], allowedAudience: ['owner'], leakCheckerHealthy: false, modelTrust: 'trusted_local' as const };
   await runtime.prepareRequest({ sessionId: 's', text, source, egressContext: ctx, messageId: 'm1' });
   assert.equal(core.getArchiveCursor('dreaming'), undefined);
   await core.setArchiveCursor('dreaming', '0');
@@ -125,7 +125,7 @@ test('conversation archive: Core cursor state persists and purge cascades throug
   if (!proposed.ok) return;
   assert.equal(proposed.receipt.accepted, true);
   assert.equal(core.readState().sources['archive-cursor-src']?.rawText, text);
-  await core.forgetItem(proposed.receipt.itemId as string);
+  await forgetAfterVerifiedPurge(core, proposed.receipt.itemId as string);
   assert.equal(archive.get('archive-cursor-src'), undefined);
   assert.equal(core.readState().sources['archive-cursor-src'], undefined);
 });

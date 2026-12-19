@@ -4,7 +4,8 @@ import { budgetInjectionResult, DEFAULT_INJECT_COOLDOWN_MINUTES, DEFAULT_INJECT_
 import type { EgressPipelineResult } from '../../core/gate-egress/egress-pipeline.js';
 import { renderPromptMemoryBlock } from '../../core/gate-egress/egress-pipeline.js';
 import type { MemoryItem } from '../../core/types/source-item.js';
-import { makeCore, seedTwoDayFact } from '../helpers.js';
+import { makeCore, OWNER_DELETION_ACTOR, seedTwoDayFact } from '../helpers.js';
+import { computeSaltedContentHash } from '../../core/ledger/fingerprint.js';
 
 function item(id: string, content: string): MemoryItem {
   return {
@@ -68,7 +69,8 @@ test('applyInjectionBudget persists recency so the same item is not immediately 
 });
 
 test('denyItem marks contested and lowers search score; forgetItem tombstones and retires the item', async () => {
-  const core = makeCore();
+  let purgeCoverageVerified = false;
+  const core = makeCore({ purgeCoverageVerifier: { verify: () => purgeCoverageVerified } });
   const seeded = await seedTwoDayFact(core);
   const id = seeded.receipt.itemId as string;
   const before = core.search('apples', 5)[0]?.score ?? 0;
@@ -79,9 +81,29 @@ test('denyItem marks contested and lowers search score; forgetItem tombstones an
   assert.ok(Math.abs(after / before - 0.3) < 1e-9);
   assert.equal(core.readState().meta['deny_reason:' + id], '用户说记错了');
 
-  await core.forgetItem(id, '用户要求删掉');
+  const request = await core.requestForget(id);
+  assert.equal(request.status, 'pending');
+  assert.equal(core.readState().items[id]?.status, 'suppressed');
+  assert.equal(core.search('apples', 5).length, 0);
+  assert.equal(core.readState().tombstones.length, 0);
+  const pending = await core.confirmForgetRequest(request.requestId, OWNER_DELETION_ACTOR);
+  assert.equal(pending.ok, false);
+  assert.equal(pending.reasonCode, 'PURGE_INCOMPLETE');
+  assert.equal(core.readState().items[id]?.status, 'suppressed');
+
+  purgeCoverageVerified = true;
+  const confirmed = await core.confirmForgetRequest(request.requestId, OWNER_DELETION_ACTOR);
+  assert.equal(confirmed.ok, true);
   assert.equal(core.readState().items[id], undefined);
   assert.equal(core.search('apples', 5).length, 0);
-  assert.equal(core.readState().tombstones.some((t) => t.originReason === 'user_purge'), true);
-  await assert.rejects(() => core.forgetItem('missing-id'));
+  const tomb = core.readState().tombstones.find((t) => t.tombstoneId === confirmed.tombstoneId);
+  assert.ok(tomb);
+  assert.equal(tomb.originReason, undefined);
+  assert.equal(tomb.subject, undefined);
+  assert.ok(tomb.saltedContentHash);
+  assert.equal(tomb.saltedContentHash, computeSaltedContentHash('user likes apples', core.readState().salt));
+  assert.equal(tomb.topicSlot, 'preference.food');
+  assert.equal('content' in tomb, false);
+  assert.equal(core.readState().meta['deny_reason:' + id], undefined);
+  await assert.rejects(() => core.requestForget('missing-id'));
 });

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { LocalModelLeakDetector } from '../core/gate-egress/leak-checker.js';
+import { isRequestWithinConfiguredEndpoint } from '../model/model-access-policy.js';
 
 export type JsonSchemaType =
   | 'object'
@@ -189,9 +190,12 @@ export class QwenLocalModelClient implements LocalModelLeakDetector {
   async isHealthy(): Promise<boolean> {
     if (!this.configured) return false;
     try {
-      const response = await this.fetchImpl(`${this.endpoint}/health`, {
+      const healthUrl = `${this.endpoint}/health`;
+      const response = await this.fetchImpl(healthUrl, {
+        redirect: 'error',
         signal: AbortSignal.timeout(this.timeoutMs),
       });
+      if (!isRequestWithinConfiguredEndpoint(this.endpoint!, response.url || healthUrl)) return false;
       return response.ok;
     } catch {
       return false;
@@ -200,7 +204,9 @@ export class QwenLocalModelClient implements LocalModelLeakDetector {
 
   async complete(prompt: string): Promise<string> {
     if (!this.configured) throw new Error('Local model endpoint is not configured.');
-    const response = await this.fetchImpl(`${this.endpoint}/v1/chat/completions`, {
+    const requestUrl = `${this.endpoint}/v1/chat/completions`;
+    const response = await this.fetchImpl(requestUrl, {
+      redirect: 'error',
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -213,6 +219,9 @@ export class QwenLocalModelClient implements LocalModelLeakDetector {
       }),
       signal: AbortSignal.timeout(this.timeoutMs),
     });
+    if (!isRequestWithinConfiguredEndpoint(this.endpoint!, response.url || requestUrl)) {
+      throw new Error('Local model endpoint changed destination; refusing the response.');
+    }
     if (!response.ok) throw new Error(`Local model request failed: HTTP ${response.status}`);
     const body = (await response.json()) as { choices?: { message?: { content?: string } }[] };
     const content = body.choices?.[0]?.message?.content;

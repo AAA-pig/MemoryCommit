@@ -24,6 +24,7 @@ export function migrateCoreState(raw: unknown): CoreState {
     relationships: isRecord(raw.relationships) ? raw.relationships : {},
     conversationSessions: isRecord(raw.conversationSessions) ? raw.conversationSessions : {},
     archiveCursors: isRecord(raw.archiveCursors) ? raw.archiveCursors : {},
+    deletionRequests: isRecord(raw.deletionRequests) ? raw.deletionRequests : {},
   } as unknown as CoreState;
   if (version === 1) {
     return migrated;

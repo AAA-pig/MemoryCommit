@@ -40,6 +40,7 @@ const ownerDm: EgressContext = {
   presentParticipants: ['user'],
   allowedAudience: ['user'],
   leakCheckerHealthy: true,
+    modelTrust: 'trusted_local',
 };
 
 const group: EgressContext = {
@@ -48,6 +49,7 @@ const group: EgressContext = {
   presentParticipants: ['user', 'alice', 'unknown'],
   allowedAudience: ['user'],
   leakCheckerHealthy: true,
+    modelTrust: 'trusted_local',
 };
 
 test('audience: group/channel/unknown audiences receive only D3 items and the D3 boundary note is not amnesia', () => {
@@ -76,6 +78,7 @@ test('audience: private info about B is forced to D0 while B is present but not 
     presentParticipants: ['user', 'bob'],
     allowedAudience: ['user'],
     leakCheckerHealthy: true,
+    modelTrust: 'trusted_local',
   };
   const decision = evaluateAudienceForItem(aboutBob, ctx);
   assert.equal(decision.allowed, false);

@@ -152,7 +152,10 @@ export class AstrBotAdapter implements PlatformAdapter<AstrBotEventSnapshot> {
   }
 
   toEgressContext(event: AstrBotEventSnapshot, leakCheckerHealthy: boolean): EgressContext {
-    return platformMessageToEgressContext(this.normalize(event, nowUtcFromEvent(event)), leakCheckerHealthy);
+    return {
+      ...platformMessageToEgressContext(this.normalize(event, nowUtcFromEvent(event)), leakCheckerHealthy),
+      modelTrust: 'remote',
+    };
   }
 }
 
