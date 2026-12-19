@@ -271,3 +271,11 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 - Five bridge ops submit/approve/execute/decline/list with allowlisted args and actor parsing; Python wrappers are thin pass-throughs. Supervisor Ledger records content-free kind=evolution_request events (IDs/codes only) and evolutionEvents/evolutionDecisionCodes counters.
 - Gate: TS 239 passed, Python 70 passed; TS line 91.77%, branch 80.06%, function 88.90%; Python line 94.86%, branch 91.59%, combined 94.01%, main.py 100%; tools/check.py ALL PASSED (8 steps).
 - See docs/evolution-request.md. Local Deploy Interface remains Increment 3; no gate, threshold, memory item or historical archive change.
+
+## 2026-12-19 — Increment 3 local-first deployment interface + offline calibration contract (after 608984a)
+
+- Added LocalDeploymentInterface: liveness_probe, readiness_probe (state/tombstone/local-model checks, degraded separate), owner-gated read-only supervision_snapshot (structured local-supervision/v1, no raw content/statePath/titles), owner-gated request_graceful_shutdown (CLI returns response, closes readline and exits; readiness flips, liveness stays true while alive).
+- Host /记忆 监督 returns the same structured snapshot only for owner private chat (existing owner gate; group denied). Python bridge wrappers are thin pass-throughs.
+- Offline calibration contract added (Python auxiliary math): offline_calibration.py, tests, docs/offline-calibration-contract.md. Stage A injection budget (slots/totalChars/perItemChars) -> frozen budget -> Stage B cooldown; train/validation split, zero-leakage/zero-resurrection hard filters, plateau selection, content-free buckets; advisoryOnly true/applied false; no auto-tuning.
+- Summary/README/evolution-request card updated: v1-core-release-summary.md records HEAD 608984a Increment 2 plus post-push full parameter screening plan; evolution-request.md is now a compact protocol invariant card.
+- Gate: TS 242 passed, Python 77 passed; TS line 91.77%, branch 80.03%, function 88.80%; Python line 94.84%, branch 91.44%, combined 93.95%, main.py 100%; tools/check.py ALL PASSED (8 steps).

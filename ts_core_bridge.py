@@ -326,6 +326,18 @@ class TsCoreBridge:
     def health(self) -> dict:
         return self.request("health")
 
+    def liveness_probe(self) -> dict:
+        return self.request("liveness_probe")
+
+    def readiness_probe(self) -> dict:
+        return self.request("readiness_probe")
+
+    def supervision_snapshot(self, actor: dict) -> dict:
+        return self.request("supervision_snapshot", {"actor": actor})
+
+    def request_graceful_shutdown(self, actor: dict) -> dict:
+        return self.request("request_graceful_shutdown", {"actor": actor})
+
     def record_source(self, source: dict) -> dict:
         return self.request("record_source", {"source": source})
 

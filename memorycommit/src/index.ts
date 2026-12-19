@@ -62,3 +62,4 @@ export * from './core/types/follow-up.js';
 export * from './core/supervisor/supervisor-ledger.js';
 export * from './core/types/evolution-request.js';
 export * from './core/evolution/evolution-request.js';
+export * from './core/deployment/local-deployment-interface.js';

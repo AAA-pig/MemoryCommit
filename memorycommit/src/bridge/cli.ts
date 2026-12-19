@@ -113,6 +113,10 @@ async function main(): Promise<void> {
     }
     const response = await dispatcher.handle(request);
     process.stdout.write(`${JSON.stringify(response)}\n`);
+    if (dispatcher.isShutdownRequested()) {
+      rl.close();
+      break;
+    }
   }
 }
 

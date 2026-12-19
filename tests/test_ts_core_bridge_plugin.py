@@ -898,3 +898,16 @@ def test_task_f2_followup_block_only_for_owner_private_chat(plugin, monkeypatch)
     asyncio.run(ti.handle_request_safe(plugin, _Event("hi", umo="999:FriendMessage:9"), req3))
     assert calls == []
     assert "owner 显式计划" not in req3.system_prompt
+
+
+def test_supervision_command_is_owner_gated_json(plugin):
+    seen = []
+    plugin.bridge.supervision_snapshot = lambda actor: seen.append(actor) or {
+        "ok": True, "schema": "local-supervision/v1", "counts": {}, "readiness": {"ready": True}
+    }
+    out = _cmd(plugin, "/记忆 监督")
+    parsed = json.loads(out)
+    assert parsed["schema"] == "local-supervision/v1"
+    assert seen and seen[0]["isOwner"] is True and seen[0]["authenticated"] is True
+    assert seen[0]["channelType"] == "owner_dm"
+    assert asyncio.run(ti.memory_command(plugin, "监督", "x:GroupMessage:g")) == ti.OWNER_DENY_TEXT

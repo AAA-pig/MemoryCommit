@@ -22,17 +22,19 @@ memorycommit/dist/bridge/cli.js → BridgeDispatcher → ConversationRuntime →
 cd memorycommit
 npm install
 npm run build
-npm test                       # 239 passed
+npm test                       # 242 passed
 cd ..
-.\.venv\Scripts\python.exe -m pytest -q       # 70 passed
+.\.venv\Scripts\python.exe -m pytest -q       # 77 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.86%、TS 源 91.77%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.84%、TS 源 91.77%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
-阶段汇总（A–F3 + 增量 1）：`memorycommit/docs/v1-core-release-summary.md`。
+阶段汇总（A–F3 + 增量 1–3）：`memorycommit/docs/v1-core-release-summary.md`。
 Increment 1 Supervisor Ledger（content-free / bounded / advisory-only）：`memorycommit/docs/supervisor-ledger.md`。
 Increment 2 Scoped EvolutionRequest 协议（request → approve → execute）：`memorycommit/docs/evolution-request.md`。
+Increment 3 本地优先部署接口：`memorycommit/docs/local-deployment-interface.md`。
+离线校准合同（advisory-only）：`memorycommit/docs/offline-calibration-contract.md`。
 
 ## 质量门禁
 
@@ -74,6 +76,7 @@ python tools/check.py                # 全量：repo lint → TS lint/typecheck 
 /记忆 远程D1 [开|关]           remote 模型是否可接收 owner 私聊 D1（默认开）
 /记忆 远程提取 [开|关]         raw archive extraction 的 remote opt-in（默认关）
 /记忆 计划 [加 <dueISO> <expiresISO> <内容>|取消 <id>|开|关]  owner 显式 time-bound 计划（仅 owner 私聊，Core 规则）
+/记忆 监督                     owner 只读监督快照（JSON，无原文）
 /记忆 原话 [关键词]
 /记忆 人格 ...                 list / 加|key|content[|priority] / 改|id|content / 删|id / 排|id1,id2
 /记忆 链 [N]                   最近提交回执 / 拒绝日志

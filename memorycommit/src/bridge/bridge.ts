@@ -13,6 +13,7 @@ import { listPersona } from '../core/persona/persona-manager.js';
 import { LegacyHistoryReader } from '../core/legacy-history/legacy-history-reader.js';
 import { isSupervisorEventKind } from '../core/supervisor/supervisor-ledger.js';
 import { EVOLUTION_REQUEST_STATUSES, type EvolutionActor } from '../core/types/evolution-request.js';
+import { LocalDeploymentInterface } from '../core/deployment/local-deployment-interface.js';
 
 export interface BridgeRequest {
   readonly id?: string | number | null;
@@ -167,6 +168,7 @@ function optionalNumber(record: Record<string, unknown>, key: string): number | 
 export class BridgeDispatcher {
   private readonly conversation: ConversationRuntime;
   private readonly trustedModelEndpoints: readonly string[];
+  private readonly deployment: LocalDeploymentInterface;
 
   constructor(
     private readonly core: MemoryCore,
@@ -176,12 +178,37 @@ export class BridgeDispatcher {
   ) {
     this.conversation = new ConversationRuntime(core, archive ?? new ConversationArchive());
     this.trustedModelEndpoints = trustConfig.trustedModelEndpoints ?? [];
+    this.deployment = new LocalDeploymentInterface(core);
+  }
+
+  isShutdownRequested(): boolean {
+    return this.deployment.isShutdownRequested();
   }
 
   private async dispatch(op: string, args: Record<string, unknown>): Promise<unknown> {
     switch (op) {
       case 'ping':
         return { pong: true, nowUtc: this.core.nowUtc() };
+
+      case 'liveness_probe': {
+        if (Object.keys(args).length > 0) throw new BridgeInputError('liveness_probe takes no arguments.');
+        return this.deployment.livenessProbe();
+      }
+
+      case 'readiness_probe': {
+        if (Object.keys(args).length > 0) throw new BridgeInputError('readiness_probe takes no arguments.');
+        return this.deployment.readinessProbe();
+      }
+
+      case 'supervision_snapshot': {
+        rejectUnknownBridgeArgs(args, ['actor'], 'supervision_snapshot');
+        return this.deployment.supervisionSnapshot(evolutionActorFromArgs(args));
+      }
+
+      case 'request_graceful_shutdown': {
+        rejectUnknownBridgeArgs(args, ['actor'], 'request_graceful_shutdown');
+        return this.deployment.requestGracefulShutdown(evolutionActorFromArgs(args));
+      }
 
       case 'health': {
         const state = this.core.readState();

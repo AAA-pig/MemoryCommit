@@ -95,7 +95,7 @@ def sender_of(event) -> tuple:
     return sid[:64], name[:64]
 USAGE = (
     "用法：/记忆 [状态|搜索 <关键词>|待确认|看 <queueId>|确认 <queueId>|批量确认 <id1,id2>|"
-    "拒绝 <queueId> [原因]|误报 [passageKey] [说明]|旧档 <关键词>|压制 <topicSlot>|删除 <原文>(=清除请求)|待清除|确认清除 <request_id>|远程D1 [开|关]|远程提取 [开|关]|计划 [加 <dueISO> <expiresISO> <内容>|取消 <id>|开|关]|原话 [关键词]|人格 ...|"
+    "拒绝 <queueId> [原因]|误报 [passageKey] [说明]|旧档 <关键词>|压制 <topicSlot>|删除 <原文>(=清除请求)|待清除|确认清除 <request_id>|远程D1 [开|关]|远程提取 [开|关]|计划 [加 <dueISO> <expiresISO> <内容>|取消 <id>|开|关]|监督|原话 [关键词]|人格 ...|"
     "容量 [N|确认]|冲刷 [确认]|沉淀|做梦 [small|large]|备份 [文件名]|导入 <文件名>|链 [N]|访问 [N]|导出 [文件名]|唤起 <关键词>|自检|帮助]"
 )
 
@@ -722,6 +722,11 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
                 plan.get("id"), plan.get("status"), plan.get("dueAtUtc"), plan.get("expiresAtUtc")))
             lines.append("  %s" % str(plan.get("content") or "").replace("\n", " ")[:200])
         return "\n".join(lines)
+    if sub == "监督":
+        snap = await asyncio.to_thread(bridge.supervision_snapshot, OWNER_DELETION_ACTOR)
+        if not snap.get("ok"):
+            return "监督快照被拒：%s" % (snap.get("reasonCode") or "unknown")
+        return json.dumps(snap, ensure_ascii=False, separators=(",", ":"))
     if sub == "待清除":
         requests = await asyncio.to_thread(bridge.list_deletion_requests)
         pending = [r for r in requests if r.get("status") == "pending"]
