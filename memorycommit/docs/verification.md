@@ -348,3 +348,8 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 - Added memory_core.db read-only legacy reader (DatabaseSync readOnly + PRAGMA query_only) + ledger/memory_core merged legacy_search; LLM `memory_search` / `/记忆 搜索` now append archive-labelled read-only old records. `/记忆 唤起` remains active-only preview; active `migrationRunId` exclusion unchanged; owner gates unchanged.
 - TS 298 passed; Python 83 passed; full gate ALL PASSED; TS coverage 92.23% line / 80.09% branch / 89.72% function; Python line 94.19% / branch 90.52% / combined 93.23%.
 - Evidence: legacy-history-reader tests cover missing/invalid DB soft failure and byte-identical DB after reads; Python fake-bridge tests confirm owner gate and legacy error fallback. Production: legacy_search available=true; old memory_core 1002 read-only (incl. 107 without v2 active counterpart).
+
+## 2026-12-20 — retrieval_eval ModuleNotFoundError fix
+
+- Production AstrBot did not put plugin root on sys.path; `_maybe_schedule_retrieval_eval` imported sibling `retrieval_eval` directly and emitted repeated WARN (63 lines seen; evaluation never scheduled). Added `_import_retrieval_eval()` to insert plugin dir on sys.path before importing; added regression that removes plugin dir from sys.path and confirms load.
+- Full gate ALL PASSED: TS 298 passed; Python 84 passed; TS coverage 92.27% line / 80.12% branch / 89.82% function; Python line 94.22% / branch 90.56% / combined 93.27%. No golden_cases existed in `D:\jingjingMemory\active\evaluation`, so evaluation remains correctly idle after the fix (warning stops; no fake eval output).

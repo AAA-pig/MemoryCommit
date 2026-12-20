@@ -211,7 +211,7 @@ async def _maybe_schedule_retrieval_eval(bridge) -> None:
     if not state_path:
         return
     try:
-        import retrieval_eval
+        retrieval_eval = _import_retrieval_eval()
         eval_dir = retrieval_eval.default_eval_dir(state_path)
         if not retrieval_eval.load_golden_cases(eval_dir):
             return  # selfEcho alone is not a quality Recall; do not schedule an unfallible job
@@ -232,6 +232,16 @@ async def _maybe_schedule_retrieval_eval(bridge) -> None:
     task = asyncio.create_task(asyncio.to_thread(retrieval_eval.run_retrieval_eval, state_path, sample=sample))
     _RETRIEVAL_EVAL_TASKS.add(task)
     task.add_done_callback(_retrieval_eval_done)
+
+
+def _import_retrieval_eval():
+    """Load the plugin-local module even when AstrBot does not put its dir on sys.path."""
+    import sys
+    plugin_dir = os.path.dirname(os.path.abspath(__file__))
+    if plugin_dir not in sys.path:
+        sys.path.insert(0, plugin_dir)
+    import retrieval_eval
+    return retrieval_eval
 
 
 def make_bridge() -> TsCoreBridge:

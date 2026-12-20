@@ -170,3 +170,17 @@ def test_retrieval_eval_invalidates_golden_cases_after_confirmed_purge(tmp_path)
     assert report["golden"]["cases"] == 1
     assert [row["caseId"] for row in report["cases"] if row["kind"] == "golden"] == ["still-valid-negative"]
     assert all(row.get("caseId") != "purged-positive" for row in report["cases"])
+
+
+def test_retrieval_eval_imports_when_plugin_dir_missing_from_sys_path(monkeypatch):
+    plugin_dir = Path(ti.__file__).resolve().parent
+    saved_module = sys.modules.get("retrieval_eval")
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if Path(p or ".").resolve() != plugin_dir])
+    sys.modules.pop("retrieval_eval", None)
+    try:
+        loaded = ti._import_retrieval_eval()
+        assert Path(loaded.__file__).resolve() == plugin_dir / "retrieval_eval.py"
+        assert str(plugin_dir) in sys.path
+    finally:
+        if saved_module is not None:
+            sys.modules["retrieval_eval"] = saved_module
