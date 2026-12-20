@@ -721,6 +721,7 @@ def test_host_dreaming_manual_and_housekeeping(plugin, monkeypatch):
     assert calls[-1] == (0.0, True, "large")
 
     calls.clear()
+    monkeypatch.setattr(ti.time, "monotonic", lambda: 1.0)
     monkeypatch.setenv("JJ_MEMORY_DREAM_INTERVAL_MINUTES", "60")
     monkeypatch.setenv("JJ_MEMORY_DREAM_CYCLE", "large")
     ti._last_housekeeping.clear()
@@ -772,6 +773,7 @@ def test_degraded_warning_throttled_and_status_text(plugin, monkeypatch, caplog)
         }
         asyncio.run(plugin.record_reply(_Event("hi"), _Resp()))
     monkeypatch.setattr(ti, "_last_degraded_warning", {})
+    monkeypatch.setattr(ti.time, "monotonic", lambda: 1.0)
     plugin._pending_guard = {}
     caplog.set_level(logging.WARNING, logger="astrbot_plugin_memory_commit")
     report(); report()

@@ -128,7 +128,8 @@ _last_degraded_warning: dict = {}
 
 def _warn_degraded_once(umo: str) -> None:
     now = time.monotonic()
-    if now - float(_last_degraded_warning.get(umo, 0.0)) < _DEGRADED_WARNING_INTERVAL_S:
+    last = _last_degraded_warning.get(umo)
+    if last is not None and now - float(last) < _DEGRADED_WARNING_INTERVAL_S:
         return
     _last_degraded_warning[umo] = now
     _LOG.warning("[记忆账本 TS] 候选回复出口检查降级：仅确定性规则（umo=%s）", umo)
@@ -148,7 +149,8 @@ async def _housekeeping(bridge) -> None:
     """每 5 分钟最多一次：到期 [C] 默认拒绝 + 过期假设归档。"""
     key = str(getattr(bridge, "state_path", "") or id(bridge))
     now = time.monotonic()
-    if now - float(_last_housekeeping.get(key, 0.0)) < _HOUSEKEEPING_INTERVAL_S:
+    last = _last_housekeeping.get(key)
+    if last is not None and now - float(last) < _HOUSEKEEPING_INTERVAL_S:
         return
     _last_housekeeping[key] = now
     for method in ("expire_confirmations", "expire_hypotheses"):

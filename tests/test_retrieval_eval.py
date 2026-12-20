@@ -72,6 +72,7 @@ def test_housekeeping_schedules_retrieval_eval_in_background_and_throttles(tmp_p
     bridge = TsCoreBridge(state_path=str(state), timeout=30.0)
     calls = []
     monkeypatch.setenv("JJ_MEMORY_RETRIEVAL_EVAL_INTERVAL_HOURS", "1")
+    monkeypatch.setattr(ti.time, "monotonic", lambda: 1.0)
     monkeypatch.setattr(ti, "_last_housekeeping", {})
     monkeypatch.setattr(ti, "_retrieval_eval_attempts", {})
     monkeypatch.setattr(retrieval_eval, "run_retrieval_eval", lambda path, sample=30: calls.append((path, sample)) or {})
