@@ -9,9 +9,10 @@ import {
   evaluateAudienceForItem,
   isRestrictedAudience,
   renderPromptMemoryBlock,
+  buildSpeakerLabels,
   runEgressPipeline,
 } from '../../index.js';
-import type { EgressContext, MemoryItem } from '../../index.js';
+import type { EgressContext, MemoryItem, MemorySource } from '../../index.js';
 import { makeCore } from '../helpers.js';
 
 function item(overrides: Partial<MemoryItem> = {}): MemoryItem {
@@ -336,4 +337,26 @@ test('runEgressPipeline direct: checking an empty candidate is deterministic and
   );
   assert.equal(result.candidateAllowed, true);
   assert.equal(result.memoryInjectionActive, true);
+});
+
+test('egress prompt block: evidence speaker id/name, assistant self and unrecorded labels are explicit', async () => {
+  const core = makeCore();
+  const sourceBase = { sessionId: 'session-1', audience: ['user'], frame: 'literal' as const, isRoleplaySegment: false, validTimeUtc: null, timeQuality: 'unknown' as const, recordedAtUtc: '2026-12-01T10:00:00.000Z', provenance: 'live' as const };
+  const sources: Record<string, MemorySource> = {
+    s1: { ...sourceBase, id: 's1', speaker: '42', speakerName: '小明', rawText: '小明喜欢苹果' },
+    s2: { ...sourceBase, id: 's2', speaker: 'assistant', rawText: '我自己说的' },
+  };
+  const labeled = item({ id: 'labeled', disclosure: 'D1', content: '小明喜欢苹果', evidenceSpans: [{ sourceId: 's1', startOffset: 0, endOffset: 6, quotedText: '小明喜欢苹果' }] });
+  const self = item({ id: 'self', disclosure: 'D1', content: '我自己说的', supportingSourceIds: ['s2'] });
+  const unknown = item({ id: 'unknown', disclosure: 'D1', content: '无记录来源' });
+  const result = await core.runEgress({ items: [labeled, self, unknown], context: ownerDm });
+  assert.equal(result.allowedItems.length, 3);
+  const labels = buildSpeakerLabels(result.allowedItems, sources);
+  assert.equal(labels.labeled, '小明 (id=42)');
+  assert.equal(labels.self, '助手（自己）');
+  assert.equal(labels.unknown, '未记录');
+  const block = renderPromptMemoryBlock(result, 80, labels);
+  assert.match(block, /\[说话人: 小明 \(id=42\)\]/);
+  assert.match(block, /\[说话人: 助手（自己）\]/);
+  assert.match(block, /\[说话人: 未记录\]/);
 });

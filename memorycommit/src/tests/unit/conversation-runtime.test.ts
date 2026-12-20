@@ -297,3 +297,22 @@ test('conversation runtime: proposal with unknown kind is rejected through the c
   assert.equal(res.ok, true);
   if (res.ok) assert.equal(res.receipt.accepted, false);
 });
+
+test('conversation runtime: prompt memory block carries evidence speaker id and nickname', async () => {
+  const core = makeCore();
+  const seeded = await seedTwoDayFact(core);
+  await core.store.transact((draft) => {
+    for (const source of [seeded.first, seeded.second]) {
+      const current = draft.sources[source.id];
+      if (current === undefined) throw new Error('missing seed source');
+      draft.sources[source.id] = { ...current, speaker: '42', speakerName: '小明' };
+    }
+  });
+  const runtime = new ConversationRuntime(core);
+  const result = await runtime.prepareRequest({
+    sessionId: 's9', text: 'apples', source: sourceFor('s9', 'apples?'), egressContext: ownerCtx('s9'),
+    messageId: 'm20', contextTokenBudget: 128,
+  });
+  assert.ok(result.retrieval.selectedIds.includes(seeded.receipt.itemId as string));
+  assert.match(result.promptBlock, /\[说话人: 小明 \(id=42\)\] user likes apples/);
+});

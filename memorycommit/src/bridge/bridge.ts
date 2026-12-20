@@ -8,7 +8,7 @@ import { selectSelfEvalCases } from '../core/retrieval/evaluation.js';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { MemoryCore, RecordSourceInput } from '../core/memory-core.js';
-import { renderPromptMemoryBlock, type EgressPipelineResult } from '../core/gate-egress/egress-pipeline.js';
+import { buildSpeakerLabels, renderPromptMemoryBlock, type EgressPipelineResult } from '../core/gate-egress/egress-pipeline.js';
 import { listPersona } from '../core/persona/persona-manager.js';
 import { LegacyHistoryReader } from '../core/legacy-history/legacy-history-reader.js';
 import { LegacyMemoryCoreHistoryReader } from '../core/legacy-history/memory-core-history-reader.js';
@@ -671,6 +671,7 @@ export class BridgeDispatcher {
           context,
           ...(candidateOutput !== undefined ? { candidateOutput } : {}),
         });
+        const speakerLabels = buildSpeakerLabels(result.allowedItems, state.sources);
         let finalResult = result;
         let injectionBudget: unknown;
         if (typeof args.maxChars === 'number' || typeof args.slots === 'number' || typeof args.cooldownMinutes === 'number') {
@@ -678,13 +679,13 @@ export class BridgeDispatcher {
             ...(typeof args.slots === 'number' ? { slots: args.slots } : {}),
             ...(typeof args.maxChars === 'number' ? { maxChars: args.maxChars } : {}),
             ...(typeof args.cooldownMinutes === 'number' ? { cooldownMinutes: args.cooldownMinutes } : {}),
-          }, args.recordInjection !== false);
+          }, args.recordInjection !== false, speakerLabels);
           finalResult = budgeted.result;
           injectionBudget = budgeted.stats;
         }
         return {
           ...finalResult,
-          promptBlock: renderPromptMemoryBlock(finalResult),
+          promptBlock: renderPromptMemoryBlock(finalResult, 80, speakerLabels),
           ...(injectionBudget !== undefined ? { injectionBudget } : {}),
         };
       }

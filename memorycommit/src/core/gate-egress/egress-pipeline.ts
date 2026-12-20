@@ -1,5 +1,5 @@
 import type { EgressContext, EgressResult, LeakBlockLogEntry, LeakFinding } from '../types/ledger-egress.js';
-import type { MemoryItem } from '../types/source-item.js';
+import type { MemoryItem, MemorySource } from '../types/source-item.js';
 import { normalizeForFingerprint, sha256Hex } from '../ledger/fingerprint.js';
 import {
   applyAudiencePolicy,
@@ -159,7 +159,39 @@ export async function runEgressPipeline(
   };
 }
 
-export function renderPromptMemoryBlock(result: EgressPipelineResult, maxItemChars = 80): string {
+export function buildSpeakerLabels(
+  items: readonly MemoryItem[],
+  sources: Readonly<Record<string, MemorySource>>,
+): Readonly<Record<string, string>> {
+  const labels: Record<string, string> = {};
+  for (const item of items) {
+    const ids = [
+      ...(item.evidenceSpans ?? []).map((span) => span.sourceId),
+      ...(item.supportingSourceIds ?? []),
+    ];
+    const found: string[] = [];
+    for (const sourceId of [...new Set(ids)]) {
+      const source = sources[sourceId];
+      if (source === undefined) continue;
+      const speaker = source.speaker.trim();
+      const name = source.speakerName?.trim() ?? '';
+      const label = speaker === 'assistant'
+        ? '助手（自己）'
+        : speaker !== '' && speaker !== 'unknown' && speaker !== 'user'
+          ? (name !== '' ? `${name} (id=${speaker})` : `id=${speaker}`)
+          : '未记录';
+      if (!found.includes(label)) found.push(label);
+    }
+    labels[item.id] = found.length > 0 ? found.join(' / ') : '未记录';
+  }
+  return labels;
+}
+
+export function renderPromptMemoryBlock(
+  result: EgressPipelineResult,
+  maxItemChars = 80,
+  speakerLabels: Readonly<Record<string, string>> = {},
+): string {
   if (!result.memoryInjectionActive) {
     return `[memory: ${result.statusBanner ?? 'no memory injection'}]`;
   }
@@ -171,7 +203,8 @@ export function renderPromptMemoryBlock(result: EgressPipelineResult, maxItemCha
       const flat = item.content.replace(/\s+/g, ' ').trim();
       const clipped = maxItemChars > 0 && flat.length > maxItemChars ? flat.slice(0, maxItemChars) + '…' : flat;
       const unconfirmed = item.status === 'candidate' ? ' [unconfirmed]' : '';
-      return `- [${item.disclosure}]${unconfirmed} ${clipped}`;
+      const speaker = speakerLabels[item.id] ?? '未记录';
+      return `- [${item.disclosure}]${unconfirmed} [说话人: ${speaker}] ${clipped}`;
     })
     .join('\n');
 }

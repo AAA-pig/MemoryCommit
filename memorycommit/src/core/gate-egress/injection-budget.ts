@@ -46,6 +46,7 @@ export function budgetInjectionResult(
   injectionRecency: Readonly<Record<string, string>>,
   nowUtc: string,
   rawOptions: Partial<InjectionBudgetOptions> = {},
+  speakerLabels: Readonly<Record<string, string>> = {},
 ): InjectionBudgetOutcome {
   const options: InjectionBudgetOptions = {
     slots: Math.max(1, Math.trunc(rawOptions.slots ?? DEFAULT_INJECT_SLOTS)),
@@ -76,18 +77,20 @@ export function budgetInjectionResult(
   let skippedBudget = 0;
   for (const item of slotPool) {
     const trialResult = { ...result, allowedItems: [...picked, item] };
-    const block = renderPromptMemoryBlock(trialResult, options.maxItemChars);
+    const block = renderPromptMemoryBlock(trialResult, options.maxItemChars, speakerLabels);
     if (block.length <= options.maxChars) {
       picked.push(item);
       continue;
     }
-    if (picked.length === 0) {
-      const flat = item.content.replace(/\s+/g, ' ').trim();
-      const prefixLength = `- [${item.disclosure}] `.length;
-      const available = options.maxChars - prefixLength - 1;
+      if (picked.length === 0) {
+        const flat = item.content.replace(/\s+/g, ' ').trim();
+        const unconfirmed = item.status === 'candidate' ? ' [unconfirmed]' : '';
+        const speaker = speakerLabels[item.id] ?? '未记录';
+        const prefixLength = `- [${item.disclosure}]${unconfirmed} [说话人: ${speaker}] `.length;
+        const available = options.maxChars - prefixLength - 1;
       if (available >= 1) {
         const shortened = { ...item, content: flat.slice(0, available) + '…' };
-        const shortBlock = renderPromptMemoryBlock({ ...result, allowedItems: [shortened] }, options.maxItemChars);
+        const shortBlock = renderPromptMemoryBlock({ ...result, allowedItems: [shortened] }, options.maxItemChars, speakerLabels);
         if (shortBlock.length <= options.maxChars) picked.push(shortened);
       }
     }
@@ -95,7 +98,7 @@ export function budgetInjectionResult(
     break;
   }
   const finalResult: EgressPipelineResult = { ...result, allowedItems: picked };
-  const block = picked.length > 0 ? renderPromptMemoryBlock(finalResult, options.maxItemChars) : '';
+  const block = picked.length > 0 ? renderPromptMemoryBlock(finalResult, options.maxItemChars, speakerLabels) : '';
   return {
     result: finalResult,
     selectedIds: picked.map((item) => item.id),

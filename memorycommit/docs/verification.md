@@ -364,3 +364,8 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 - Fixed `sender_of` to use AstrBot getter methods; added optional `MemorySource.speakerName` through Python builder, TS adapter, and recordSource materializer; owner-DM history user turns now have `[说话人: name (id=...)]`, assistant turns `[说话人: 助手（自己）]`; memory search hits show speaker from evidence sources; group history not misattributed.
 - Repaired 4 unknown live sources to `2070859779` / `哈.` from logs; backup state-before-speaker-repair-20261220_130402.json SHA 6D057E...058B → after EEB717...5D8; selfCheck ok; 61 legacy sources remain without a real sender (old memory_speaker table had 0 rows).
 - Full gate ALL PASSED: TS 301 passed, Python 88 passed; TS 92.43% line / 80.00% branch / 89.90% function, Python 94.10% / 90.20% / 93.06%.
+
+### Speaker labels in auto-injected promptBlock (same day)
+
+- Added `buildSpeakerLabels(items, sources)` used by ConversationRuntime.prepareRequest and bridge egress; prompt lines are `- [D1] [说话人: 小明 (id=42)] ...` (assistant → `助手（自己）`, no source → `未记录`). Injection budget now counts label characters (`budgetInjectionResult` optional speakerLabels map). New tests assert the promptBlock label from actual sources.
+- Full gate ALL PASSED: TS 303 passed, Python 88 passed; TS 92.30% line / 80.00% branch / 89.82% function, Python 94.10% / 90.20% / 93.06%.

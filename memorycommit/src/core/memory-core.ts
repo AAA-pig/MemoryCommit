@@ -1078,6 +1078,7 @@ export class MemoryCore {
     result: EgressPipelineResult,
     options: Partial<InjectionBudgetOptions> = {},
     recordInjection = true,
+    speakerLabels: Readonly<Record<string, string>> = {},
   ): Promise<{ result: EgressPipelineResult; selectedIds: string[]; stats: InjectionBudgetStats }> {
     const now = this.nowFn();
     const state = this.store.read();
@@ -1087,7 +1088,7 @@ export class MemoryCore {
       maxChars: options.maxChars ?? defaults.max_chars,
       cooldownMinutes: options.cooldownMinutes ?? defaults.cooldown_minutes,
       maxItemChars: options.maxItemChars ?? defaults.max_item_chars,
-    });
+    }, speakerLabels);
     if (recordInjection && outcome.selectedIds.length > 0) {
       await this.store.transact((draft) => {
         const rec = { ...(draft.injectionRecency ?? {}) };
