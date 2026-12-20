@@ -37,6 +37,9 @@ export function platformMessageToMemorySource(message: PlatformMessage): MemoryS
     id: message.messageId,
     sessionId: message.sessionId,
     speaker: message.role === 'assistant' ? 'assistant' : message.senderId,
+    ...(message.role !== 'assistant' && message.senderName !== undefined && message.senderName.trim() !== ''
+      ? { speakerName: message.senderName }
+      : {}),
     audience: message.presentParticipants,
     rawText: message.text,
     frame: message.frame,

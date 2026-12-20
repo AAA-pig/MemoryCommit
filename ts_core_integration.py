@@ -109,9 +109,23 @@ def arg_after(event) -> str:
     return parts[1].strip() if len(parts) > 1 else ""
 
 
+def _event_sender_value(event, attr: str, getter: str, nested: str) -> str:
+    value = getattr(event, attr, None)
+    if not value:
+        fn = getattr(event, getter, None)
+        if callable(fn):
+            try:
+                value = fn()
+            except Exception:
+                value = None
+    if not value:
+        value = getattr(getattr(getattr(event, "message_obj", None), "sender", None), nested, None)
+    return str(value or "").strip()
+
+
 def sender_of(event) -> tuple:
-    sid = str(getattr(event, "sender_id", "") or "").strip()
-    name = str(getattr(event, "sender_name", "") or "").strip()
+    sid = _event_sender_value(event, "sender_id", "get_sender_id", "user_id")
+    name = _event_sender_value(event, "sender_name", "get_sender_name", "nickname")
     return sid[:64], name[:64]
 USAGE = (
     "用法：/记忆 [状态|搜索 <关键词>|待确认|看 <queueId>|确认 <queueId>|批量确认 <id1,id2>|"
@@ -258,7 +272,7 @@ async def _health(bridge: TsCoreBridge) -> dict:
     return await asyncio.to_thread(bridge.health)
 
 
-def _astrbot_history(req) -> list:
+def _astrbot_history(req, sender_id: str = "", sender_name: str = "", group: bool = False) -> list:
     raw = getattr(req, "contexts", None)
     if not isinstance(raw, list):
         return []
@@ -268,8 +282,16 @@ def _astrbot_history(req) -> list:
             continue
         role = item.get("role")
         content = item.get("content")
-        if role in ("system", "user", "assistant", "tool") and isinstance(content, str):
-            history.append({"role": role, "content": content})
+        if role not in ("system", "user", "assistant", "tool") or not isinstance(content, str):
+            continue
+        prefix = ""
+        if not content.lstrip().startswith("[说话人: "):
+            if role == "assistant":
+                prefix = "[说话人: 助手（自己）] "
+            elif role == "user" and not group and (sender_id or sender_name):
+                who = sender_name if not sender_id else (f"{sender_name} (id={sender_id})" if sender_name else sender_id)
+                prefix = f"[说话人: {who}] "
+        history.append({"role": role, "content": prefix + content})
     return history
 
 
@@ -318,7 +340,7 @@ async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> d
         "sessionId": umo,
         "text": text,
         "context": ctx,
-        "history": _astrbot_history(req),
+        "history": _astrbot_history(req, sender_id, sender_name, is_group(event)),
         "contextTokenBudget": _context_token_budget(),
         "injection": {
             "slots": INJECT_SLOTS,
@@ -473,7 +495,47 @@ def _hits_text(hits: list) -> str:
             lines[-1] += " · %s" % h.get("match")
             if h.get("clue"):
                 lines[-1] += ":" + str(h.get("clue"))[:24]
+        if h.get("speakerLabels"):
+            lines[-1] += " · 说话人: " + " / ".join(str(x) for x in h["speakerLabels"])
     return "\n".join(lines)
+
+
+def _speaker_label(source: dict) -> str:
+    speaker = str(source.get("speaker") or "").strip()
+    name = str(source.get("speakerName") or "").strip()
+    if speaker == "assistant":
+        return "助手（自己）"
+    if speaker and speaker not in ("user", "unknown"):
+        return "%s (id=%s)" % (name, speaker) if name else "id=%s" % speaker
+    return "未记录"
+
+
+async def _attach_speaker_labels(bridge, hits: list) -> list:
+    """Add each hit's source-level speaker ID/name to the read-only search display."""
+    cache = {}
+    out = []
+    for h in hits:
+        item = h.get("item") or {}
+        ids = []
+        for span in item.get("evidenceSpans") or []:
+            if isinstance(span, dict) and span.get("sourceId"):
+                ids.append(str(span["sourceId"]))
+        for source_id in item.get("supportingSourceIds") or []:
+            ids.append(str(source_id))
+        labels = []
+        for source_id in dict.fromkeys(ids):
+            if source_id not in cache:
+                try:
+                    cache[source_id] = await asyncio.to_thread(bridge.get_source, source_id)
+                except Exception:
+                    cache[source_id] = None
+            source = cache[source_id]
+            if isinstance(source, dict):
+                label = _speaker_label(source)
+                if label not in labels:
+                    labels.append(label)
+        out.append({**h, "speakerLabels": labels or ["未记录"]})
+    return out
 
 
 def _export_markdown(items: list) -> str:
@@ -596,6 +658,7 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
         if not rest:
             return "用法：/记忆 搜索 <关键词>"
         hits = await asyncio.to_thread(bridge.search, rest, 5)
+        hits = await _attach_speaker_labels(bridge, hits)
         return "唤起预览（只读预览，不注入）\n" + _hits_text(hits)
     if sub == "待确认":
         entries = [e for e in await asyncio.to_thread(bridge.list_confirmations) if e.get("status") == "pending"]
@@ -928,6 +991,7 @@ async def memory_search_text(plugin, query: str, limit: int = 5) -> str:
         return "请给出查询词。"
     lim = int(limit)
     hits = await asyncio.to_thread(plugin.bridge.search, query, lim)
+    hits = await _attach_speaker_labels(plugin.bridge, hits)
     out = _hits_text(hits)
     try:
         legacy = await asyncio.to_thread(plugin.bridge.legacy_search, query, lim)

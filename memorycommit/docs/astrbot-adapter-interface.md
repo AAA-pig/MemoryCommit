@@ -11,7 +11,7 @@
   `MemorySource` / proposal / `EgressContext`，不直接读写下层的 `CoreState` 文件。
 - 所有写入、状态迁移、压制、确认、出口裁决仍然只能在 `MemoryCore`（`src/core/memory-core.ts`）。
 - owner 口径与 Python 插件一致：只认 owner 私聊 UMO（`owners.json` / `JJ_MEMORY_OWNERS` 条目）。任何包含 `GroupMessage` 的 UMO 即使列入 owners 也永远不是 owner；owner 命令和 LLM 工具只在 owner 私聊可用。群聊仍用 `unified_msg_origin` 是否包含 `GroupMessage` 判定（同 `ts_core_integration.is_group`）。
-- 插件的 `ts_core_integration.sender_of(event)` 给出的 `sender_id` / `sender_name` 原样作为 sender。
+- 插件的 `ts_core_integration.sender_of(event)` 先读属性，再调用 AstrBot 的 `get_sender_id()` / `get_sender_name()`，最后回退 `message_obj.sender`；给出 sender id/name。
 
 ## AstrBot 事件 → `AstrBotEventSnapshot`
 
@@ -20,8 +20,8 @@
 | AstrBot 事件字段 | AstrBotEventSnapshot | 结果 |
 |---|---|---|
 | `event.unified_msg_origin` | `unifiedMsgOrigin` | `MemorySource.sessionId` / `EgressContext.sessionId` |
-| `event.sender_id`（或 `sender_of(event)`） | `senderId` | `MemorySource.speaker`（user 消息） |
-| `event.sender_name` | `senderName` | 只为平台消息保留，不用于证据判定 |
+| `sender_of(event)` 的 sender_id（AstrBot getter） | `senderId` | `MemorySource.speaker`（user 消息） |
+| `sender_of(event)` 的 sender_name | `senderName` | `MemorySource.speakerName`（可选的显示称呼，不参与证据判定；assistant 不继承） |
 | `event.get_message_str()` | `messageText` | `MemorySource.rawText`（**逐字，不 strip**） |
 | `event.message_id` | `messageId` | `id = "astrbot:<umo>:<id>"`；缺省时用 nowUtc 拼 id |
 | `event.timestamp`（秒或毫秒，可选） | `timestamp` | `validTimeUtc` + `timeQuality`；缺/坏 → unknown |

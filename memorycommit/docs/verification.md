@@ -358,3 +358,9 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 
 - `promoteCandidatesToActive` now removes `migrationRunId`; new `importLegacyMemoryCoreExtras` imports only unseen memory_core rows (107), flags 67 auto_sink, no fabricated evidence, MigrationAuditReport; actual backup state-before-legacy-graduation-20261220_123449.json (SHA 663C6B...80AB). After: 1006 items, active 1002, candidate 4, migrationRunId 0, autoSink 67, selfCheck ok.
 - TS 300 passed; Python 84 passed; full gate ALL PASSED; TS 92.30% line / 79.99% branch / 89.80% function, Python 94.22% / 90.56% / 93.27%.
+
+## 2026-12-20 — speaker identity restored (history labels + memory source speakerName)
+
+- Fixed `sender_of` to use AstrBot getter methods; added optional `MemorySource.speakerName` through Python builder, TS adapter, and recordSource materializer; owner-DM history user turns now have `[说话人: name (id=...)]`, assistant turns `[说话人: 助手（自己）]`; memory search hits show speaker from evidence sources; group history not misattributed.
+- Repaired 4 unknown live sources to `2070859779` / `哈.` from logs; backup state-before-speaker-repair-20261220_130402.json SHA 6D057E...058B → after EEB717...5D8; selfCheck ok; 61 legacy sources remain without a real sender (old memory_speaker table had 0 rows).
+- Full gate ALL PASSED: TS 301 passed, Python 88 passed; TS 92.43% line / 80.00% branch / 89.90% function, Python 94.10% / 90.20% / 93.06%.

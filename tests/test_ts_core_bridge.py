@@ -34,6 +34,7 @@ def test_build_astrbot_source_maps_group_owner_and_assistant_fields():
     group = build_astrbot_source(
         umo="aiocqhttp:GroupMessage:99",
         sender_id="10086",
+        sender_name="群友",
         text="群里说句话",
         message_id="m1",
         group=True,
@@ -41,6 +42,7 @@ def test_build_astrbot_source_maps_group_owner_and_assistant_fields():
     )
     assert group["sessionId"] == "aiocqhttp:GroupMessage:99"
     assert group["speaker"] == "10086"
+    assert group["speakerName"] == "群友"
     assert group["audience"] == ["10086", "unknown"]
     assert group["id"] == "astrbot:aiocqhttp:GroupMessage:99:m1"
     assert group["rawText"] == "群里说句话"
@@ -49,9 +51,10 @@ def test_build_astrbot_source_maps_group_owner_and_assistant_fields():
     assert group["provenance"] == "live"
 
     assistant = build_astrbot_source(
-        umo="u", sender_id="10086", text="回复", role="assistant", owner=True
+        umo="u", sender_id="10086", sender_name="群友", text="回复", role="assistant", owner=True
     )
     assert assistant["speaker"] == "assistant"
+    assert "speakerName" not in assistant
     assert assistant["audience"] == ["10086"]
 
     assistant_with_mid = build_astrbot_source(
@@ -119,6 +122,7 @@ def test_ts_core_bridge_end_to_end_health_source_snapshot_commit_egress_restart(
             owner=True,
         )
         assert source["id"] == "astrbot:aiocqhttp:FriendMessage:42:m1"
+        assert source["speakerName"] == "owner"
 
         snap = bridge.capture_snapshot(run_id="py-run-1", cycle="manual")
         assert snap["runId"] == "py-run-1"

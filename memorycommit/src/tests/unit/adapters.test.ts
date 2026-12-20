@@ -121,6 +121,7 @@ test('AstrBot adapter: owner DM maps to a MemorySource and a permissive EgressCo
   const source = adapter.toMemorySource(event, '2026-12-01T10:00:00.000Z');
   assert.equal(source.rawText, '我喜欢苹果。');
   assert.equal(source.speaker, '42');
+  assert.equal(source.speakerName, 'owner');
   assert.equal(source.provenance, 'live');
   assert.equal(source.frame, 'literal');
 
@@ -151,4 +152,11 @@ test('AstrBot adapter: group and non-owner private chats are restricted unknown-
   assert.equal(stranger.channelType, 'unknown');
   assert.equal(stranger.isOwnerVerified, false);
   assert.deepEqual(stranger.allowedAudience, []);
+});
+
+test('AstrBot adapter: assistant sources never reuse the user sender name', () => {
+  const adapter = new AstrBotAdapter({ ownerUnifiedMsgOrigins: ['aiocqhttp:FriendMessage:42'] });
+  const source = adapter.toMemorySource({ unifiedMsgOrigin: 'aiocqhttp:FriendMessage:42', messageId: 'r1', senderId: '42', senderName: 'owner', role: 'assistant', messageText: 'reply' }, '2026-12-01T10:00:00.000Z');
+  assert.equal(source.speaker, 'assistant');
+  assert.equal(source.speakerName, undefined);
 });

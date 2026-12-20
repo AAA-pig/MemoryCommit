@@ -107,6 +107,10 @@ class FakeBridge:
         self.calls.append(("search", query, limit))
         return list(self.search_result)
 
+    def get_source(self, source_id):
+        self.calls.append(("get_source", source_id))
+        return {"id": source_id, "speaker": "10086", "speakerName": "owner"} if source_id == "src-speaker" else None
+
     def legacy_search(self, query, limit=5):
         self.calls.append(("legacy_search", query, limit))
         return {"available": True, "readOnly": True, "total": 0, "records": []}
@@ -810,8 +814,8 @@ def test_inject_passes_filtered_history_to_ts_and_uses_returned_window(plugin, m
     def fake_request(payload):
         plugin.bridge.calls.append(("conversation_request", payload))
         assert payload["history"] == [
-            {"role": "user", "content": "earlier"},
-            {"role": "assistant", "content": "reply"},
+            {"role": "user", "content": "[说话人: owner (id=10086)] earlier"},
+            {"role": "assistant", "content": "[说话人: 助手（自己）] reply"},
         ]
         assert payload["contextTokenBudget"] == 512
         return {
@@ -995,3 +999,51 @@ def test_llm_memory_search_keeps_active_results_when_legacy_search_fails(plugin,
     monkeypatch.setattr(plugin.bridge, "legacy_search", lambda *a, **k: {"records": [], "error": "bad archive"})
     out = asyncio.run(ti.memory_search_text(plugin, "apples", 3))
     assert "user likes apples" in out and "旧档查询失败：bad archive" in out
+
+
+def test_sender_of_uses_astrbot_getter_methods_and_message_sender_fallback():
+    class GetterEvent:
+        def get_sender_id(self):
+            return " 2070859779 "
+
+        def get_sender_name(self):
+            return " 鲸鲸 "
+
+    class MessageEvent:
+        message_obj = type("M", (), {"sender": type("S", (), {"user_id": "42", "nickname": "小明"})()})()
+
+    assert ti.sender_of(GetterEvent()) == ("2070859779", "鲸鲸")
+    assert ti.sender_of(MessageEvent()) == ("42", "小明")
+
+
+def test_owner_dm_history_gets_speaker_labels_and_is_idempotent():
+    req = _Req()
+    req.contexts = [
+        {"role": "user", "content": "earlier"},
+        {"role": "assistant", "content": "reply"},
+        {"role": "user", "content": "[说话人: owner (id=10086)] already"},
+    ]
+    got = ti._astrbot_history(req, "10086", "owner", False)
+    assert got[0]["content"] == "[说话人: owner (id=10086)] earlier"
+    assert got[1]["content"] == "[说话人: 助手（自己）] reply"
+    assert got[2]["content"] == "[说话人: owner (id=10086)] already"
+    group = ti._astrbot_history(req, "10086", "owner", True)
+    assert group[0]["content"] == "earlier"  # never attribute old group turns to the current sender
+
+
+def test_search_hits_show_source_speaker_id_and_name(plugin):
+    plugin.bridge.search_result = [{
+        "item": {"id": "i1", "content": "user likes apples", "disclosure": "D1", "kind": "fact",
+                 "status": "active", "evidenceSpans": [{"sourceId": "src-speaker"}], "supportingSourceIds": []},
+        "score": 7.5,
+    }]
+    out = _cmd(plugin, "/记忆 搜索 apples")
+    assert "说话人: owner (id=10086)" in out
+    assert "未记录" not in out
+
+
+def test_speaker_label_omits_identity_when_source_has_no_real_speaker_and_marks_assistant():
+    assert ti._speaker_label({"speaker": "assistant"}) == "助手（自己）"
+    assert ti._speaker_label({"speaker": "user"}) == "未记录"
+    assert ti._speaker_label({"speaker": "unknown"}) == "未记录"
+    assert ti._speaker_label({"speaker": "42"}) == "id=42"

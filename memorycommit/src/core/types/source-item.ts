@@ -15,9 +15,11 @@ export type SourceProvenance =
 
 export interface MemorySource {
   readonly id: string;
-  readonly sessionId: string;
-  readonly speaker: string;
-  readonly audience: readonly string[];
+readonly sessionId: string;
+readonly speaker: string;
+  /** Display name reported by the platform; optional and never a safety/evidence rule. */
+  readonly speakerName?: string;
+readonly audience: readonly string[];
   readonly rawText: string;
   readonly frame: FrameType;
   readonly isRoleplaySegment: boolean;

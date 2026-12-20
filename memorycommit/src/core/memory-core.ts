@@ -180,6 +180,7 @@ export interface RecordSourceInput {
   readonly id?: string;
   readonly sessionId: string;
   readonly speaker: string;
+  readonly speakerName?: string;
   readonly audience?: readonly string[];
   readonly rawText: string;
   readonly frame?: FrameType;
@@ -203,6 +204,7 @@ export function materializeMemorySource(
     id,
     sessionId: input.sessionId,
     speaker: input.speaker,
+    ...(input.speakerName !== undefined && input.speakerName.trim() !== '' ? { speakerName: input.speakerName } : {}),
     audience: input.audience ?? [],
     rawText: input.rawText,
     frame: input.frame ?? 'literal',

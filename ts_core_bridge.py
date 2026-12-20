@@ -72,6 +72,7 @@ def build_astrbot_source(
         "id": source_id,
         "sessionId": str(umo or ""),
         "speaker": speaker,
+        **({"speakerName": str(sender_name).strip()[:64]} if role != "assistant" and str(sender_name or "").strip() else {}),
         "audience": audience,
         "rawText": text,
         "frame": frame,
