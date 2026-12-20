@@ -11,6 +11,7 @@ import type { MemoryCore, RecordSourceInput } from '../core/memory-core.js';
 import { renderPromptMemoryBlock, type EgressPipelineResult } from '../core/gate-egress/egress-pipeline.js';
 import { listPersona } from '../core/persona/persona-manager.js';
 import { LegacyHistoryReader } from '../core/legacy-history/legacy-history-reader.js';
+import { LegacyMemoryCoreHistoryReader } from '../core/legacy-history/memory-core-history-reader.js';
 import { isSupervisorEventKind } from '../core/supervisor/supervisor-ledger.js';
 import { EVOLUTION_REQUEST_STATUSES, type EvolutionActor } from '../core/types/evolution-request.js';
 import { LocalDeploymentInterface } from '../core/deployment/local-deployment-interface.js';
@@ -583,8 +584,22 @@ export class BridgeDispatcher {
 
       case 'legacy_search': {
         const reader = new LegacyHistoryReader();
-        const result = reader.search(asString(args, 'query'), typeof args.limit === 'number' ? args.limit : 5);
-        return result;
+        const query = asString(args, 'query');
+        const limit = typeof args.limit === 'number' ? args.limit : 5;
+        const ledger = reader.search(query, limit);
+        const memoryCore = new LegacyMemoryCoreHistoryReader().search(query, limit);
+        return {
+          ...ledger,
+          available: ledger.available || memoryCore.available,
+          total: ledger.total + memoryCore.total,
+          records: [...ledger.records, ...memoryCore.records],
+          memoryCore: {
+            available: memoryCore.available,
+            readOnly: memoryCore.readOnly,
+            total: memoryCore.total,
+            ...(memoryCore.error !== undefined ? { error: memoryCore.error } : {}),
+          },
+        };
       }
 
       case 'suppress_topic':

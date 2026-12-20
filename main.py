@@ -25,7 +25,7 @@ class MemoryCommitPlugin(Star):
         yield event.plain_result(await _ts.run_command(self, event))
     @filter.llm_tool(name="memory_search")
     async def memory_search(self, event: AstrMessageEvent, query: str, limit: int = 5) -> str:
-        """搜索 MemoryCommit 记忆账本（TS Core）。\n\n        Args:\n            query(string): 搜索词\n            limit(int): 最多返回几条，默认 5\n        """
+        """搜索 MemoryCommit 当前记忆（TS Core），并同时只读查询旧档（ledger / memory_core）。\n\n        Args:\n            query(string): 搜索词\n            limit(int): 最多返回几条，默认 5\n        """
         return await _ts.run_memory_search(self, event, query, limit)
     @filter.llm_tool(name="memory_propose")
     async def memory_propose(self, event: AstrMessageEvent, content: str, quote: str, candidate_kind: str = "experience", topic_slot: str = "general", reason: str = "", nominate: bool = False) -> str:

@@ -22,12 +22,12 @@ memorycommit/dist/bridge/cli.js → BridgeDispatcher → ConversationRuntime →
 cd memorycommit
 npm install
 npm run build
-npm test                       # 295 passed
+npm test                       # 298 passed
 cd ..
-.\.venv\Scripts\python.exe -m pytest -q       # 81 passed
+.\.venv\Scripts\python.exe -m pytest -q       # 83 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.19%、TS 源 92.11%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 94.19%、TS 源 92.23%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
 阶段汇总（A–F3 + 增量 1–3）：`memorycommit/docs/v1-core-release-summary.md`。
@@ -92,7 +92,7 @@ python tools/check.py                # 全量：repo lint → TS lint/typecheck 
 /记忆 自检
 ```
 
-LLM 工具（7 个）：`memory_search`、`memory_propose` + 旧五件 `memory_write`（同 proposal 闸）、`memory_request_forget`（只创建清除请求，不删除）、`memory_deny`、`memory_profile`、`memory_persona`（只读 list；模型无权改 self）。
+LLM 工具（7 个）：`memory_search`（同时只读旧 ledger / memory_core，结果标注 archive、不参与注入/证据）、`memory_propose` + 旧五件 `memory_write`（同 proposal 闸）、`memory_request_forget`（只创建清除请求，不删除）、`memory_deny`、`memory_profile`、`memory_persona`（只读 list；模型无权改 self）。
 模型不能写 status/pinned 等；Core 决定 candidate/active/pending_confirm。注入预算：4 槽 / 420 字 / 每条 80 字，25min 冷却为未实测初值（env 可调）。
 
 ## 配置
@@ -155,3 +155,6 @@ owner 名单也可写在 `DATA_DIR/owners.json`（字符串列表或 `{"owners":
   旧版本在 git 历史中，工作树不保留。
 - 旧数据（DB / 原文链 / 备份）**没有删**（都在外部数据目录），只是新引擎不 import 旧 SQLite。
 - 数据安全：`*.db` / `*.jsonl` / `backups/` / `.temp/` 仍在 `.gitignore`。
+
+
+- 自主旧库查询：LLM `memory_search` 和 `/记忆 搜索` 现同时只读 legacy ledger + legacy memory_core；旧档以 `archive`/`legacyTable` 标注，不是 Active Memory、不参与注入或证据。详见 `memorycommit/docs/autonomous-legacy-search.md`。

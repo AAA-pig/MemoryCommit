@@ -133,3 +133,12 @@ persona_list / persona_apply / persona_seed`。
 - `D:\jingjingMemory\legacy-archive` 只读，旧数据未被删除；ledger 已受控迁入 active（L-H 后 895 candidate + 181 summary views）。
 - 旧 Python 的 BM25 / 工作记忆 / 冲刷 / 自动沉淀 / JSONL 备份不在 Lean 范围里。
 - `leakCheckerHealthy` 来自 `core.isLeakCheckerHealthy()` 的真实探活，不要硬编码 true；它不再关闭 request-side 注入。
+
+
+## 自主旧库查询（memory_search 只读补充）
+
+- `memory_search` LLM 工具和 `/记忆 搜索` 现在除 active 搜索外，还调用 `bridge.legacy_search` 查询旧 `ledger.db` 与旧 `memory_core.db`。
+- 旧档结果带 `archive=true` / `legacyTable`（`memory`、`profile`、`memory_core`），开头标“旧档（只读，不参与注入）”；不写入、不提升、不算 Active Memory、不可当 evidence。
+- 旧 `memory_core.db` 只以 `DatabaseSync({readOnly:true})` + `PRAGMA query_only=ON` 读取 `mc_item`（1002 条，包含原 active 没有的 107 条）；不改旧库，不绕过 owner 门。
+- `/记忆 唤起` 仍只预览实际 active 注入，不把旧档算进注入；`memory_search` 拒绝非 owner、群聊。
+- Default Active search still excludes `migrationRunId` items.

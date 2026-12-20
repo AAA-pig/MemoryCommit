@@ -52,6 +52,7 @@ export * from './application/conversation/context-builder.js';
 export * from './application/conversation/conversation-runtime.js';
 export * from './model/model-adapter.js';
 export * from './core/legacy-history/legacy-history-reader.js';
+export * from './core/legacy-history/memory-core-history-reader.js';
 export * from './core/repositories/active-memory-repositories.js';
 export * from './core/retrieval/evaluation.js';
 export * from './core/archive/conversation-archive.js';

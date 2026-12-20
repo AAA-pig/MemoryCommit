@@ -107,6 +107,10 @@ class FakeBridge:
         self.calls.append(("search", query, limit))
         return list(self.search_result)
 
+    def legacy_search(self, query, limit=5):
+        self.calls.append(("legacy_search", query, limit))
+        return {"available": True, "readOnly": True, "total": 0, "records": []}
+
     def egress(self, context, candidate_output=None, item_ids=None, **kw):
         self.calls.append(("egress", context, candidate_output, item_ids))
         self.egress_kwargs = kw
@@ -958,3 +962,36 @@ def test_retrieval_config_file_sets_injection_defaults_with_env_override(monkeyp
         monkeypatch.delenv("JJ_MEMORY_RETRIEVAL_CONFIG", raising=False)
         monkeypatch.delenv("JJ_MEMORY_INJECT_SLOTS", raising=False)
         importlib.reload(ti)
+
+def test_llm_memory_search_queries_readonly_legacy_archive(plugin, monkeypatch):
+    calls = []
+    records = [
+        {"legacyId": "m1", "legacyTable": "memory", "content": "旧 ledger 关于 apples 的记录"},
+        {"legacyId": "memory-core:it900", "legacyTable": "memory_core", "content": "旧 memory_core 的 apples 补充"},
+    ]
+    def legacy(query, limit=5):
+        calls.append((query, limit))
+        return {"available": True, "readOnly": True, "total": 2, "records": records}
+    monkeypatch.setattr(plugin.bridge, "legacy_search", legacy)
+    out = asyncio.run(plugin.memory_search(_Event("I like apples."), "apples", 3))
+    assert "user likes apples" in out
+    assert "旧档（只读，不参与注入）" in out
+    assert "m1 [memory]" in out
+    assert "memory-core:it900 [memory_core]" in out
+    assert calls == [("apples", 3)]
+    assert asyncio.run(plugin.memory_search(_Event(umo="999:FriendMessage:2"), "apples", 3)) == ti.OWNER_DENY_TEXT
+    assert calls == [("apples", 3)]
+    command = asyncio.run(ti.memory_command(plugin, "搜索 apples", UMO))
+    assert "旧 memory_core 的 apples 补充" in command
+    assert calls[-1] == ("apples", 5)
+
+
+def test_llm_memory_search_keeps_active_results_when_legacy_search_fails(plugin, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("legacy down")
+    monkeypatch.setattr(plugin.bridge, "legacy_search", boom)
+    out = asyncio.run(plugin.memory_search(_Event("I like apples."), "apples", 3))
+    assert "user likes apples" in out and "旧档查询失败" in out
+    monkeypatch.setattr(plugin.bridge, "legacy_search", lambda *a, **k: {"records": [], "error": "bad archive"})
+    out = asyncio.run(ti.memory_search_text(plugin, "apples", 3))
+    assert "user likes apples" in out and "旧档查询失败：bad archive" in out

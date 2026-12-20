@@ -578,11 +578,15 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
     rest = rest.strip()
     if sub in ("帮助", "help"):
         return USAGE
-    if sub in ("搜索", "唤起"):
+    if sub == "搜索":
+        if not rest:
+            return "用法：/记忆 搜索 <关键词>"
+        return await memory_search_text(plugin, rest, 5)
+    if sub == "唤起":
         if not rest:
             return "用法：/记忆 搜索 <关键词>"
         hits = await asyncio.to_thread(bridge.search, rest, 5)
-        return (("唤起预览（只读预览，不注入）\n" if sub == "唤起" else "") + _hits_text(hits))
+        return "唤起预览（只读预览，不注入）\n" + _hits_text(hits)
     if sub == "待确认":
         entries = [e for e in await asyncio.to_thread(bridge.list_confirmations) if e.get("status") == "pending"]
         if not entries:
@@ -655,15 +659,7 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
             found = await asyncio.to_thread(bridge.legacy_search, rest, 5)
         except Exception as e:
             return "旧档查询失败：%s" % e
-        recs = found.get("records") or []
-        if not recs:
-            return "旧档（只读）未找到匹配。"
-        lines = ["旧档（只读，不参与注入）共 %s 条，显示 %d 条" % (found.get("total"), len(recs))]
-        for r in recs:
-            lines.append("%s [%s] %s" % (
-                r.get("legacyId"), r.get("legacyTable"),
-                str(r.get("content") or "").replace("\n", " ")[:200]))
-        return "\n".join(lines)
+        return _legacy_hits_text(found)
     if sub == "做梦":
         cycle = rest.lower() if rest.lower() in ("small", "large") else "small"
         try:
@@ -905,11 +901,33 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
     return "不认识的子命令 %r。%s" % (sub, USAGE)
 
 
+def _legacy_hits_text(found: dict) -> str:
+    recs = found.get("records") or []
+    if not recs:
+        return "旧档（只读）未找到匹配。"
+    lines = ["旧档（只读，不参与注入）共 %s 条，显示 %d 条" % (found.get("total"), len(recs))]
+    for r in recs:
+        lines.append("%s [%s] %s" % (
+            r.get("legacyId"), r.get("legacyTable"),
+            str(r.get("content") or "").replace("\n", " ")[:200]))
+    return "\n".join(lines)
+
+
 async def memory_search_text(plugin, query: str, limit: int = 5) -> str:
     if not (query or "").strip():
         return "请给出查询词。"
-    hits = await asyncio.to_thread(plugin.bridge.search, query, int(limit))
-    return _hits_text(hits)
+    lim = int(limit)
+    hits = await asyncio.to_thread(plugin.bridge.search, query, lim)
+    out = _hits_text(hits)
+    try:
+        legacy = await asyncio.to_thread(plugin.bridge.legacy_search, query, lim)
+    except Exception as e:
+        return out + "\n\n旧档查询失败：%s" % e
+    if legacy.get("records"):
+        out += "\n\n" + _legacy_hits_text(legacy)
+    elif legacy.get("error"):
+        out += "\n\n旧档查询失败：%s" % legacy.get("error")
+    return out
 
 
 async def memory_propose_text(

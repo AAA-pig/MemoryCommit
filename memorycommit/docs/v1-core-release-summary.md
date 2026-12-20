@@ -16,5 +16,5 @@
 
 ## 门禁与后续计划
 
-- **最新门禁**：`tools/check.py` 8 步全过；TS 295 passed（92.11% / 80.17% / 89.65%）；Python 81 passed（94.19% / 90.57% / 93.25%）。
+- **最新门禁**：`tools/check.py` 8 步全过；TS 298 passed（92.23% / 80.09% / 89.72%）；Python 83 passed（94.19% / 90.52% / 93.23%）。
 - **下一步**：执行 Task B Stage 2 白名单内 Schema / Dry-Run / Retention Plan 与单测 → 重跑全量门禁验收 → 再评估 Stage 3 切口与调参。
