@@ -1,10 +1,12 @@
 import type { MemoryItem } from './types/source-item.js';
 import { timeDecay } from './search.js';
 
+export type AccessLogKind = 'search' | 'manual' | 'associate' | 'recall' | 'activate' | 'fallback';
+
 export interface AccessLogEntry {
   readonly itemId: string;
   readonly atUtc: string;
-  readonly kind: 'search' | 'manual' | 'associate' | 'recall';
+  readonly kind: AccessLogKind;
 }
 
 export const DEFAULT_WORKING_CAPACITY = 3;
@@ -14,6 +16,11 @@ export const WORKING_ACCESS_HORIZON = 12;
 export const WORKING_DEMOTE_LIMIT = 20;
 
 const ACCESS_KINDS: ReadonlySet<string> = new Set(['search', 'manual', 'associate', 'recall']);
+
+/** Automatic activation/fallback are observations, not remembered hits for revives. */
+export function isHitAccessKind(kind: AccessLogKind): boolean {
+  return ACCESS_KINDS.has(kind);
+}
 
 export function recentHitsFor(
   accessLog: readonly AccessLogEntry[],

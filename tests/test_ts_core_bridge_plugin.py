@@ -1078,3 +1078,20 @@ def test_memory_search_clamps_llm_limit_to_twenty(plugin, monkeypatch):
     assert seen[1] == ("legacy", 20)
     asyncio.run(ti.memory_search_text(plugin, "apples", -5))
     assert seen[2] == ("search", 1)
+
+
+def test_housekeeping_triggers_auto_working_rebalance_with_six_hour_cooldown(plugin, monkeypatch):
+    calls = plugin.bridge.calls
+    calls.clear()
+    ti._last_working_rebalance.clear()
+    now = {'t': 100.0}
+    monkeypatch.setattr(ti.time, 'monotonic', lambda: now['t'])
+    asyncio.run(ti._maybe_rebalance_working(plugin.bridge))
+    assert ('working_rebalance', True, None) in calls
+    calls.clear()
+    now['t'] += 3600
+    asyncio.run(ti._maybe_rebalance_working(plugin.bridge))
+    assert calls == []
+    now['t'] += 6 * 3600
+    asyncio.run(ti._maybe_rebalance_working(plugin.bridge))
+    assert ('working_rebalance', True, None) in calls

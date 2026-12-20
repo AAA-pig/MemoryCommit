@@ -13,7 +13,7 @@ import {
 export interface MemorySearchHit {
   readonly item: MemoryItem;
   readonly score: number;
-  readonly match?: 'direct' | 'direct+clue' | 'clue' | 'graph';
+  readonly match?: 'direct' | 'direct+clue' | 'clue' | 'graph' | 'activate' | 'fallback';
   readonly clue?: string;
 }
 
@@ -137,6 +137,18 @@ export function timeDecay(
 
 const SEARCHABLE_STATUSES: ReadonlySet<string> = new Set(['active', 'candidate', 'contested']);
 
+function eligibleSearchItems(items: readonly MemoryItem[], options: SearchMemoryOptions): MemoryItem[] {
+  return items.filter((item) => {
+    if (item.migrationRunId !== undefined) return false;
+    if (!SEARCHABLE_STATUSES.has(item.status)) return false;
+    if (item.autoSink === true) return false;
+    if (!isValidityInForce(item, options.nowUtc)) return false;
+    if (item.expiresAtUtc !== undefined && item.expiresAtUtc <= options.nowUtc) return false;
+    if (options.suppressions !== undefined && options.salt !== undefined && isItemSuppressedByRules(item, options.suppressions, options.salt)) return false;
+    return true;
+  });
+}
+
 /**
  * BM25 + 30-day time decay, ranking-hint only. Working-memory tier gets a
  * small ranking boost; importanceHint is a hint (0.02 weight), never a gate.
@@ -149,15 +161,7 @@ export function searchMemoryItems(
 ): MemorySearchHit[] {
   const qTokens = tokenizeMemoryText(query);
   if (qTokens.length === 0 && !normalizeForFingerprint(query)) return [];
-  const eligible = items.filter((item) => {
-    if (item.migrationRunId !== undefined) return false;
-    if (!SEARCHABLE_STATUSES.has(item.status)) return false;
-    if (item.autoSink === true) return false;
-    if (!isValidityInForce(item, options.nowUtc)) return false;
-    if (item.expiresAtUtc !== undefined && item.expiresAtUtc <= options.nowUtc) return false;
-    if (options.suppressions !== undefined && options.salt !== undefined && isItemSuppressedByRules(item, options.suppressions, options.salt)) return false;
-    return true;
-  });
+  const eligible = eligibleSearchItems(items, options);
   if (eligible.length === 0) return [];
 
   const eligibleById = new Map(eligible.map((item) => [item.id, item]));
@@ -244,4 +248,26 @@ export function searchMemoryItems(
   return (threshold > 0 ? hits.filter((hit) => hit.score >= threshold) : hits)
     .sort((a, b) => b.score - a.score || b.item.updatedAtUtc.localeCompare(a.item.updatedAtUtc))
     .slice(0, options.limit ?? 10);
+}
+
+/** Old `_fresh_candidates` score: fresh × important × consolidated. No lexical query. */
+const ZERO_TIER_ACTIVATION_WEIGHT = 0.45;
+
+export function activationMemoryItems(
+  items: readonly MemoryItem[],
+  options: SearchMemoryOptions,
+): MemorySearchHit[] {
+  const eligible = eligibleSearchItems(items, options);
+  const scored: MemorySearchHit[] = [];
+  for (const item of eligible) {
+    const decay = timeDecay(item.createdAtUtc, options.nowUtc, item.accessCount ?? 0, options);
+    const importance = Math.max(0, Math.min(1, item.importanceHint ?? 0.5));
+    const tier = item.workingTier === 1 ? 1 : 0;
+    let score = decay * (0.4 + importance) * (1 + 0.2 * tier);
+    if (tier === 0) score *= ZERO_TIER_ACTIVATION_WEIGHT;
+    if (score > 0) scored.push({ item, score, match: 'activate' });
+  }
+  return scored
+    .sort((a, b) => b.score - a.score || b.item.updatedAtUtc.localeCompare(a.item.updatedAtUtc))
+    .slice(0, Math.max(1, options.limit ?? 10));
 }

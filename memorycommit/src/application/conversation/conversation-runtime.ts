@@ -8,12 +8,13 @@ import { ConversationArchive } from '../../core/archive/conversation-archive.js'
 import type { EgressPipelineResult } from '../../core/gate-egress/egress-pipeline.js';
 import { buildSpeakerLabels, renderPromptMemoryBlock } from '../../core/gate-egress/egress-pipeline.js';
 import { isRestrictedAudience } from '../../core/gate-egress/audience-policy.js';
-import type { InjectionBudgetOptions, InjectionBudgetStats } from '../../core/gate-egress/injection-budget.js';
+import { DEFAULT_INJECT_SLOTS, type InjectionBudgetOptions, type InjectionBudgetStats } from '../../core/gate-egress/injection-budget.js';
 import { buildSlidingWindow, type SlidingWindowResult } from './sliding-window.js';
 import { assembleConversationContext, type ContextSection } from './context-builder.js';
 
 export const DEFAULT_CONTEXT_TOKEN_BUDGET = 4096;
 export const DEFAULT_RETRIEVAL_LIMIT = 5;
+export type RetrievalRoute = 'search' | 'activate' | 'fallback' | 'fallback_blocked' | 'none';
 
 export interface ConversationRequestInput {
   readonly sessionId: string;
@@ -38,6 +39,7 @@ export interface ConversationRequestResult {
   readonly contextSections: readonly ContextSection[];
   readonly retrieval: {
     readonly queryUsed: boolean;
+    readonly route: RetrievalRoute;
     readonly hitCount: number;
     readonly withheldItemIds: readonly string[];
     readonly selectedIds: readonly string[];
@@ -128,16 +130,40 @@ export class ConversationRuntime {
     }
     const window = buildSlidingWindow(input.history ?? [], { tokenBudget });
     const query = input.text.trim();
-    const hits = query.length > 0 ? this.core.searchForInjection(query, clampLimit(input.retrievalLimit)) : [];
+    const maxHits = clampLimit(input.retrievalLimit);
+    const injectionSlots = Number.isFinite(input.injection?.slots)
+      ? Math.max(1, Math.trunc(input.injection?.slots as number))
+      : DEFAULT_INJECT_SLOTS;
+    let hits = query.length > 0 ? this.core.searchForInjection(query, maxHits) : [];
+    let route: RetrievalRoute = hits.length > 0 ? 'search' : 'none';
+    if (route === 'none') {
+      const candidatePool = Math.max(20, maxHits * 4);
+      const activated = this.core.searchForActivation(candidatePool);
+      if (query.length > 0) {
+        hits = activated.map((hit) => ({ ...hit, match: 'fallback' as const }));
+        route = hits.length > 0 ? 'fallback' : 'fallback_blocked';
+      } else if (activated.length > 0) {
+        hits = activated;
+        route = 'activate';
+      }
+    }
     const candidates = hits.map((hit) => hit.item);
     const egressed = await this.core.runEgress({ items: candidates, context: input.egressContext });
     const speakerLabels = buildSpeakerLabels(egressed.allowedItems, this.core.readState().sources);
-    const budgeted = await this.core.applyInjectionBudget(egressed, input.injection ?? {}, true, speakerLabels);
+    const injection = route === 'fallback'
+      ? { ...(input.injection ?? {}), slots: Math.max(1, Math.floor(injectionSlots / 2)) }
+      : (input.injection ?? {});
+    const budgeted = await this.core.applyInjectionBudget(egressed, injection, true, speakerLabels);
     const egress = budgeted.result;
+    if (route === 'fallback' && budgeted.stats.selected === 0) route = 'fallback_blocked';
+    else if (route === 'activate' && budgeted.stats.selected === 0) route = 'none';
     const promptBlock = renderPromptMemoryBlock(egress, 80, speakerLabels);
     const withheld = egress.withheldItemIds ?? [];
     const guardActive = isRestrictedAudience(input.egressContext) && withheld.length > 0;
     const now = this.core.nowUtc();
+    if (budgeted.selectedIds.length > 0 && (route === 'search' || route === 'activate' || route === 'fallback')) {
+      await this.core.recordAccess(budgeted.selectedIds, route, now);
+    }
     await this.core.store.transact((draft) => {
       const previous = draft.conversationSessions[input.sessionId];
       const next: ConversationSessionState = {
@@ -171,6 +197,7 @@ export class ConversationRuntime {
       contextSections,
       retrieval: {
         queryUsed: query.length > 0,
+        route,
         hitCount: hits.length,
         withheldItemIds: withheld,
         selectedIds: budgeted.selectedIds,

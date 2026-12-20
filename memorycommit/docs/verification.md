@@ -374,3 +374,8 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 
 - Fixed exact-prefix speaker label idempotence (user cannot spoof an assistant label), sanitized speaker names/ids before prompt interpolation, made empty-participant owner_dm contexts fail-closed, and clamped LLM memory_search limit to 1..20 (real state query `的` returned 797 hits at 1e6 before clamp).
 - Added regression tests; full gate ALL PASSED: TS 305 passed, Python 90 passed; TS 92.31% line / 80.00% branch / 89.82% function, Python 93.99% / 90.20% / 92.98%.
+
+## 2026-12-20 — v1.7 gap restoration Round 1 (A1–A4)
+
+- Restored no-query activation, zero-hit fallback cap slots//2, route-aware touch (search increments access; activate/fallback observation-only), and automatic 6h working-memory rebalance in housekeeping.
+- Full gate ALL PASSED: TS 308 passed, Python 91 passed; TS 92.36% line / 80.02% branch / 89.89% function, Python 93.85% / 90.28% / 92.91%.

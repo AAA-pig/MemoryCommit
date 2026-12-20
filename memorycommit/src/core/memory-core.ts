@@ -72,8 +72,9 @@ import {
 } from './gate-write/commit-pipeline.js';
 import { countDistinctUtcDays } from './gate-write/admission-engine.js';
 import { detectHighImpactDomains } from './gate-write/high-impact.js';
-import { searchMemoryItems, type MemorySearchHit } from './search.js';
+import { activationMemoryItems, searchMemoryItems, type MemorySearchHit } from './search.js';
 import {
+  isHitAccessKind,
   planWorkingSet,
   type AccessLogEntry,
   type WorkingSetPlan,
@@ -1026,6 +1027,22 @@ export class MemoryCore {
     return this.search(query, Math.max(20, n * 4))
       .filter((hit) => hit.item.status !== 'contested')
       .slice(0, n);
+  }
+
+  /** No-query activation / zero-hit fallback candidates using the same safety eligibility as search. */
+  searchForActivation(limit = 5): MemorySearchHit[] {
+    const state = this.store.read();
+    const tuning = this.retrievalConfig.retrieval;
+    const n = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 5;
+    return activationMemoryItems(Object.values(state.items), {
+      nowUtc: this.nowFn(),
+      limit: n,
+      suppressions: state.suppressions,
+      salt: state.salt,
+      halfLifeDays: tuning.half_life_days,
+      halfLifeAccessBoost: tuning.half_life_access_boost,
+      maxHalfLifeFactor: tuning.max_half_life_factor,
+    }).filter((hit) => hit.item.status !== 'contested');
   }
 
   /** Read the retained revision lineage (oldest→newest) for an item, including superseded views. */
@@ -2347,12 +2364,14 @@ export class MemoryCore {
         if (item === undefined) continue;
         if (!['active', 'candidate', 'contested'].includes(item.status)) continue;
         touched.push(id);
-        draft.items[id] = {
-          ...item,
-          accessCount: (item.accessCount ?? 0) + 1,
-          lastAccessSeq: draft.eventSeq,
-          lastAccessedAtUtc: now,
-        };
+        if (isHitAccessKind(kind)) {
+          draft.items[id] = {
+            ...item,
+            accessCount: (item.accessCount ?? 0) + 1,
+            lastAccessSeq: draft.eventSeq,
+            lastAccessedAtUtc: now,
+          };
+        }
         draft.accessLog.push({ itemId: id, atUtc: now, kind });
       }
       return touched;

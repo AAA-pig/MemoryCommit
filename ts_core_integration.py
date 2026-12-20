@@ -191,6 +191,29 @@ async def _housekeeping(bridge) -> None:
             except Exception as e:
                 _LOG.warning("[记忆账本 TS] dreaming_tick 失败: %r", e)
     await _maybe_schedule_retrieval_eval(bridge)
+    await _maybe_rebalance_working(bridge)
+
+
+_WORKING_REBALANCE_COOLDOWN_S = 6 * 3600.0
+_last_working_rebalance: dict = {}
+
+
+async def _maybe_rebalance_working(bridge) -> None:
+    """旧版每日维护的 TS 接回：有冷却，没超员时 Core 自己什么也不做。"""
+    fn = getattr(bridge, "working_rebalance", None)
+    if fn is None:
+        return
+    key = str(getattr(bridge, "state_path", "") or id(bridge))
+    now = time.monotonic()
+    last = _last_working_rebalance.get(key)
+    if last is not None and now - float(last) < _WORKING_REBALANCE_COOLDOWN_S:
+        return
+    try:
+        await asyncio.to_thread(fn, True)
+    except Exception as e:
+        _LOG.warning("[记忆账本 TS] 自动工作记忆换班失败: %r", e)
+        return
+    _last_working_rebalance[key] = now
 
 
 _RETRIEVAL_EVAL_TASKS: set = set()

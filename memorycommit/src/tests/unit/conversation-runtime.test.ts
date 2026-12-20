@@ -316,3 +316,61 @@ test('conversation runtime: prompt memory block carries evidence speaker id and 
   assert.ok(result.retrieval.selectedIds.includes(seeded.receipt.itemId as string));
   assert.match(result.promptBlock, /\[说话人: 小明 \(id=42\)\] user likes apples/);
 });
+
+test('conversation runtime: empty query activates fresh memories without counting them as accessed', async () => {
+  const core = makeCore();
+  const seeded = await seedTwoDayFact(core);
+  const itemId = seeded.receipt.itemId as string;
+  const before = core.readState().items[itemId]?.accessCount ?? 0;
+  const runtime = new ConversationRuntime(core);
+  const result = await runtime.prepareRequest({
+    sessionId: 's-activate', text: '', egressContext: ownerCtx('s-activate'), contextTokenBudget: 128,
+  });
+  assert.equal(result.retrieval.queryUsed, false);
+  assert.equal(result.retrieval.route, 'activate');
+  assert.ok(result.retrieval.selectedIds.includes(itemId));
+  assert.match(result.promptBlock, /user likes apples/);
+  const after = core.readState();
+  assert.equal(after.items[itemId]?.accessCount ?? 0, before);
+  assert.equal(after.accessLog.at(-1)?.itemId, itemId);
+  assert.equal(after.accessLog.at(-1)?.kind, 'activate');
+  assert.equal(core.searchForActivation(1)[0]?.match, 'activate');
+});
+
+test('conversation runtime: zero-hit query falls back conservatively to slots//2 and logs it without a hit', async () => {
+  const core = makeCore();
+  for (let i = 0; i < 3; i += 1) {
+    await seedTwoDayFact(core, {
+      content: 'fallback memory ' + i, topicSlot: 'fallback.' + i,
+      firstText: 'Clue source A ' + i, secondText: 'Clue source B ' + i,
+    });
+  }
+  assert.equal(core.searchForInjection('no-such-memory-token', 5).length, 0);
+  const runtime = new ConversationRuntime(core);
+  const result = await runtime.prepareRequest({
+    sessionId: 's-fallback', text: 'no-such-memory-token', egressContext: ownerCtx('s-fallback'),
+    injection: { slots: 4, cooldownMinutes: 0 }, contextTokenBudget: 128,
+  });
+  assert.equal(result.retrieval.route, 'fallback');
+  assert.equal(result.retrieval.selectedIds.length, 2);
+  for (const id of result.retrieval.selectedIds) {
+    assert.equal(core.readState().items[id]?.accessCount ?? 0, 0);
+    assert.equal(core.readState().accessLog.at(-1)?.kind, 'fallback');
+  }
+});
+
+test('conversation runtime: a direct injected hit records search access and raises accessCount', async () => {
+  const core = makeCore();
+  const seeded = await seedTwoDayFact(core);
+  const itemId = seeded.receipt.itemId as string;
+  const before = core.readState().items[itemId]?.accessCount ?? 0;
+  const runtime = new ConversationRuntime(core);
+  const result = await runtime.prepareRequest({
+    sessionId: 's-touch', text: 'apples', egressContext: ownerCtx('s-touch'), contextTokenBudget: 128,
+  });
+  assert.equal(result.retrieval.route, 'search');
+  assert.ok(result.retrieval.selectedIds.includes(itemId));
+  assert.equal(core.readState().items[itemId]?.accessCount ?? 0, before + 1);
+  assert.equal(core.readState().accessLog.at(-1)?.itemId, itemId);
+  assert.equal(core.readState().accessLog.at(-1)?.kind, 'search');
+});
