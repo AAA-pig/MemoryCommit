@@ -22,12 +22,12 @@ memorycommit/dist/bridge/cli.js → BridgeDispatcher → ConversationRuntime →
 cd memorycommit
 npm install
 npm run build
-npm test                       # 308 passed
+npm test                       # 311 passed
 cd ..
 .\.venv\Scripts\python.exe -m pytest -q       # 84 passed
 ```
 
-覆盖门禁：全项目源码行 ≥90%（当前 Python 源 93.85%、TS 源 92.36%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
+覆盖门禁：全项目源码行 ≥90%（当前 Python 源 93.59%、TS 源 92.14%），另保留 `main.py` 行+分支 100%（46 stmts, 0 branch）；`python tools/coverage_check.py` 或 `cd memorycommit; npm run test:coverage`。
 TS 侧工程方案、R01–R22 红队、CI registry guard、迁移审计都在 `memorycommit/src/tests`。
 目标架构与冲突清单：`memorycommit/docs/architecture-v2.md`。
 阶段汇总（A–F3 + 增量 1–3）：`memorycommit/docs/v1-core-release-summary.md`。
@@ -79,7 +79,7 @@ python tools/check.py                # 全量：repo lint → TS lint/typecheck 
 /记忆 远程提取 [开|关]         raw archive extraction 的 remote opt-in（默认关）
 /记忆 计划 [加 <dueISO> <expiresISO> <内容>|取消 <id>|开|关]  owner 显式 time-bound 计划（仅 owner 私聊，Core 规则）
 /记忆 监督                     owner 只读监督快照（JSON，无原文）
-/记忆 原话 [关键词]
+/记忆 原话 [关键词]             当前原文 + 旧 message 原话（200→2000 扩窗，旧链校验）
 /记忆 人格 ...                 list / 加|key|content[|priority] / 改|id|content / 删|id / 排|id1,id2
 /记忆 链 [N]                   最近提交回执 / 拒绝日志
 /记忆 访问 [N]                 按 accessCount 的访问排行
@@ -118,6 +118,7 @@ LLM 工具（7 个）：`memory_search`（同时只读旧 ledger / memory_core�
 | `JJ_MEMORY_RETRIEVAL_EVAL_SAMPLE` | `30` | 每次诊断抽多少条 selfEcho（不是质量 Recall） |
 | `JJ_MEMORY_RECORD_GROUP` | `0` | 默认不记录 group 非 owner 消息/回复；=1 显式 opt-in |
 | `JJ_MEMORY_CONTEXT_TOKEN_BUDGET` | `4096` | 会话窗口 token 预算 |
+| `JJ_MEMORY_INJECT_LOG` | 空（默认 `<state>\..\logs\inject-log.jsonl`） | 注入观测 JSONL 路径；5000 行轮转 `.1.jsonl`，只记计数不记正文 |
 | `JJ_MEMORY_TS_LOCAL_TIMEOUT_MS` | `6000` | 单次本地模型 HTTP 超时；3×6s<20s Python bridge timeout |
 | `JJ_MEMORY_DREAM_INTERVAL_MINUTES` | `360`（有本地模型才生效） | 自动 Dreaming 间隔；0 关闭；由 5 分钟 housekeeping 节流触发（无请求不跑） |
 | `JJ_MEMORY_DREAM_CYCLE` | `small` | 自动 Dreaming 周期 small/large |

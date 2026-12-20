@@ -379,3 +379,9 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 
 - Restored no-query activation, zero-hit fallback cap slots//2, route-aware touch (search increments access; activate/fallback observation-only), and automatic 6h working-memory rebalance in housekeeping.
 - Full gate ALL PASSED: TS 308 passed, Python 91 passed; TS 92.36% line / 80.02% branch / 89.89% function, Python 93.85% / 90.28% / 92.91%.
+
+## 2026-12-20 — v1.7 gap restoration Round 2 (A5–A7)
+
+- Restored legacy message chain verification + 200→2000 expanded 原话 search + old message access; added inject-log (counts only) and daily 记忆账本.md export + access_log prune in housekeeping.
+- Old 4,679-chain verify ok; bridge e2e total 4793/scanned 314/expanded/truncated/verification ok count4679.
+- Full gate ALL PASSED: TS 311 passed, Python 94 passed; TS 92.14% line / 79.67% branch / 89.59% function, Python 93.59% / 90.11% / 92.68%.

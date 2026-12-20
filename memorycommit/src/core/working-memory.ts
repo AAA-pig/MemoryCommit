@@ -22,6 +22,35 @@ export function isHitAccessKind(kind: AccessLogKind): boolean {
   return ACCESS_KINDS.has(kind);
 }
 
+/** Daily access-log prune: recent 180 days plus at least latest 200 per memory. */
+export function pruneAccessLogEntries(
+  entries: readonly AccessLogEntry[],
+  nowUtc: string,
+  keepDays = 180,
+  keepPerMemory = 200,
+): AccessLogEntry[] {
+  const nowMs = Date.parse(nowUtc);
+  if (Number.isNaN(nowMs)) return [...entries];
+  const cutoff = nowMs - Math.max(1, keepDays) * 86_400_000;
+  const byItem = new Map<string, number[]>();
+  entries.forEach((entry, index) => {
+    const list = byItem.get(entry.itemId) ?? [];
+    list.push(index); byItem.set(entry.itemId, list);
+  });
+  const keep = new Set<number>();
+  for (const indices of byItem.values()) {
+    for (const index of indices) {
+      const at = Date.parse(entries[index]!.atUtc);
+      if (!Number.isNaN(at) && at >= cutoff) keep.add(index);
+    }
+    indices.sort((a, b) => {
+      const left = Date.parse(entries[a]!.atUtc); const right = Date.parse(entries[b]!.atUtc);
+      return (Number.isNaN(right) ? -Infinity : right) - (Number.isNaN(left) ? -Infinity : left);
+    }).slice(0, Math.max(1, keepPerMemory)).forEach((index) => keep.add(index));
+  }
+  return entries.filter((_, index) => keep.has(index));
+}
+
 export function recentHitsFor(
   accessLog: readonly AccessLogEntry[],
   itemId: string,

@@ -135,6 +135,63 @@ USAGE = (
 
 _HOUSEKEEPING_INTERVAL_S = 300.0
 _last_housekeeping: dict = {}
+INJECT_LOG_ROTATE_LINES = 5000
+_inject_log_lines: dict = {}
+
+
+def _inject_log_path(bridge) -> Path | None:
+    raw = os.environ.get("JJ_MEMORY_INJECT_LOG", "").strip()
+    if raw:
+        return Path(raw)
+    state = str(getattr(bridge, "state_path", "") or "")
+    return (Path(state).parent / "logs" / "inject-log.jsonl") if state else None
+
+
+def _log_injection(bridge, text: str, result: dict) -> None:
+    """系统级注入观测：只记计数/route/预算，不写正文；5000 行轮转，失败不挡聊天。"""
+    try:
+        path = _inject_log_path(bridge)
+        if path is None:
+            return
+        ret = result.get("retrieval") or {}
+        selected = ret.get("selectedIds") or []
+        withheld = ret.get("withheldItemIds") or []
+        stats = result.get("injectionBudget") or {}
+        hit_count = int(ret.get("hitCount") or 0)
+        rendered = len(selected)
+        line = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
+            "outcome": "injected" if rendered > 0 else ("empty_prompt" if not str(text or "").strip() else "no_hit"),
+            "query_len": len(str(text or "")),
+            "budget": int(INJECT_MAX_CHARS),
+            "inject_slots": int(INJECT_SLOTS),
+            "route": str(ret.get("route") or "none"),
+            "query_used": bool(ret.get("queryUsed")),
+            "hit_count": hit_count,
+            "rendered": rendered,
+            "withheld": len(withheld),
+            "dropped": max(0, hit_count - rendered - len(withheld)),
+            "chars": len(str(result.get("promptBlock") or "")),
+            "guard_active": bool(result.get("guardActive")),
+            **{k: stats[k] for k in ("eligible", "selected", "skippedCooldown", "skippedSlots", "skippedBudget", "chars") if k in stats},
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        key = str(path)
+        count = _inject_log_lines.get(key)
+        if count is None:
+            count = sum(1 for _ in path.open(encoding="utf-8")) if path.exists() else 0
+        count += 1
+        if count > INJECT_LOG_ROTATE_LINES:
+            backup = path.with_suffix(".1.jsonl")
+            if backup.exists():
+                backup.unlink()
+            os.replace(str(path), str(backup))
+            count = 1
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+        _inject_log_lines[key] = count
+    except Exception as e:
+        _LOG.warning("[记忆账本 TS] 注入观测日志写失败: %r", e)
 
 _DEGRADED_WARNING_INTERVAL_S = 600.0
 _last_degraded_warning: dict = {}
@@ -192,6 +249,7 @@ async def _housekeeping(bridge) -> None:
                 _LOG.warning("[记忆账本 TS] dreaming_tick 失败: %r", e)
     await _maybe_schedule_retrieval_eval(bridge)
     await _maybe_rebalance_working(bridge)
+    await _maybe_daily_maintenance(bridge)
 
 
 _WORKING_REBALANCE_COOLDOWN_S = 6 * 3600.0
@@ -382,6 +440,7 @@ async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> d
     if source is not None:
         payload["source"] = source
     result = await asyncio.to_thread(bridge.conversation_request, payload)
+    _log_injection(bridge, text, result)
     block = result.get("promptBlock") or ""
     if block:
         base = getattr(req, "system_prompt", "") or ""
@@ -896,17 +955,28 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
         ids = ", ".join(str(r.get("requestId")) for r in requests[:10])
         return "已创建 %d 个清除请求：%s。目标已压制但未删除；请 owner 用 /记忆 确认清除 <request_id> 逐条确认。" % (len(requests), ids)
     if sub == "原话":
-        srcs = await asyncio.to_thread(bridge.list_archive, rest, 8)
+        res = await asyncio.to_thread(bridge.message_history_search, rest, 8)
+        srcs = res.get("records") or []
         if not srcs:
             return "（没有原文）"
-        return "\n".join(
-            "[%s] %s：%s" % (
-                str(s.get("recordedAtUtc", ""))[11:16],
-                s.get("speaker"),
+        lines = []
+        for s in srcs:
+            when = str(s.get("at") or s.get("recordedAtUtc") or "")
+            where = "旧原文" if s.get("legacy") else "当前原文"
+            lines.append("[%s] %s %s：%s" % (
+                when[11:16], where, s.get("speaker"),
                 str(s.get("rawText", "")).replace("\n", " ")[:160],
-            )
-            for s in srcs
-        )
+            ))
+        if res.get("expanded"):
+            lines.append("覆盖提示：最近200条未命中，已扩窗到 %s 条" % res.get("scanned"))
+        elif res.get("truncated"):
+            lines.append("覆盖提示：只检查了 %s / 共 %s 条" % (res.get("scanned"), res.get("total")))
+        chain = res.get("verification") or {}
+        if chain:
+            lines.append("旧原文链校验：ok=%s count=%s%s" % (
+                chain.get("ok"), chain.get("count"),
+                (" reason=" + str(chain.get("reason"))) if chain.get("reason") else ""))
+        return "\n".join(lines)
     if sub == "人格":
         return await _persona_command(bridge, rest)
     if sub == "自检":
@@ -916,7 +986,7 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
                 + "\n自检 ok=%s · orphanSources=%s · invalidSpans=%s · orphanAccess=%s · auditUnaccounted=%s · eventSeqOk=%s\n%s"
                 % (chk.get("ok"), chk.get("orphanSourceRefs"), chk.get("invalidEvidenceSpans"),
                    chk.get("orphanAccessLogEntries"), chk.get("auditUnaccounted"),
-                   chk.get("eventSeqAtLeastMaxCreatedSeq"), json.dumps(chk.get("counts") or {}, ensure_ascii=False)))
+                   chk.get("eventSeqAtLeastMaxCreatedSeq"), json.dumps(chk.get("counts") or {}, ensure_ascii=False))) + (await _message_chain_text(bridge))
     if sub == "导出":
         name = rest.strip() or ("memory_export_%s.md" % time.strftime("%Y%m%d_%H%M%S"))
         if Path(name).name != name or not name:
@@ -1281,3 +1351,38 @@ def close_bridge(plugin) -> None:
 def _utf16_len(text: str) -> int:
     """JS String.length / slice offsets count UTF-16 code units, not Python code points."""
     return len((text or "").encode("utf-16-le")) // 2
+
+
+async def _message_chain_text(bridge) -> str:
+    try:
+        chain = await asyncio.to_thread(bridge.verify_message_chain)
+    except Exception as e:
+        return "\n旧原文链校验失败：%s" % e
+    return "\n旧原文链校验：ok=%s count=%s%s" % (
+        chain.get("ok"), chain.get("count"),
+        (" reason=" + str(chain.get("reason"))) if chain.get("reason") else "")
+
+
+_daily_export_date: dict = {}
+
+
+async def _maybe_daily_maintenance(bridge) -> None:
+    """每天首次维护：原子刷新记忆账本.md，再按 180 天至少200条修剪 access_log。"""
+    if not str(getattr(bridge, "state_path", "") or ""):
+        return
+    key = str(getattr(bridge, "state_path", "") or id(bridge))
+    today = time.strftime("%Y-%m-%d")
+    if _daily_export_date.get(key) == today:
+        return
+    try:
+        items = await asyncio.to_thread(bridge.list_items)
+        text = _export_markdown(items)
+        EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        target = EXPORT_DIR / "记忆账本.md"
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(str(tmp), str(target))
+        await asyncio.to_thread(bridge.prune_access_log, 180, 200)
+        _daily_export_date[key] = today
+    except Exception as e:
+        _LOG.warning("[记忆账本 TS] 每日导出/access_log 修剪失败: %r", e)

@@ -12,6 +12,7 @@ import { buildSpeakerLabels, renderPromptMemoryBlock, type EgressPipelineResult 
 import { listPersona } from '../core/persona/persona-manager.js';
 import { LegacyHistoryReader } from '../core/legacy-history/legacy-history-reader.js';
 import { LegacyMemoryCoreHistoryReader } from '../core/legacy-history/memory-core-history-reader.js';
+import { LegacyMessageHistoryReader } from '../core/legacy-history/legacy-message-history-reader.js';
 import { isSupervisorEventKind } from '../core/supervisor/supervisor-ledger.js';
 import { EVOLUTION_REQUEST_STATUSES, type EvolutionActor } from '../core/types/evolution-request.js';
 import { LocalDeploymentInterface } from '../core/deployment/local-deployment-interface.js';
@@ -473,6 +474,45 @@ export class BridgeDispatcher {
           .slice(0, limit);
         return { records, total: this.conversation.archive.count() };
       }
+
+      case 'message_history_search': {
+        const query = typeof args.query === 'string' ? args.query : '';
+        const rawLimit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.floor(args.limit) : 8;
+        const limit = Math.max(1, Math.min(20, rawLimit));
+        const allCurrent = this.conversation.archive.list();
+        const q = query.trim().toLowerCase();
+        const currentHits = (q === '' ? [...allCurrent] : allCurrent.filter((record) => record.rawText.toLowerCase().includes(q)))
+          .sort((a, b) => b.recordedAtUtc.localeCompare(a.recordedAtUtc));
+        const legacy = new LegacyMessageHistoryReader().search(query, limit);
+        const merged = [...currentHits, ...legacy.records]
+          .sort((a, b) => String(b.recordedAtUtc ?? '').localeCompare(String(a.recordedAtUtc ?? '')))
+          .slice(0, limit);
+        return {
+          records: merged,
+          total: allCurrent.length + legacy.total,
+          scanned: allCurrent.length + legacy.scanned,
+          expanded: legacy.expanded,
+          truncated: legacy.truncated,
+          legacy: {
+            available: legacy.available,
+            total: legacy.total,
+            scanned: legacy.scanned,
+            expanded: legacy.expanded,
+            truncated: legacy.truncated,
+            ...(legacy.error !== undefined ? { error: legacy.error } : {}),
+          },
+          verification: legacy.verification,
+        };
+      }
+
+      case 'verify_message_chain':
+        return new LegacyMessageHistoryReader().verifyChain();
+
+      case 'prune_access_log':
+        return this.core.pruneAccessLog(
+          typeof args.keepDays === 'number' ? args.keepDays : 180,
+          typeof args.keepPerMemory === 'number' ? args.keepPerMemory : 200,
+        );
 
       case 'archive_read_after': {
         const cursor = typeof args.cursor === 'string' ? args.cursor : undefined;

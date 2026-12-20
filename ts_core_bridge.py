@@ -395,6 +395,15 @@ class TsCoreBridge:
     def list_archive(self, query: str = "", limit: int = 8) -> list:
         return self.request("list_archive", {"query": query, "limit": int(limit)}).get("records") or []
 
+    def message_history_search(self, query: str = "", limit: int = 8) -> dict:
+        return self.request("message_history_search", {"query": query, "limit": int(limit)})
+
+    def verify_message_chain(self) -> dict:
+        return self.request("verify_message_chain")
+
+    def prune_access_log(self, keep_days: int = 180, keep_per_memory: int = 200) -> dict:
+        return self.request("prune_access_log", {"keepDays": int(keep_days), "keepPerMemory": int(keep_per_memory)})
+
     def search(self, query: str, limit: int = 10) -> list:
         return self.request("search", {"query": query, "limit": int(limit)}).get("hits") or []
 

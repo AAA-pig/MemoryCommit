@@ -76,6 +76,7 @@ import { activationMemoryItems, searchMemoryItems, type MemorySearchHit } from '
 import {
   isHitAccessKind,
   planWorkingSet,
+  pruneAccessLogEntries,
   type AccessLogEntry,
   type WorkingSetPlan,
 } from './working-memory.js';
@@ -2375,6 +2376,14 @@ export class MemoryCore {
         draft.accessLog.push({ itemId: id, atUtc: now, kind });
       }
       return touched;
+    });
+  }
+
+  async pruneAccessLog(keepDays = 180, keepPerMemory = 200): Promise<{ before: number; after: number; removed: number }> {
+    return this.store.transact((draft) => {
+      const before = draft.accessLog.length;
+      draft.accessLog = pruneAccessLogEntries(draft.accessLog, this.nowFn(), keepDays, keepPerMemory);
+      return { before, after: draft.accessLog.length, removed: before - draft.accessLog.length };
     });
   }
 

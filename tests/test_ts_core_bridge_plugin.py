@@ -199,6 +199,21 @@ class FakeBridge:
         self.calls.append(("archive", query, limit))
         return [{"recordedAtUtc": "2026-12-01T10:00:00.000Z", "speaker": "user", "rawText": "I like apples."}]
 
+    def message_history_search(self, query="", limit=8):
+        self.calls.append(("message_history_search", query, limit))
+        return {"records": [{"recordedAtUtc": "2026-12-01T10:00:00.000Z", "speaker": "user", "rawText": "I like apples."}],
+                "total": 1, "scanned": 1, "expanded": False, "truncated": False,
+                "legacy": {"available": False, "total": 0, "scanned": 0, "expanded": False, "truncated": False},
+                "verification": {"ok": True, "count": 0, "reason": ""}}
+
+    def verify_message_chain(self):
+        self.calls.append(("verify_message_chain",))
+        return {"ok": True, "checked": 0, "count": 0, "head": "", "expectedHead": "", "expectedCount": 0, "actualCount": 0, "reason": ""}
+
+    def prune_access_log(self, keep_days=180, keep_per_memory=200):
+        self.calls.append(("prune_access_log", keep_days, keep_per_memory))
+        return {"before": 3, "after": 2, "removed": 1}
+
     def list_personas(self):
         self.calls.append(("personas",))
         return [{"partition": "self", "id": "p1", "key": "tone", "content": "calm", "priority": 2}]
@@ -588,7 +603,7 @@ def test_memory_command_uncovered_usage_and_error_paths(plugin, monkeypatch):
     for cmd in ("/记忆 看", "/记忆 确认", "/记忆 拒绝", "/记忆 压制", "/记忆 删除"):
         assert "用法" in _cmd(plugin, cmd)
     assert "没拒绝成" in _cmd(plugin, "/记忆 拒绝 bad")
-    monkeypatch.setattr(b, "list_archive", lambda query="", limit=8: [])
+    monkeypatch.setattr(b, "message_history_search", lambda query="", limit=8: {"records": []})
     assert "（没有原文）" in _cmd(plugin, "/记忆 原话")
     monkeypatch.setattr(b, "flush_plan", lambda: [])
     assert "0" in _cmd(plugin, "/记忆 冲刷")
@@ -1095,3 +1110,54 @@ def test_housekeeping_triggers_auto_working_rebalance_with_six_hour_cooldown(plu
     now['t'] += 6 * 3600
     asyncio.run(ti._maybe_rebalance_working(plugin.bridge))
     assert ('working_rebalance', True, None) in calls
+
+
+def test_original_words_reports_expanded_window_and_legacy_chain(plugin, monkeypatch):
+    monkeypatch.setattr(plugin.bridge, 'message_history_search', lambda query="", limit=8: {
+        'records': [{'legacy': True, 'at': '2026-12-01T10:00:00', 'speaker': 'user', 'rawText': 'old original words'}],
+        'total': 4793, 'scanned': 314, 'expanded': True, 'truncated': True,
+        'verification': {'ok': True, 'count': 4679, 'reason': ''},
+    })
+    out = _cmd(plugin, '/记忆 原话 旧词')
+    assert '旧原文' in out and 'old original words' in out
+    assert '最近200条未命中，已扩窗到 314 条' in out
+    assert '旧原文链校验：ok=True count=4679' in out
+
+
+def test_inject_log_records_counts_without_content_and_rotates(plugin, tmp_path, monkeypatch):
+    log = tmp_path / 'inject-log.jsonl'
+    monkeypatch.setenv('JJ_MEMORY_INJECT_LOG', str(log))
+    ti._inject_log_lines.clear()
+    result = {
+        'retrieval': {'queryUsed': True, 'route': 'search', 'hitCount': 5,
+                      'withheldItemIds': ['i-withheld'], 'selectedIds': ['i1', 'i2']},
+        'injectionBudget': {'slots': 4, 'maxChars': 420, 'cooldownMinutes': 25, 'eligible': 4,
+                            'selected': 2, 'skippedCooldown': 1, 'skippedSlots': 0, 'skippedBudget': 1, 'chars': 99},
+        'promptBlock': '[memory: secret body must not enter the log]', 'guardActive': False,
+    }
+    result['injectionBudget']['chars'] = len(result['promptBlock'])
+    ti._log_injection(plugin.bridge, 'raw user text', result)
+    row = json.loads(log.read_text(encoding='utf-8').splitlines()[0])
+    assert row['outcome'] == 'injected' and row['route'] == 'search'
+    assert row['hit_count'] == 5 and row['rendered'] == 2 and row['withheld'] == 1 and row['dropped'] == 2
+    assert row['skippedCooldown'] == 1 and row['chars'] == len(result['promptBlock'])
+    assert 'secret body' not in log.read_text(encoding='utf-8')
+    assert 'raw user text' not in log.read_text(encoding='utf-8')
+    ti._inject_log_lines[str(log)] = ti.INJECT_LOG_ROTATE_LINES
+    ti._log_injection(plugin.bridge, 'x', result)
+    assert log.with_suffix('.1.jsonl').exists()
+    assert len(log.read_text(encoding='utf-8').splitlines()) == 1
+
+
+def test_daily_maintenance_exports_atomically_and_prunes_once_per_day(plugin, tmp_path, monkeypatch):
+    exports = tmp_path / 'exports'
+    monkeypatch.setattr(ti, 'EXPORT_DIR', exports)
+    monkeypatch.setattr(plugin.bridge, 'state_path', str(tmp_path / 'state.json'), raising=False)
+    ti._daily_export_date.clear()
+    asyncio.run(ti._maybe_daily_maintenance(plugin.bridge))
+    target = exports / '记忆账本.md'
+    assert target.exists() and '# MemoryCommit export' in target.read_text(encoding='utf-8')
+    assert ('prune_access_log', 180, 200) in plugin.bridge.calls
+    plugin.bridge.calls.clear()
+    asyncio.run(ti._maybe_daily_maintenance(plugin.bridge))
+    assert plugin.bridge.calls == []

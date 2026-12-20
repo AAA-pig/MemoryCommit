@@ -10,6 +10,7 @@ import {
   flushPressure,
   planFlush,
   planWorkingSet,
+  pruneAccessLogEntries,
   recentHitsFor,
   timeDecay,
   tokenizeMemoryText,
@@ -18,7 +19,7 @@ import {
   parseBackup,
   BackupFormatError,
 } from '../../index.js';
-import type { MemoryItem, MemorySource } from '../../index.js';
+import type { AccessLogEntry, MemoryItem, MemorySource } from '../../index.js';
 import { addSource, makeCore, seedTwoDayFact, spanOf } from '../helpers.js';
 
 function item(over: Partial<MemoryItem> = {}): MemoryItem {
@@ -283,4 +284,21 @@ test('clue graph: query→clue can pull a clue-only hit, and link expansion reac
   assert.equal(clueOnly[0]?.item.id, 'a');
   assert.equal(clueOnly[0]?.match, 'clue');
   assert.equal(clueOnly.some((h) => h.item.id === 'b'), false);
+});
+
+
+test('access-log prune: keeps recent 180 days and at least newest 200 per memory', () => {
+  const now = '2026-12-01T00:00:00.000Z';
+  const oldAt = '2025-01-01T00:00:00.000Z';
+  const recentAt = '2026-11-01T00:00:00.000Z';
+  const entries: AccessLogEntry[] = [
+    ...Array.from({ length: 205 }, () => ({ itemId: 'old-many', atUtc: oldAt, kind: 'search' as const })),
+    ...Array.from({ length: 250 }, () => ({ itemId: 'recent-many', atUtc: recentAt, kind: 'search' as const })),
+    { itemId: 'mixed', atUtc: oldAt, kind: 'search' as const },
+    { itemId: 'mixed', atUtc: recentAt, kind: 'search' as const },
+  ];
+  const kept = pruneAccessLogEntries(entries, now, 180, 200);
+  assert.equal(kept.filter((x) => x.itemId === 'old-many').length, 200);
+  assert.equal(kept.filter((x) => x.itemId === 'recent-many').length, 250);
+  assert.equal(kept.filter((x) => x.itemId === 'mixed').length, 2);
 });
