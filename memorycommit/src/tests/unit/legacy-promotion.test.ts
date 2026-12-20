@@ -124,3 +124,21 @@ test('corePinned does not block forgetItem; the pinned item still produces a tom
   assert.ok(state.tombstones.some((t) => t.tombstoneId === result.tombstoneId));
   assert.equal(core.selfCheck().ok, true);
 });
+
+test('legacy promotion: owner promotion removes migrationRunId and makes the item searchable again', async () => {
+  const core = makeCore();
+  await core.recordSource({ id: 'legacy-src-grad', sessionId: 's', speaker: 'user', rawText: 'legacy source', provenance: 'legacy_import' });
+  await core.store.transact((draft) => {
+    draft.items['legacy-graduate'] = { ...item('legacy-graduate', 'candidate', ['legacy-src-grad']), migrationRunId: 'legacy-run-graduate' };
+  });
+  assert.equal(core.search('legacy candidate legacy-graduate', 5).length, 0);
+  const result = await core.promoteCandidatesToActive(['legacy-graduate'], 'owner-graduate');
+  assert.deepEqual(result.promotedIds, ['legacy-graduate']);
+  const after = core.readState().items['legacy-graduate'];
+  assert.equal(after?.status, 'active');
+  assert.equal(after?.migrationRunId, undefined);
+  assert.equal(after?.corePinned, false);
+  assert.equal(core.search('legacy candidate legacy-graduate', 5)[0]?.item.id, 'legacy-graduate');
+  assert.equal(core.searchForInjection('legacy candidate legacy-graduate', 5)[0]?.item.id, 'legacy-graduate');
+  assert.equal(core.readState().promotionAudits?.at(-1)?.count, 1);
+});

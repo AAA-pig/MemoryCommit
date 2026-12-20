@@ -39,6 +39,7 @@ export * from './adapters/platform-adapter.js';
 export * from './adapters/local-model-client.js';
 export * from './migrate/legacy-ledger.js';
 export * from './migrate/legacy-ledger-runner.js';
+export * from './migrate/legacy-memory-core-import.js';
 export * from './migrate/legacy-promotion.js';
 export * from './core/clue-graph.js';
 export * from './core/gate-egress/injection-budget.js';

@@ -2227,8 +2227,9 @@ export class MemoryCore {
           skipped.push({ itemId, reason: `not_candidate:${item.status}` });
           continue;
         }
+        const { migrationRunId: _graduatedMigrationRunId, ...graduated } = item;
         draft.items[itemId] = {
-          ...item,
+          ...graduated,
           status: 'active',
           updatedAtUtc: now,
           ...(pin ? { corePinned: true } : {}),

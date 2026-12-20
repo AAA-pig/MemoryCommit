@@ -353,3 +353,8 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 
 - Production AstrBot did not put plugin root on sys.path; `_maybe_schedule_retrieval_eval` imported sibling `retrieval_eval` directly and emitted repeated WARN (63 lines seen; evaluation never scheduled). Added `_import_retrieval_eval()` to insert plugin dir on sys.path before importing; added regression that removes plugin dir from sys.path and confirms load.
 - Full gate ALL PASSED: TS 298 passed; Python 84 passed; TS coverage 92.27% line / 80.12% branch / 89.82% function; Python line 94.22% / branch 90.56% / combined 93.27%. No golden_cases existed in `D:\jingjingMemory\active\evaluation`, so evaluation remains correctly idle after the fix (warning stops; no fake eval output).
+
+## 2026-12-20 — owner-confirmed legacy-import graduation (895 ledger + 107 memory_core -> active)
+
+- `promoteCandidatesToActive` now removes `migrationRunId`; new `importLegacyMemoryCoreExtras` imports only unseen memory_core rows (107), flags 67 auto_sink, no fabricated evidence, MigrationAuditReport; actual backup state-before-legacy-graduation-20261220_123449.json (SHA 663C6B...80AB). After: 1006 items, active 1002, candidate 4, migrationRunId 0, autoSink 67, selfCheck ok.
+- TS 300 passed; Python 84 passed; full gate ALL PASSED; TS 92.30% line / 79.99% branch / 89.80% function, Python 94.22% / 90.56% / 93.27%.
