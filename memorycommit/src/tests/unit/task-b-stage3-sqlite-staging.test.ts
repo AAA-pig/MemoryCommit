@@ -300,7 +300,16 @@ test('Task B Stage 3 staging: non-empty, overlapping, alias, invalid and legacy 
     await rm(path.join(fx.stagingDir, 'marker.txt'));
     const overlap = path.join(fx.root, 'staging-here');
     await mkdir(overlap);
-    await assert.rejects(runSqliteStagingVerification({ statePath: fx.statePath, stagingDir: overlap, layout: fx.layout, nowUtc: NOW }), (e: unknown) => e instanceof SqliteStagingVerificationError && e.code === 'STAGING_DIR_OVERLAPS_STORAGE');
+    let overlapErr: unknown;
+    try {
+      await runSqliteStagingVerification({ statePath: fx.statePath, stagingDir: overlap, layout: fx.layout, nowUtc: NOW });
+      assert.fail('Expected STAGING_DIR_OVERLAPS_STORAGE');
+    } catch (e: unknown) {
+      overlapErr = e;
+    }
+    assert.equal((overlapErr as { name?: string }).name, 'SqliteStagingVerificationError');
+    assert.equal((overlapErr as { code?: string }).code, 'STAGING_DIR_OVERLAPS_STORAGE');
+    assert.match(String((overlapErr as { message?: string }).message ?? ''), /STAGING_DIR_OVERLAPS_STORAGE/);
     const legacyStage = path.join(fx.root, 'legacy-archive', 'staging-here');
     await mkdir(legacyStage, { recursive: true });
     await assert.rejects(runSqliteStagingVerification({ statePath: fx.statePath, stagingDir: legacyStage, layout: fx.layout, nowUtc: NOW }), (e: unknown) => e instanceof SqliteStagingVerificationError && e.code === 'STAGING_DIR_LEGACY');
