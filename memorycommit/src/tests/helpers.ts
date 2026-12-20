@@ -9,6 +9,7 @@ import type {
   TombstoneRecord,
 } from '../index.js';
 import { InMemoryStore, MemoryCore, DEFAULT_POLICY, makeTombstoneFromContent } from '../index.js';
+import { rmdir, symlink, unlink } from 'node:fs/promises';
 
 export const OWNER = { id: 'owner-1', isOwner: true, authenticated: true } as const;
 export const NOT_OWNER = { id: 'guest-1', isOwner: false, authenticated: true } as const;
@@ -156,4 +157,15 @@ export async function seedTombstone(
       ...(input.topicSlot !== undefined ? { topicSlot: input.topicSlot } : {}),
     }));
   });
+}
+
+/** Create a directory link: junction on Windows, symlink elsewhere. */
+export async function symlinkDirectory(target: string, linkPath: string): Promise<void> {
+  await symlink(target, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+/** Remove only the directory link itself; never recurse into its target. */
+export async function removeDirectoryLink(linkPath: string): Promise<void> {
+  if (process.platform === 'win32') await rmdir(linkPath);
+  else await unlink(linkPath);
 }

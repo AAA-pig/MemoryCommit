@@ -39,44 +39,33 @@ export class StoragePathResolutionError extends Error {
   }
 }
 
-const WIN = path.win32;
-
 export function resolveStorageLayout(env: StorageEnv = process.env): StorageLayoutConfig {
   const rootDir = (env.JJ_STORAGE_ROOT || DEFAULT_STORAGE_LAYOUT.rootDir).trim();
-  const activeDir = (env.JJ_ACTIVE_DIR || WIN.join(rootDir, 'active')).trim();
-  const legacyArchiveRoot = (env.JJ_LEGACY_ARCHIVE_ROOT || WIN.join(rootDir, 'legacy-archive')).trim();
+  const activeDir = (env.JJ_ACTIVE_DIR || path.join(rootDir, 'active')).trim();
+  const legacyArchiveRoot = (env.JJ_LEGACY_ARCHIVE_ROOT || path.join(rootDir, 'legacy-archive')).trim();
 
   return {
     rootDir,
     activeDir,
     legacyArchiveRoot,
     legacyArchivePaths: {
-      jingjingMemory: (env.JJ_LEGACY_JINGJING_DIR || WIN.join(legacyArchiveRoot, 'jingjing-memory')).trim(),
-      bilibiliAiBot: (env.JJ_BILI_DATA_DIR || WIN.join(legacyArchiveRoot, 'bilibili_ai_bot')).trim(),
-      companionPreShutdown: WIN.join(legacyArchiveRoot, 'companion-pre-shutdown'),
-      companion946: WIN.join(legacyArchiveRoot, 'companion-946'),
-      repoJingjingBackup02: WIN.join(legacyArchiveRoot, 'repo-jingjing-backup-02'),
-      snapshots: WIN.join(legacyArchiveRoot, 'snapshots'),
+      jingjingMemory: (env.JJ_LEGACY_JINGJING_DIR || path.join(legacyArchiveRoot, 'jingjing-memory')).trim(),
+      bilibiliAiBot: (env.JJ_BILI_DATA_DIR || path.join(legacyArchiveRoot, 'bilibili_ai_bot')).trim(),
+      companionPreShutdown: path.join(legacyArchiveRoot, 'companion-pre-shutdown'),
+      companion946: path.join(legacyArchiveRoot, 'companion-946'),
+      repoJingjingBackup02: path.join(legacyArchiveRoot, 'repo-jingjing-backup-02'),
+      snapshots: path.join(legacyArchiveRoot, 'snapshots'),
     },
     readOnlyLegacyArchive: true,
   };
-}
-
-function normalizeWinPath(p: string): string {
-  const resolved = WIN.resolve(p.replace(/\//g, '\\')).replace(/\\+$/, '');
-  return resolved.toLowerCase();
 }
 
 export function isPathUnder(targetPath: string, baseDir: string): boolean {
   if (!targetPath.trim() || !baseDir.trim()) {
     return false;
   }
-  const normTarget = normalizeWinPath(targetPath);
-  const normBase = normalizeWinPath(baseDir);
-  if (!normTarget || !normBase) {
-    return false;
-  }
-  return normTarget === normBase || normTarget.startsWith(`${normBase}\\`);
+  const relative = path.relative(canonicalComparePath(baseDir), canonicalComparePath(targetPath));
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 /**
@@ -214,5 +203,5 @@ export function assertLegacyArchivePath(
 }
 
 export function activePath(layout: StorageLayoutConfig, ...segments: string[]): string {
-  return assertActiveStoragePath(WIN.join(layout.activeDir, ...segments), layout);
+  return assertActiveStoragePath(path.join(layout.activeDir, ...segments), layout);
 }

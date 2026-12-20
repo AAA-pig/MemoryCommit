@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createEmptyCoreState, type CoreState } from '../../core/store/db.js';
+import { removeDirectoryLink, symlinkDirectory } from '../helpers.js';
 import { computeSaltedContentHash } from '../../core/ledger/fingerprint.js';
 import type { SuppressionRecord } from '../../core/types/ledger-egress.js';
 import { resolveStorageLayout } from '../../core/storage/layout-resolver.js';
@@ -316,9 +317,9 @@ test('Task B Stage 3 staging: non-empty, overlapping, alias, invalid and legacy 
     const alias = await mkdtemp(path.join(os.tmpdir(), 'mc-stage3-alias-'));
     try {
       await rmdir(alias);
-      await symlink(fx.stagingDir, alias, 'junction');
+      await symlinkDirectory(fx.stagingDir, alias);
       await assert.rejects(runSqliteStagingVerification({ statePath: fx.statePath, stagingDir: alias, layout: fx.layout, nowUtc: NOW }), (e: unknown) => e instanceof SqliteStagingVerificationError && (e.code === 'STAGING_DIR_ALIAS' || e.code === 'STAGING_DIR_INVALID'));
-    } finally { await rmdir(alias).catch(() => undefined); }
+    } finally { await removeDirectoryLink(alias).catch(() => undefined); }
     let missingErr: unknown;
     try {
       await runSqliteStagingVerification({ statePath: fx.statePath, stagingDir: path.join(os.tmpdir(), 'my-missing-stage3-dir'), layout: fx.layout, nowUtc: NOW });

@@ -35,23 +35,32 @@ import {
 
 test('layout: active and legacy archive roles are resolved and legacy writes are blocked', () => {
   const layout = resolveStorageLayout({});
-  assert.equal(layout.activeDir, 'D:\\jingjingMemory\\active');
-  assert.equal(layout.legacyArchiveRoot, 'D:\\jingjingMemory\\legacy-archive');
-  assert.equal(classifyStorageRole('D:\\jingjingMemory\\active\\state.json', layout), 'active');
-  assert.equal(classifyStorageRole('D:\\jingjingMemory\\legacy-archive\\jingjing-memory\\ledger.db', layout), 'legacy-archive');
-  assert.equal(classifyStorageRole('D:\\jingjingMemory\\legacy-archiveX\\evil.txt', layout), 'unknown');
-  assert.equal(classifyStorageRole('D:/jingjingMemory/active/../legacy-archive/x', layout), 'legacy-archive');
-  assert.throws(() => assertWritableStoragePath('D:\\jingjingMemory\\legacy-archive\\x', layout), LegacyArchiveReadOnlyError);
-  assert.equal(assertWritableStoragePath('D:\\jingjingMemory\\active\\state.json', layout), 'D:\\jingjingMemory\\active\\state.json');
-  assert.throws(() => assertActiveStoragePath('D:\\elsewhere\\x', layout), StoragePathNotWritableError);
-  assert.equal(isPathUnder('D:\\a\\b', 'D:\\a'), true);
-  assert.equal(isPathUnder('D:\\ab', 'D:\\a'), false);
+  const root = layout.rootDir;
+  assert.equal(layout.activeDir, join(root, 'active'));
+  assert.equal(layout.legacyArchiveRoot, join(root, 'legacy-archive'));
+  assert.equal(classifyStorageRole(join(root, 'active', 'state.json'), layout), 'active');
+  assert.equal(classifyStorageRole(join(root, 'legacy-archive', 'jingjing-memory', 'ledger.db'), layout), 'legacy-archive');
+  assert.equal(classifyStorageRole(join(root, 'legacy-archiveX', 'evil.txt'), layout), 'unknown');
+  assert.equal(classifyStorageRole(join(root, 'active', '..', 'legacy-archive', 'x'), layout), 'legacy-archive');
+  assert.throws(() => assertWritableStoragePath(join(root, 'legacy-archive', 'x'), layout), LegacyArchiveReadOnlyError);
+  const activeState = join(root, 'active', 'state.json');
+  assert.equal(assertWritableStoragePath(activeState, layout), activeState);
+  assert.throws(() => assertActiveStoragePath(join(root, 'elsewhere', 'x'), layout), StoragePathNotWritableError);
+  assert.equal(isPathUnder(join('D:\\a', 'b'), 'D:\\a'), true);
+  assert.equal(isPathUnder(join('D:\\a', '..', 'ab'), 'D:\\a'), false);
+  if (process.platform !== 'win32') {
+    const posixRoot = '/tmp/mc-layout-posix-regression';
+    const posixLayout = resolveStorageLayout({ JJ_STORAGE_ROOT: posixRoot });
+    assert.equal(posixLayout.activeDir, join(posixRoot, 'active'));
+    assert.equal(classifyStorageRole(join(posixRoot, 'active', 'state.json'), posixLayout), 'active');
+    assert.equal(classifyStorageRole(join(posixRoot, 'legacy-archive', 'ledger.db'), posixLayout), 'legacy-archive');
+  }
 });
 
 test('layout: env overrides rebuild the derived active and archive paths', () => {
   const layout = resolveStorageLayout({ JJ_STORAGE_ROOT: 'E:\\mem' });
-  assert.equal(layout.activeDir, 'E:\\mem\\active');
-  assert.equal(layout.legacyArchivePaths.snapshots, 'E:\\mem\\legacy-archive\\snapshots');
+  assert.equal(layout.activeDir, join('E:\\mem', 'active'));
+  assert.equal(layout.legacyArchivePaths.snapshots, join('E:\\mem', 'legacy-archive', 'snapshots'));
   const custom = resolveStorageLayout({ JJ_STORAGE_ROOT: 'E:\\mem', JJ_ACTIVE_DIR: 'F:\\active' });
   assert.equal(custom.activeDir, 'F:\\active');
 });
@@ -203,7 +212,7 @@ test('InMemoryStore: a thrown transaction leaves state untouched', async () => {
 
 test('layout: JJ_MEMORY_DIR no longer hijacks the legacy archive path', () => {
   const layout = resolveStorageLayout({ JJ_STORAGE_ROOT: 'E:\\mem', JJ_MEMORY_DIR: 'E:\\other' });
-  assert.equal(layout.legacyArchivePaths.jingjingMemory, 'E:\\mem\\legacy-archive\\jingjing-memory');
+  assert.equal(layout.legacyArchivePaths.jingjingMemory, join('E:\\mem', 'legacy-archive', 'jingjing-memory'));
   const override = resolveStorageLayout({ JJ_STORAGE_ROOT: 'E:\\mem', JJ_LEGACY_JINGJING_DIR: 'E:\\old' });
   assert.equal(override.legacyArchivePaths.jingjingMemory, 'E:\\old');
 });

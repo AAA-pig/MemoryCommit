@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, symlink, writeFile, rename } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, writeFile, rename } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,7 +18,7 @@ import {
   resolveManagedArtifactScope,
   resolveStorageLayout,
 } from '../../index.js';
-import { FIXED_NOW } from '../helpers.js';
+import { FIXED_NOW, removeDirectoryLink, symlinkDirectory } from '../helpers.js';
 
 async function snapshotTree(dir: string): Promise<{ dirs: string[]; files: Record<string, string> }> {
   const dirs: string[] = [];
@@ -55,7 +55,7 @@ test('P0-B follow-up: a parent-directory junction through JJ_MEMORY_DIR or an ex
   const fx = await legacyFixture();
   try {
     const alias = path.join(fx.base, 'artifact-alias');
-    await symlink(fx.legacyRoot, alias, 'junction');
+    await symlinkDirectory(fx.legacyRoot, alias);
     const aliasState = path.join(alias, 'state.json');
     assert.throws(() => assertWritableStoragePath(aliasState, fx.layout), LegacyArchiveReadOnlyError);
     assert.throws(() => assertActiveStoragePath(path.join(alias, 'active', 'state.json'), fx.layout), StoragePathNotWritableError);
@@ -71,7 +71,7 @@ test('P0-B follow-up: a JJ_STORAGE_ROOT junction whose actual destination is the
   const fx = await legacyFixture();
   try {
     const aliasRoot = path.join(fx.base, 'root-alias');
-    await symlink(fx.legacyRoot, aliasRoot, 'junction');
+    await symlinkDirectory(fx.legacyRoot, aliasRoot);
     const env = { JJ_STORAGE_ROOT: aliasRoot };
     const aliasLayout = resolveStorageLayout(env);
     assert.throws(() => assertWritableStoragePath(path.join(aliasRoot, 'active', 'state.json'), aliasLayout), LegacyArchiveReadOnlyError);
@@ -90,13 +90,13 @@ test('P0-B follow-up: after opening JsonFileStore, retargeting its parent direct
     const stateFile = path.join(activeDir, 'state.json');
     const core = await openMemoryCore(stateFile, { layout: fx.layout, nowUtc: () => FIXED_NOW });
     await rename(activeDir, path.join(fx.root, 'active-before-alias'));
-    await symlink(fx.legacyRoot, activeDir, 'junction');
+    await symlinkDirectory(fx.legacyRoot, activeDir);
     junction = true;
     await assert.rejects(core.store.transact((draft) => { draft.meta.attempt = 'must-not-write'; }), LegacyArchiveReadOnlyError);
     assert.deepEqual(await snapshotTree(fx.legacyRoot), fx.before);
-    await rmdir(activeDir);
+    await removeDirectoryLink(activeDir);
     junction = false;
-  } finally { if (junction) await rmdir(path.join(fx.root, 'active')); await rm(fx.base, { recursive: true, force: true }); }
+  } finally { if (junction) await removeDirectoryLink(path.join(fx.root, 'active')); await rm(fx.base, { recursive: true, force: true }); }
 });
 
 test('P0-B follow-up: persistent JsonFileStore-backed MemoryCore requires a matching validated managed scope; in-memory use remains available', async () => {
@@ -122,7 +122,7 @@ test('P0-B follow-up: a caller-supplied managed scope whose backupDir aliases th
     const store = await JsonFileStore.open(stateFile, { layout: fx.layout });
     const scope = resolveManagedArtifactScope(stateFile, { JJ_STORAGE_ROOT: fx.root });
     const alias = path.join(fx.base, 'backup-alias');
-    await symlink(fx.legacyRoot, alias, 'junction');
+    await symlinkDirectory(fx.legacyRoot, alias);
     assert.throws(() => new MemoryCore({ store, managedArtifactScope: { ...scope, backupDir: alias }, storageLayout: fx.layout }), /legacy archive/i);
     const safeScope = { ...scope, backupDir: path.join(fx.root, 'fresh-books') };
     const core = new MemoryCore({ store, managedArtifactScope: safeScope, storageLayout: fx.layout });
@@ -130,7 +130,7 @@ test('P0-B follow-up: a caller-supplied managed scope whose backupDir aliases th
     // A previously safe directory can be retargeted after validation; operations revalidate again.
     await mkdir(safeScope.backupDir, { recursive: true });
     await rmdir(safeScope.backupDir);
-    await symlink(fx.legacyRoot, safeScope.backupDir, 'junction');
+    await symlinkDirectory(fx.legacyRoot, safeScope.backupDir);
     const purge = new ManagedArtifactPurge(safeScope, fx.layout);
     await assert.rejects(purge.purgeByIds(['missing-item'], [], 'salt'), /legacy archive/i);
     assert.deepEqual(await snapshotTree(fx.legacyRoot), fx.before);

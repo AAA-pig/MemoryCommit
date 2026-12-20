@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createEmptyCoreState, type CoreState } from '../../core/store/db.js';
+import { removeDirectoryLink, symlinkDirectory } from '../helpers.js';
 import { resolveStorageLayout } from '../../core/storage/layout-resolver.js';
 import { GroupRetentionPlanError } from '../../core/store/sqlite-group-retention-plan.js';
 import {
@@ -246,10 +247,10 @@ test('Task B Stage 2 dry-run: a Junction alias to the input directory is rejecte
   const fx = await fixture(createEmptyCoreState('salt'), archiveText([]));
   try {
     const alias = path.join(fx.root, 'state-alias');
-    await symlink(path.join(fx.root, 'active'), alias, 'junction');
+    await symlinkDirectory(path.join(fx.root, 'active'), alias);
     try {
       assert.throws(() => runSqliteMigrationDryRun({ statePath: path.join(alias, 'state.json'), layout: fx.layout, nowUtc: NOW }), (e: unknown) => e instanceof SqliteMigrationDryRunError && e.code === 'INPUT_SYMLINK_OR_ALIAS');
-    } finally { await rmdir(alias); }
+    } finally { await removeDirectoryLink(alias); }
     const legacyDir = path.join(fx.root, 'legacy-archive');
     await mkdir(legacyDir);
     await writeFile(path.join(legacyDir, 'state.json'), JSON.stringify(createEmptyCoreState('salt')), 'utf8');

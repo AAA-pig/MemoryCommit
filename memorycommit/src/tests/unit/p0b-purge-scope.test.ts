@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -12,7 +12,7 @@ import {
   resolveManagedArtifactScope,
   serializeBackup,
 } from '../../index.js';
-import { FIXED_NOW, makeCore, OWNER_DELETION_ACTOR, seedTwoDayFact } from '../helpers.js';
+import { FIXED_NOW, makeCore, OWNER_DELETION_ACTOR, removeDirectoryLink, seedTwoDayFact, symlinkDirectory } from '../helpers.js';
 
 async function setupFiles() {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'mc-p0b-'));
@@ -199,7 +199,7 @@ test('P0-B: a directory junction inside an artifact root cannot redirect deletio
     await writeFile(outsideFile, outsideText, 'utf8');
     await mkdir(scope.exportDir, { recursive: true });
     const junction = path.join(scope.exportDir, 'linked-outside');
-    await symlink(outside, junction, 'junction');
+    await symlinkDirectory(outside, junction);
     const request = await core.requestForget(id);
     const failed = await core.confirmForgetRequest(request.requestId, OWNER_DELETION_ACTOR);
     assert.equal(failed.ok, false);
@@ -208,7 +208,7 @@ test('P0-B: a directory junction inside an artifact root cannot redirect deletio
     assert.equal(await readFile(outsideFile, 'utf8'), outsideText);
     assert.equal(core.readState().deletionRequests[request.requestId]?.status, 'pending');
     assert.equal(core.readState().tombstones.length, 0);
-    await rmdir(junction);
+    await removeDirectoryLink(junction);
     const retried = await core.confirmForgetRequest(request.requestId, OWNER_DELETION_ACTOR);
     assert.equal(retried.ok, true);
     assert.equal(await readFile(outsideFile, 'utf8'), outsideText);

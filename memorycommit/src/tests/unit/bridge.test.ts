@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { BridgeDispatcher } from '../../bridge/bridge.js';
 import { parseBridgeArgs } from '../../bridge/cli.js';
 import { addSource, buildProposal, makeCore, spanOf } from '../helpers.js';
@@ -107,7 +108,7 @@ test('bridge: owner_dm egress injects without a local model and marks candidates
 
 test('bridge: parseBridgeArgs reads env defaults and CLI overrides', () => {
   const options = parseBridgeArgs([], { JJ_STORAGE_ROOT: 'E:\\mem' });
-  assert.equal(options.statePath, 'E:\\mem\\active\\state.json');
+  assert.equal(options.statePath, path.join('E:\\mem', 'active', 'state.json'));
   const explicit = parseBridgeArgs(
     ['--state', 'X:\\state.json', '--endpoint', 'http://127.0.0.1:8080', '--model', 'qwen-test'],
     { JJ_STORAGE_ROOT: 'E:\\mem' },
