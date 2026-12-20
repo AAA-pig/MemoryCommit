@@ -272,6 +272,10 @@ async def _health(bridge: TsCoreBridge) -> dict:
     return await asyncio.to_thread(bridge.health)
 
 
+def _safe_speaker_label(value: str) -> str:
+    return " ".join(str(value or "").split())[:64].replace("[", "［").replace("]", "］")
+
+
 def _astrbot_history(req, sender_id: str = "", sender_name: str = "", group: bool = False) -> list:
     raw = getattr(req, "contexts", None)
     if not isinstance(raw, list):
@@ -285,13 +289,16 @@ def _astrbot_history(req, sender_id: str = "", sender_name: str = "", group: boo
         if role not in ("system", "user", "assistant", "tool") or not isinstance(content, str):
             continue
         prefix = ""
-        if not content.lstrip().startswith("[说话人: "):
-            if role == "assistant":
-                prefix = "[说话人: 助手（自己）] "
-            elif role == "user" and not group and (sender_id or sender_name):
-                who = sender_name if not sender_id else (f"{sender_name} (id={sender_id})" if sender_name else sender_id)
-                prefix = f"[说话人: {who}] "
-        history.append({"role": role, "content": prefix + content})
+        if role == "assistant":
+            prefix = "[说话人: 助手（自己）] "
+        elif role == "user" and not group and (sender_id or sender_name):
+            sid = _safe_speaker_label(sender_id)
+            sname = _safe_speaker_label(sender_name)
+            who = sname if not sid else (f"{sname} (id={sid})" if sname else sid)
+            prefix = f"[说话人: {who}] "
+        if prefix and not content.lstrip().startswith(prefix):
+            content = prefix + content
+        history.append({"role": role, "content": content})
     return history
 
 
@@ -502,11 +509,11 @@ def _hits_text(hits: list) -> str:
 
 def _speaker_label(source: dict) -> str:
     speaker = str(source.get("speaker") or "").strip()
-    name = str(source.get("speakerName") or "").strip()
+    name = _safe_speaker_label(str(source.get("speakerName") or ""))
     if speaker == "assistant":
         return "助手（自己）"
     if speaker and speaker not in ("user", "unknown"):
-        return "%s (id=%s)" % (name, speaker) if name else "id=%s" % speaker
+        return "%s (id=%s)" % (name, _safe_speaker_label(speaker)) if name else "id=%s" % _safe_speaker_label(speaker)
     return "未记录"
 
 
@@ -989,7 +996,10 @@ def _legacy_hits_text(found: dict) -> str:
 async def memory_search_text(plugin, query: str, limit: int = 5) -> str:
     if not (query or "").strip():
         return "请给出查询词。"
-    lim = int(limit)
+    try:
+        lim = max(1, min(20, int(limit)))
+    except (TypeError, ValueError):
+        lim = 5
     hits = await asyncio.to_thread(plugin.bridge.search, query, lim)
     hits = await _attach_speaker_labels(plugin.bridge, hits)
     out = _hits_text(hits)

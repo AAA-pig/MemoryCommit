@@ -173,8 +173,8 @@ export function buildSpeakerLabels(
     for (const sourceId of [...new Set(ids)]) {
       const source = sources[sourceId];
       if (source === undefined) continue;
-      const speaker = source.speaker.trim();
-      const name = source.speakerName?.trim() ?? '';
+      const speaker = source.speaker.replace(/[\r\n\t\[\]]+/g, ' ').trim().slice(0, 64);
+      const name = (source.speakerName ?? '').replace(/\s+/g, ' ').trim().slice(0, 64).replaceAll('[', '［').replaceAll(']', '］');
       const label = speaker === 'assistant'
         ? '助手（自己）'
         : speaker !== '' && speaker !== 'unknown' && speaker !== 'user'

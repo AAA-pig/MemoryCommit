@@ -40,6 +40,7 @@ function norm(value: string): string {
 
 export function isRestrictedAudience(ctx: EgressContext): boolean {
   if (ctx.channelType !== 'owner_dm') return true;
+  if (ctx.presentParticipants.length === 0 || ctx.allowedAudience.length === 0) return true;
   const allowed = new Set(ctx.allowedAudience.map(norm));
   for (const participant of ctx.presentParticipants) {
     const p = norm(participant);

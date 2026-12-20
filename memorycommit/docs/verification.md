@@ -369,3 +369,8 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 
 - Added `buildSpeakerLabels(items, sources)` used by ConversationRuntime.prepareRequest and bridge egress; prompt lines are `- [D1] [说话人: 小明 (id=42)] ...` (assistant → `助手（自己）`, no source → `未记录`). Injection budget now counts label characters (`budgetInjectionResult` optional speakerLabels map). New tests assert the promptBlock label from actual sources.
 - Full gate ALL PASSED: TS 303 passed, Python 88 passed; TS 92.30% line / 80.00% branch / 89.82% function, Python 94.10% / 90.20% / 93.06%.
+
+## 2026-12-20 — security self-audit (speaker-label spoof, nickname injection, empty-audience fail-open, unbounded search limit)
+
+- Fixed exact-prefix speaker label idempotence (user cannot spoof an assistant label), sanitized speaker names/ids before prompt interpolation, made empty-participant owner_dm contexts fail-closed, and clamped LLM memory_search limit to 1..20 (real state query `的` returned 797 hits at 1e6 before clamp).
+- Added regression tests; full gate ALL PASSED: TS 305 passed, Python 90 passed; TS 92.31% line / 80.00% branch / 89.82% function, Python 93.99% / 90.20% / 92.98%.
