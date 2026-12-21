@@ -385,3 +385,9 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 - Restored legacy message chain verification + 200→2000 expanded 原话 search + old message access; added inject-log (counts only) and daily 记忆账本.md export + access_log prune in housekeeping.
 - Old 4,679-chain verify ok; bridge e2e total 4793/scanned 314/expanded/truncated/verification ok count4679.
 - Full gate ALL PASSED: TS 311 passed, Python 94 passed; TS 92.14% line / 79.67% branch / 89.59% function, Python 93.59% / 90.11% / 92.68%.
+
+## 2026-12-21 — real-conversation regression found lost speakerName in proposal materialization
+
+- Reviewed last-night real use (22 turns, 44 archive messages, 22 inject-log entries: 21 injected incl. 2 fallback, 1 no_hit). Both fallbacks were query `在吗` (rendered 2, withheld 1); all 22 touch matches found within ±2s.
+- Found: the new live source had speakerName in ConversationArchive (`哈.`) but state.sources lacked it. Root cause: `proposeFromUserMessage` rebuilt the RecordSourceInput field-by-field without copying `archived.speakerName`. Added the copy + regression test; state backfilled from archive evidence from one missing source. Backup: state-before-speakerName-backfill-20261221_102439.json; SHA before A1933583...6E3C89 → after D6AB75F8...59B2BF3; only the source speakerName changed; selfCheck ok.
+- TS now 312 passed after regression test; full gate re-run recorded below.

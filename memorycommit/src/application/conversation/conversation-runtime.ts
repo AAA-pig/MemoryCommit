@@ -282,6 +282,7 @@ export class ConversationRuntime {
         rawText: archived.rawText,
         frame: archived.frame,
         isRoleplaySegment: archived.isRoleplaySegment,
+        ...(archived.speakerName !== undefined ? { speakerName: archived.speakerName } : {}),
         validTimeUtc: archived.validTimeUtc,
         timeQuality: archived.timeQuality,
         recordedAtUtc: archived.recordedAtUtc,

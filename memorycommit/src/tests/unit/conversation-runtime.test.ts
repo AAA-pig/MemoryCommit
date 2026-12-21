@@ -374,3 +374,17 @@ test('conversation runtime: a direct injected hit records search access and rais
   assert.equal(core.readState().accessLog.at(-1)?.itemId, itemId);
   assert.equal(core.readState().accessLog.at(-1)?.kind, 'search');
 });
+
+
+test('conversation runtime: proposal materializes archived source speakerName into state.sources', async () => {
+  const core = makeCore();
+  const runtime = new ConversationRuntime(core);
+  const text = 'evidence words after identity';
+  const sourceId = 'narrative-identity-src';
+  const source = { ...sourceFor('s-narrative', text), id: sourceId, speakerName: '哈.' };
+  await runtime.prepareRequest({ sessionId: 's-narrative', text, source, egressContext: ownerCtx('s-narrative'), messageId: 'm-identity' });
+  assert.equal(core.readState().sources[sourceId], undefined);
+  const result = await runtime.proposeFromUserMessage({ sessionId: 's-narrative', text, messageId: 'm-identity', quote: 'words', content: 'narrative kept name', candidateKind: 'experience', topicSlot: 'narrative.identity' });
+  assert.equal(result.ok, true);
+  assert.equal(core.readState().sources[sourceId]?.speakerName, '哈.');
+});

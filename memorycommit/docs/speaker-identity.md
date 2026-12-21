@@ -21,3 +21,8 @@ Goal: conversation history and memory reads must make it explicit who said what,
 ## Files
 
 `ts_core_integration.py`, `ts_core_bridge.py`, `memorycommit/src/core/types/source-item.ts`, `memorycommit/src/core/memory-core.ts`, `memorycommit/src/adapters/platform-adapter.ts`, plus Python and TS adapter tests.
+
+
+## 2026-12-21 follow-up from real conversation
+
+- Last night's real source (`...:979788595`) had speakerName in ConversationArchive but not in state.sources. `proposeFromUserMessage` copied archived source fields by hand and omitted the new `speakerName`; fixed with conditional copy and a regression test. Backfilled that one state source from archive record (`哈.`) after state backup; selfCheck ok. This bug was found by reviewing real-use instances.

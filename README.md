@@ -22,7 +22,7 @@ memorycommit/dist/bridge/cli.js → BridgeDispatcher → ConversationRuntime →
 cd memorycommit
 npm install
 npm run build
-npm test                       # 311 passed
+npm test                       # 312 passed
 cd ..
 .\.venv\Scripts\python.exe -m pytest -q       # 84 passed
 ```
