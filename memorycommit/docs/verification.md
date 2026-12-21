@@ -391,3 +391,9 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 - Reviewed last-night real use (22 turns, 44 archive messages, 22 inject-log entries: 21 injected incl. 2 fallback, 1 no_hit). Both fallbacks were query `在吗` (rendered 2, withheld 1); all 22 touch matches found within ±2s.
 - Found: the new live source had speakerName in ConversationArchive (`哈.`) but state.sources lacked it. Root cause: `proposeFromUserMessage` rebuilt the RecordSourceInput field-by-field without copying `archived.speakerName`. Added the copy + regression test; state backfilled from archive evidence from one missing source. Backup: state-before-speakerName-backfill-20261221_102439.json; SHA before A1933583...6E3C89 → after D6AB75F8...59B2BF3; only the source speakerName changed; selfCheck ok.
 - TS now 312 passed after regression test; full gate re-run recorded below.
+
+## 2026-12-21 — daily maintenance test pollution fix (export path)
+
+- Last night real run produced `exports/记忆账本.md` 1,162,901 bytes; after running production-cwd gate at 10:30 and 10:44 it became 37B `items: 0` (CreationTime reset). Root cause: `_maybe_daily_maintenance` always wrote to global production EXPORT_DIR even for throwaway states used by `test_retrieval_eval.py` and `test_review_regressions.py` via `_housekeeping`.
+- Fixed: `_daily_export_dir(bridge)` derives exports next to non-active temp state; only active state uses production EXPORT_DIR. Test now sets EXPORT_DIR to a wrong trap path and asserts temp `exports/记忆账本.md` exists while trap does not. Production-cwd gate no longer touches real daily export.
+- Test count unchanged: TS312/Python94.

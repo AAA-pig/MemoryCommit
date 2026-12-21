@@ -1366,6 +1366,14 @@ async def _message_chain_text(bridge) -> str:
 _daily_export_date: dict = {}
 
 
+def _daily_export_dir(bridge) -> Path:
+    state = Path(str(getattr(bridge, "state_path", "") or ""))
+    if state.parent.name.lower() == "active":
+        return EXPORT_DIR
+    # Temp/test states must never write the real production daily export.
+    return state.parent / "exports"
+
+
 async def _maybe_daily_maintenance(bridge) -> None:
     """每天首次维护：原子刷新记忆账本.md，再按 180 天至少200条修剪 access_log。"""
     if not str(getattr(bridge, "state_path", "") or ""):
@@ -1377,8 +1385,9 @@ async def _maybe_daily_maintenance(bridge) -> None:
     try:
         items = await asyncio.to_thread(bridge.list_items)
         text = _export_markdown(items)
-        EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-        target = EXPORT_DIR / "记忆账本.md"
+        export_dir = _daily_export_dir(bridge)
+        export_dir.mkdir(parents=True, exist_ok=True)
+        target = export_dir / "记忆账本.md"
         tmp = target.with_name(target.name + ".tmp")
         tmp.write_text(text, encoding="utf-8")
         os.replace(str(tmp), str(target))

@@ -1151,11 +1151,14 @@ def test_inject_log_records_counts_without_content_and_rotates(plugin, tmp_path,
 
 def test_daily_maintenance_exports_atomically_and_prunes_once_per_day(plugin, tmp_path, monkeypatch):
     exports = tmp_path / 'exports'
-    monkeypatch.setattr(ti, 'EXPORT_DIR', exports)
+    wrong_global = tmp_path / 'global-exports-must-not-be-used'
+    monkeypatch.setattr(ti, 'EXPORT_DIR', wrong_global)
     monkeypatch.setattr(plugin.bridge, 'state_path', str(tmp_path / 'state.json'), raising=False)
     ti._daily_export_date.clear()
     asyncio.run(ti._maybe_daily_maintenance(plugin.bridge))
     target = exports / '记忆账本.md'
+    assert target.exists()
+    assert not wrong_global.exists()
     assert target.exists() and '# MemoryCommit export' in target.read_text(encoding='utf-8')
     assert ('prune_access_log', 180, 200) in plugin.bridge.calls
     plugin.bridge.calls.clear()
