@@ -191,6 +191,10 @@ class FakeBridge:
                  "disclosure": "D1", "topicSlot": "preference.food", "createdAtUtc": "2026-12-01T10:00:00.000Z",
                  "importanceHint": 0.8, "workingTier": 1, "corePinned": False, "legacyTags": ["apple"]}]
 
+    def promote_candidates(self, item_ids, actor="owner"):
+        self.calls.append(("promote_candidates", list(item_ids), actor))
+        return {"promotedIds": list(item_ids), "skipped": [], "auditId": "promotion_000002", "pinned": 0}
+
     def list_sources(self, query="", limit=8):
         self.calls.append(("sources", query, limit))
         return [{"recordedAtUtc": "2026-12-01T10:00:00.000Z", "speaker": "user", "rawText": "I like apples."}]
@@ -816,20 +820,21 @@ def test_degraded_warning_throttled_and_status_text(plugin, monkeypatch, caplog)
     assert "不会注入" not in _cmd(plugin, "/记忆 唤起 apple")
 
 
-def test_inject_passes_filtered_history_to_ts_and_uses_returned_window(plugin, monkeypatch):
+def test_inject_parses_structured_history_and_never_overwrites_astrbot_contexts(plugin, monkeypatch):
     monkeypatch.setenv("JJ_MEMORY_CONTEXT_TOKEN_BUDGET", "512")
     req = _Req("apples", "base")
-    req.contexts = [
-        {"role": "user", "content": "earlier"},
-        {"role": "assistant", "content": "reply"},
+    original = [
+        {"role": "user", "content": [{"type": "text", "text": "earlier"}, {"type": "text", "text": "<system_reminder>now</system_reminder>"}]},
+        {"role": "assistant", "content": [{"type": "think", "think": "hidden"}, {"type": "text", "text": "reply"}]},
         {"role": "invalid", "content": 3},
         "garbage",
     ]
+    req.contexts = original
 
     def fake_request(payload):
         plugin.bridge.calls.append(("conversation_request", payload))
         assert payload["history"] == [
-            {"role": "user", "content": "[说话人: owner (id=10086)] earlier"},
+            {"role": "user", "content": "[说话人: owner (id=10086)] earlier\n<system_reminder>now</system_reminder>"},
             {"role": "assistant", "content": "[说话人: 助手（自己）] reply"},
         ]
         assert payload["contextTokenBudget"] == 512
@@ -841,8 +846,37 @@ def test_inject_passes_filtered_history_to_ts_and_uses_returned_window(plugin, m
 
     monkeypatch.setattr(plugin.bridge, "conversation_request", fake_request)
     asyncio.run(plugin.inject_memory(_Event("apples"), req))
-    assert req.contexts == [{"role": "user", "content": "earlier"}]
+    assert req.contexts is original
+    assert len(req.contexts) == 4
     assert req.system_prompt.endswith("[memory: window-test]")
+
+
+def test_quoted_message_outline_is_used_for_source_and_query(plugin):
+    class QuotedEvent(_Event):
+        def get_message_outline(self):
+            return "[引用消息(画中人: 嗯……我懂。)] 这句"
+
+    event = QuotedEvent("这句")
+    asyncio.run(plugin.inject_memory(event, _Req("这句", "base")))
+    payload = plugin.bridge.last_conversation_request
+    assert payload["text"] == "[引用消息(画中人: 嗯……我懂。)] 这句"
+    assert payload["source"]["rawText"] == payload["text"]
+
+
+def test_candidate_listing_and_owner_confirmation_use_bridge_promote(plugin, monkeypatch):
+    monkeypatch.setattr(plugin.bridge, "list_items", lambda: [
+        {"id": "cand1", "status": "candidate", "kind": "experience", "content": "新候选"},
+        {"id": "act1", "status": "active", "kind": "fact", "content": "旧记忆"},
+    ])
+    out = _cmd(plugin, "/记忆 候选")
+    assert "cand1" in out and "新候选" in out and "act1" not in out
+    assert "候选记忆 1 条" in _cmd(plugin, "/记忆 待确认")
+    monkeypatch.setattr(plugin.bridge, "list_confirmations", lambda: [])
+    assert "没有待确认提案条目" in _cmd(plugin, "/记忆 待确认")
+    out = _cmd(plugin, "/记忆 确认候选 cand1")
+    assert "已确认候选 1 条" in out and "promotion_000002" in out
+    assert ("promote_candidates", ["cand1"], "owner-confirmed-candidates") in plugin.bridge.calls
+    assert "用法" in _cmd(plugin, "/记忆 确认候选")
 
 
 def test_confirm_forget_command_and_model_trust_switches_are_owner_only(plugin):

@@ -465,6 +465,9 @@ class TsCoreBridge:
     def list_confirmations(self) -> list:
         return self.request("list_confirmations").get("entries") or []
 
+    def promote_candidates(self, item_ids: list[str], actor: str = "owner") -> dict:
+        return self.request("promote_candidates", {"itemIds": list(item_ids), "actor": actor})
+
     def get_confirmation_view(self, queue_id: str) -> Any:
         return self.request("get_confirmation_view", {"queueId": queue_id}).get("view")
 

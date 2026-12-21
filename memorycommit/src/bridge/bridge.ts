@@ -546,6 +546,17 @@ export class BridgeDispatcher {
       case 'list_items':
         return { items: Object.values(this.core.readState().items) };
 
+      case 'promote_candidates': {
+        const itemIds = asStringArray(args, 'itemIds');
+        if (itemIds.length === 0 || itemIds.length > 100) {
+          throw new BridgeInputError('itemIds must contain between 1 and 100 ids.');
+        }
+        const actor = typeof args.actor === 'string' && args.actor.trim()
+          ? args.actor.trim().slice(0, 64)
+          : 'owner';
+        return this.core.promoteCandidatesToActive(itemIds, actor);
+      }
+
       case 'list_confirmations':
         return { entries: this.core.listConfirmationQueue() };
 

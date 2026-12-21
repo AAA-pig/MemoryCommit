@@ -128,7 +128,7 @@ def sender_of(event) -> tuple:
     name = _event_sender_value(event, "sender_name", "get_sender_name", "nickname")
     return sid[:64], name[:64]
 USAGE = (
-    "用法：/记忆 [状态|搜索 <关键词>|待确认|看 <queueId>|确认 <queueId>|批量确认 <id1,id2>|"
+    "用法：/记忆 [状态|搜索 <关键词>|待确认|候选|确认候选 <id1,id2>|看 <queueId>|确认 <queueId>|批量确认 <id1,id2>|"
     "拒绝 <queueId> [原因]|误报 [passageKey] [说明]|旧档 <关键词>|压制 <topicSlot>|删除 <原文>(=清除请求)|待清除|确认清除 <request_id>|远程D1 [开|关]|远程提取 [开|关]|计划 [加 <dueISO> <expiresISO> <内容>|取消 <id>|开|关]|监督|原话 [关键词]|人格 ...|"
     "容量 [N|确认]|冲刷 [确认]|沉淀|做梦 [small|large]|备份 [文件名]|导入 <文件名>|链 [N]|访问 [N]|导出 [文件名]|唤起 <关键词>|自检|帮助]"
 )
@@ -357,6 +357,26 @@ def _safe_speaker_label(value: str) -> str:
     return " ".join(str(value or "").split())[:64].replace("[", "［").replace("]", "］")
 
 
+def _history_content_text(content: Any) -> str:
+    """Flatten AstrBot message content parts to text; hidden think is not history."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        content = [content]
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for part in content:
+        if isinstance(part, str):
+            if part:
+                parts.append(part)
+        elif isinstance(part, dict) and part.get("type") == "text":
+            text = part.get("text")
+            if isinstance(text, str) and text:
+                parts.append(text)
+    return "\n".join(parts)
+
+
 def _astrbot_history(req, sender_id: str = "", sender_name: str = "", group: bool = False) -> list:
     raw = getattr(req, "contexts", None)
     if not isinstance(raw, list):
@@ -366,8 +386,8 @@ def _astrbot_history(req, sender_id: str = "", sender_name: str = "", group: boo
         if not isinstance(item, dict):
             continue
         role = item.get("role")
-        content = item.get("content")
-        if role not in ("system", "user", "assistant", "tool") or not isinstance(content, str):
+        content = _history_content_text(item.get("content"))
+        if role not in ("system", "user", "assistant", "tool") or not content:
             continue
         prefix = ""
         if role == "assistant":
@@ -383,6 +403,19 @@ def _astrbot_history(req, sender_id: str = "", sender_name: str = "", group: boo
     return history
 
 
+def _event_memory_text(event: Any) -> str:
+    """Prefer the outline so an AstrBot Reply component is not lost."""
+    getter = getattr(event, "get_message_outline", None)
+    if callable(getter):
+        try:
+            outline = str(getter() or "")
+            if outline.strip():
+                return outline
+        except Exception:
+            pass
+    return str(event.get_message_str() or "")
+
+
 def _context_token_budget() -> int:
     raw = os.environ.get("JJ_MEMORY_CONTEXT_TOKEN_BUDGET", "4096")
     try:
@@ -396,7 +429,7 @@ async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> d
     bridge = plugin.bridge
     await _housekeeping(bridge)
     umo = str(getattr(event, "unified_msg_origin", "") or "")
-    text = event.get_message_str() or ""
+    text = _event_memory_text(event)
     record_group = os.environ.get("JJ_MEMORY_RECORD_GROUP", "0").strip() == "1"
     record_source = not (is_group(event) and not is_owner(event) and not record_group)
     sender_id, sender_name = sender_of(event)
@@ -460,13 +493,9 @@ async def handle_request(plugin, event, req, sender_of, is_group, is_owner) -> d
             )
             base = getattr(req, "system_prompt", "") or ""
             req.system_prompt = (base + "\n\n" + follow_block) if base else follow_block
-    window = result.get("window") or {}
-    messages = window.get("messages")
-    if isinstance(messages, list) and hasattr(req, "contexts"):
-        try:
-            req.contexts = messages
-        except Exception:
-            pass
+    # Do NOT assign result["window"].messages back to req.contexts: AstrBot
+    # initializes run_context.messages from req.contexts and saves that list
+    # to conversations.history, so overwriting it permanently truncates chat history.
     guards = getattr(plugin, "_pending_guard", None)
     if guards is None:
         guards = {}
@@ -727,6 +756,20 @@ def _flush_text(plan: list) -> str:
     return "\n".join(lines)
 
 
+def _candidate_text(items: list) -> str:
+    candidates = [it for it in items if it.get("status") == "candidate"]
+    if not candidates:
+        return "没有候选记忆。"
+    lines = ["候选记忆 %d 条（owner 确认前不会自动转正；/记忆 确认候选 <id1,id2>）" % len(candidates)]
+    for it in candidates[:30]:
+        lines.append("%s · %s · %s" % (
+            it.get("id"), it.get("kind"),
+            str(it.get("content") or "").replace("\n", " ")[:80]))
+    if len(candidates) > 30:
+        lines.append("…还有 %d 条" % (len(candidates) - 30))
+    return "\n".join(lines)
+
+
 async def memory_command(plugin, arg: str, session_id: str = "") -> str:
     """处理 /记忆 <子命令>；main 已做 owner 门，group session 这里再拒一次。"""
     if _is_group_umo(session_id):
@@ -734,7 +777,15 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
     bridge = plugin.bridge
     arg = (arg or "").strip()
     if arg == "" or arg == "状态":
-        return _status_text(await _health(bridge))
+        out = _status_text(await _health(bridge))
+        try:
+            items = await asyncio.to_thread(bridge.list_items)
+            count = sum(1 for it in items if it.get("status") == "candidate")
+            if count:
+                out += "\n候选 %d 条待 owner 确认（/记忆 候选）" % count
+        except Exception:
+            pass
+        return out
     sub, _, rest = arg.partition(" ")
     rest = rest.strip()
     if sub in ("帮助", "help"):
@@ -751,11 +802,34 @@ async def memory_command(plugin, arg: str, session_id: str = "") -> str:
         return "唤起预览（只读预览，不注入）\n" + _hits_text(hits)
     if sub == "待确认":
         entries = [e for e in await asyncio.to_thread(bridge.list_confirmations) if e.get("status") == "pending"]
+        candidates = [it for it in await asyncio.to_thread(bridge.list_items) if it.get("status") == "candidate"]
         if not entries:
-            return "没有待确认条目。"
+            return ("没有待确认提案条目。\n" + _candidate_text(candidates)) if candidates else "没有待确认条目。"
         lines = ["待确认 %d 条（/记忆 看 <queueId>）" % len(entries)]
         for e in entries:
             lines.append("%s · %s · %s" % (e.get("id"), e.get("kind"), str(e.get("diff", {}).get("after", ""))[:60]))
+        if candidates:
+            lines.append("另有候选记忆 %d 条（/记忆 候选）" % len(candidates))
+        return "\n".join(lines)
+    if sub == "候选":
+        items = await asyncio.to_thread(bridge.list_items)
+        return _candidate_text(items)
+    if sub == "确认候选":
+        ids = [x for x in re.split(r"[\s,，]+", rest) if x]
+        if not ids:
+            return "用法：/记忆 确认候选 <id1,id2>"
+        if len(ids) > 50:
+            return "一次最多确认 50 条候选，请分批。"
+        res = await asyncio.to_thread(bridge.promote_candidates, ids, "owner-confirmed-candidates")
+        promoted = res.get("promotedIds") or []
+        skipped = res.get("skipped") or []
+        lines = []
+        if promoted:
+            lines.append("已确认候选 %d 条（auditId=%s）" % (len(promoted), res.get("auditId") or "-"))
+        for miss in skipped[:10]:
+            lines.append("跳过 %s：%s" % (miss.get("itemId"), miss.get("reason")))
+        if not lines:
+            return "没有确认任何候选。"
         return "\n".join(lines)
     if sub == "看":
         if not rest:

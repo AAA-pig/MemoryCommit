@@ -397,3 +397,8 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 - Last night real run produced `exports/记忆账本.md` 1,162,901 bytes; after running production-cwd gate at 10:30 and 10:44 it became 37B `items: 0` (CreationTime reset). Root cause: `_maybe_daily_maintenance` always wrote to global production EXPORT_DIR even for throwaway states used by `test_retrieval_eval.py` and `test_review_regressions.py` via `_housekeeping`.
 - Fixed: `_daily_export_dir(bridge)` derives exports from the state path: only the real `DATA_DIR/active/state.json` uses production EXPORT_DIR; temp states (including test active layouts) use their own `<root>/exports`. Test now sets EXPORT_DIR to a wrong trap path and asserts temp `exports/记忆账本.md` exists while trap does not. Production-cwd gate no longer touches real daily export.
 - Test count unchanged: TS312/Python94.
+
+## 2026-12-21 — context loss root cause, quote preservation, candidate owner path
+
+- Real AstrBot conversations content is list-of-parts; old `_astrbot_history` kept only strings (46 -> 28, losing all 17 assistant + structured user). We also overwrote `req.contexts` with the 4096-token window; AstrBot initializes `run_context.messages` from it and persists that back via `_save_to_history`, so the overwrite permanently truncated history. Fixed both: structured text flattening (excludes think), stop overwriting req.contexts; use `get_message_outline()` to capture Reply quote text. Add `/记忆 候选` + `/记忆 确认候选` via bridge promote_candidates -> audited promoteCandidatesToActive. `[D1]` is disclosure (not relative date); `The message is empty` lines were normal tool-loop intermediate rounds.
+- Tests: TS313, Python96; full gate ALL PASSED; coverage TS 92.15/79.77/89.59, Python 92.88/88.46/91.69.

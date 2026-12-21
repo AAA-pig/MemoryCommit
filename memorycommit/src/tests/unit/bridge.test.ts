@@ -270,3 +270,28 @@ test('bridge trust: server allowlist + actual endpoint metadata permits trusted 
   const lanResp = await lan.handle({ id: 5, op: 'egress', args: { context: { ...baseContext, configuredEndpoint: 'http://192.168.1.5:8080', actualRequestUrl: 'http://192.168.1.5:8080/v1/chat' } } });
   assert.equal((lanResp.result as { allowedItems: unknown[] }).allowedItems.length, 0);
 });
+
+
+test('bridge: promote_candidates confirms a candidate through the audited owner path', async () => {
+  const core = makeCore();
+  const source = await addSource(core, { rawText: 'I like pears.' });
+  const snapshot = await core.captureSnapshot({ runId: 'bridge-candidate-run', cycle: 'manual' });
+  const receipt = await core.commitProposal(buildProposal(snapshot, [spanOf(source)], { content: 'user likes pears', topicSlot: 'preference.fruit' }));
+  assert.equal(receipt.resultingStatus, 'candidate');
+  const candidateId = receipt.itemId as string;
+  const dispatcher = new BridgeDispatcher(core, 'state.json');
+  const promoted = await dispatcher.handle({ id: 21, op: 'promote_candidates', args: { itemIds: [candidateId], actor: 'owner-bridge-test' } });
+  assert.equal(promoted.ok, true);
+  const result = promoted.result as { promotedIds: string[]; skipped: Array<{ reason: string }>; auditId?: string };
+  assert.deepEqual(result.promotedIds, [candidateId]);
+  assert.equal(result.skipped.length, 0);
+  assert.ok(result.auditId);
+  assert.equal(core.readState().items[candidateId]?.status, 'active');
+  assert.equal(core.readState().promotionAudits?.at(-1)?.actor, 'owner-bridge-test');
+  const again = await dispatcher.handle({ id: 22, op: 'promote_candidates', args: { itemIds: [candidateId] } });
+  assert.equal(again.ok, true);
+  assert.equal((again.result as { promotedIds: string[] }).promotedIds.length, 0);
+  assert.equal((again.result as { skipped: Array<{ reason: string }> }).skipped[0]?.reason, 'not_candidate:active');
+  const empty = await dispatcher.handle({ id: 23, op: 'promote_candidates', args: { itemIds: [] } });
+  assert.equal(empty.ok, false);
+});

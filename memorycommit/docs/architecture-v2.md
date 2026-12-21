@@ -146,7 +146,7 @@ MemoryProposal 增加可选 operation（当前只允许 create）、validFromUtc
 
 - application/conversation/sliding-window.ts 的 buildSlidingWindow 以 token 预算（非条数）为策略：system 消息作为固定前缀始终保留；其余按 user 起始的轮次分组，从最新组向前装入完整组；下一整组放不下就停，不拆 user/assistant 组；最新组即使超预算也整组保留并标记 overBudget。
 - 估算函数 estimateConversationTokens 对 CJK 逐字、其他字符约 /4；可通过 JJ_MEMORY_CONTEXT_TOKEN_BUDGET 配置（Python 默认 4096）。system instructions 不占 window 预算。
-- ConversationRuntime.prepareRequest 接收平台传入的 history（来自 AstrBot req.contexts 的 OpenAI-format 消息，Python 只做 shape 过滤），把 TS 选好的 window.messages 返回，Python 写回 req.contexts；当前用户 message 始终由 req.prompt 单独保留。
+- ConversationRuntime.prepareRequest 接收平台传入的 history（来自 AstrBot req.contexts 的 OpenAI-format 消息，Python 只做 shape 过滤），把 TS 计算出的 window 仅作为返回值（Python 不写回 req.contexts；2026-12-21 修复：写回会被 AstrBot 持久化，永久截断历史）；当前用户 message 始终由 req.prompt 单独保留。
 - context-builder 按固定顺序产出相互独立的 sections：system_instructions → persona → session_summary → recent_window → active_memory → current_user_message；空项省略。memory block 仍通过 AstrBot 现有 system_prompt 追加约定返回。
 - session summary 只存在 conversationSessions[sessionId].summary，经 ConversationRuntime.setSessionSummary/getSessionSummary（bridge: session_summary_set/get）读写。它是 session-scoped，不是 MemoryItem，不进入 item 表/检索；本轮不自动调用 LLM 生成摘要。
 - ConversationSessionState 另存 lastUserSourceId/lastUserMessageId/lastUserText（用于提案证据绑定）与 pendingEgressGuard（响应侧泄漏检查上下文），不复制完整 conversation transcript。
@@ -176,7 +176,7 @@ ConversationRuntime.proposeFromUserMessage 是 AstrBot memory_propose 的 TS 组
 
 ## 10. TypeScript / Python 职责边界
 
-- Python 仅剩：AstrBot hook/command 注册与参数解析；owner 认证；事件→平台字段/source/context 的 transport 映射（build_astrbot_source、build_astrbot_egress_context）；把 req.contexts 过滤为 history 传给 TS 并写回 TS 返回的 window；调用 bridge 的新三类操作 conversation_request / conversation_response / conversation_propose；命令与文本呈现；后台 housekeeping/评测的触发。
+- Python 仅剩：AstrBot hook/command 注册与参数解析；owner 认证；事件→平台字段/source/context 的 transport 映射（build_astrbot_source、build_astrbot_egress_context）；把 req.contexts 以结构化 text 过滤为 history 传给 TS（不写回 window；上下文归 AstrBot 管理）；调用 bridge 的新三类操作 conversation_request / conversation_response / conversation_propose；命令与文本呈现；后台 housekeeping/评测的触发。
 - Python 的 _last_sources 已移除；_last_egress 变为只含 bool 的 pending guard（用于桥失败时 fail-closed 的设置），不再持有 context/itemIds 策略。memory_propose 不再调用 capture_snapshot/commit_proposal，也不再自己拼 evidence span。
 - 新 bridge ops：conversation_request、conversation_response、conversation_propose、session_summary_set/get、list_relationships、traverse_relationships；旧 record_source/commit_proposal 等 Core 表面保留给 admin/兼容。
 - Python 保留 retrieval_eval.py 离线评测工具（无 Active 写权限）和 TS bridge 客户端，未成为第二内存引擎。
