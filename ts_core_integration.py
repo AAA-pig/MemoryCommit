@@ -1368,9 +1368,15 @@ _daily_export_date: dict = {}
 
 def _daily_export_dir(bridge) -> Path:
     state = Path(str(getattr(bridge, "state_path", "") or ""))
-    if state.parent.name.lower() == "active":
+    try:
+        production_active = (Path(DATA_DIR) / "active").resolve()
+    except OSError:
+        production_active = None
+    if state.parent.resolve() == production_active:
         return EXPORT_DIR
-    # Temp/test states must never write the real production daily export.
+    # Temp/test states (including temp active layouts) must not write the production export.
+    if state.parent.name.lower() == "active":
+        return state.parent.parent / "exports"
     return state.parent / "exports"
 
 

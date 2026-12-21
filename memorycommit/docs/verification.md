@@ -395,5 +395,5 @@ Current state at Task F3 gate: TS 231 passed, Python 68 passed; Python source co
 ## 2026-12-21 — daily maintenance test pollution fix (export path)
 
 - Last night real run produced `exports/记忆账本.md` 1,162,901 bytes; after running production-cwd gate at 10:30 and 10:44 it became 37B `items: 0` (CreationTime reset). Root cause: `_maybe_daily_maintenance` always wrote to global production EXPORT_DIR even for throwaway states used by `test_retrieval_eval.py` and `test_review_regressions.py` via `_housekeeping`.
-- Fixed: `_daily_export_dir(bridge)` derives exports next to non-active temp state; only active state uses production EXPORT_DIR. Test now sets EXPORT_DIR to a wrong trap path and asserts temp `exports/记忆账本.md` exists while trap does not. Production-cwd gate no longer touches real daily export.
+- Fixed: `_daily_export_dir(bridge)` derives exports from the state path: only the real `DATA_DIR/active/state.json` uses production EXPORT_DIR; temp states (including test active layouts) use their own `<root>/exports`. Test now sets EXPORT_DIR to a wrong trap path and asserts temp `exports/记忆账本.md` exists while trap does not. Production-cwd gate no longer touches real daily export.
 - Test count unchanged: TS312/Python94.
